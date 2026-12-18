@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Route choice</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;600;700;800&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#4F8BFF}a:hover{color:#2F6BFF}
+button{font:inherit;cursor:pointer;text-align:left}
+</style>
+</helmet>
+<div style="position: relative; width: 390px; height: 844px; overflow: hidden; font-family: Figtree, system-ui, sans-serif; font-variant-numeric: tabular-nums; color: {{c.ink}}; background: {{c.bg}}">
+
+<svg width="390" height="844" viewBox="0 0 390 844" aria-hidden="true" style="position: absolute; inset: 0">
+<rect width="390" height="844" fill="{{c.bg}}"></rect>
+<path d="M300 0H390V230C360 215 330 180 315 130C305 90 300 40 300 0Z" fill="{{c.water}}"></path>
+<g fill="{{c.block}}">
+<rect x="82" y="262" width="66" height="56" rx="6"></rect>
+<rect x="172" y="262" width="66" height="56" rx="6"></rect>
+<rect x="82" y="342" width="66" height="56" rx="6"></rect>
+<rect x="172" y="342" width="66" height="56" rx="6"></rect>
+<rect x="0" y="262" width="58" height="56" rx="6"></rect>
+<rect x="0" y="342" width="58" height="56" rx="6"></rect>
+<rect x="82" y="182" width="66" height="56" rx="6"></rect>
+<rect x="172" y="182" width="66" height="56" rx="6"></rect>
+<rect x="0" y="182" width="58" height="56" rx="6"></rect>
+<rect x="262" y="262" width="40" height="40" rx="6"></rect>
+</g>
+<rect x="262" y="330" width="70" height="40" rx="10" fill="{{c.park}}"></rect>
+<g fill="none" stroke="{{c.minor}}" stroke-width="7" stroke-linecap="round">
+<path d="M70 150V520M160 150V520M250 150V520M0 330H300M0 250H330M0 410H260"></path>
+</g>
+<g fill="none" stroke-linecap="round">
+<path d="M-20 435C160 455 300 445 345 385C380 335 360 240 380 140L400 90" stroke="{{c.casing}}" stroke-width="22"></path>
+<path d="M-20 435C160 455 300 445 345 385C380 335 360 240 380 140L400 90" stroke="{{c.major}}" stroke-width="17"></path>
+</g>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="7">
+<path d="M70 430C80 360 130 290 200 275C250 264 290 260 318 252" stroke="#0FB5C9" opacity="0.55"></path>
+<path d="M70 430L70 350Q70 330 90 330L230 330Q250 330 262 312L318 252" stroke="#1FA463" opacity="0.55"></path>
+<path d="M70 430C160 450 300 440 345 380C372 342 350 290 318 252" stroke="#8B5CF6" opacity="{{fastOpacity}}"></path>
+<path d="M70 430C160 450 300 440 345 380C372 342 350 290 318 252" stroke="{{c.bg}}" stroke-width="15" opacity="{{hiFast}}"></path>
+<path d="M70 430C160 450 300 440 345 380C372 342 350 290 318 252" stroke="#8B5CF6" stroke-width="10" opacity="{{hiFast}}"></path>
+<path d="M70 430L70 350Q70 330 90 330L230 330Q250 330 262 312L318 252" stroke="{{c.bg}}" stroke-width="15" opacity="{{hiEco}}"></path>
+<path d="M70 430L70 350Q70 330 90 330L230 330Q250 330 262 312L318 252" stroke="#1FA463" stroke-width="10" opacity="{{hiEco}}"></path>
+<path d="M70 430C80 360 130 290 200 275C250 264 290 260 318 252" stroke="{{c.bg}}" stroke-width="15" opacity="{{hiShort}}"></path>
+<path d="M70 430C80 360 130 290 200 275C250 264 290 260 318 252" stroke="#0FB5C9" stroke-width="10" opacity="{{hiShort}}"></path>
+</g>
+<circle cx="70" cy="430" r="11" fill="#FFFFFF"></circle>
+<circle cx="70" cy="430" r="7" fill="{{c.turn}}"></circle>
+<path d="M318 252c-9 0-16 7-16 16 0 11 16 26 16 26s16-15 16-26c0-9-7-16-16-16z" fill="{{c.ink}}" transform="translate(0 -42)"></path>
+<circle cx="318" cy="226" r="5.5" fill="{{c.bg}}"></circle>
+</svg>
+
+<sc-for list="{{pills}}" as="p" hint-placeholder-count="3">
+<div style="position: absolute; left: {{p.left}}; top: {{p.top}}; padding: 4px 9px; border-radius: 10px; background: {{p.color}}; color: #0B0F14; font-size: 13px; font-weight: 800; border: 2px solid {{c.bg}}; box-shadow: 0 4px 10px rgba(0,0,0,0.25)">{{p.time}}</div>
+</sc-for>
+
+<div style="position: absolute; left: 12px; right: 12px; top: 50px; background: {{c.surface}}; border-radius: 22px; padding: 8px 12px 8px 6px; display: flex; align-items: center; gap: 6px; box-shadow: 0 10px 24px rgba(0,0,0,0.22)">
+<button aria-label="Back" style="flex: none; width: 44px; height: 44px; border: 0; border-radius: 14px; background: transparent; color: {{c.ink}}; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+</button>
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px">
+<div style="height: 40px; border-radius: 12px; background: {{c.surface2}}; display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: 16px; font-weight: 600">
+<span style="width: 10px; height: 10px; border-radius: 50%; background: {{c.turn}}; box-shadow: 0 0 0 3px {{c.halo}}"></span>
+Current location
+</div>
+<div style="height: 40px; border-radius: 12px; background: {{c.surface2}}; display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: 16px; font-weight: 600">
+<svg width="12" height="14" viewBox="0 0 12 14" aria-hidden="true"><path d="M6 0C2.7 0 0 2.6 0 5.8 0 10 6 14 6 14s6-4 6-8.2C12 2.6 9.3 0 6 0z" fill="currentColor"></path></svg>
+Central Station
+</div>
+</div>
+</div>
+
+<div style="position: absolute; left: 12px; right: 12px; top: 162px; display: flex; gap: 8px; flex-wrap: wrap">
+<button aria-label="Toll roads" aria-pressed="{{tollsOn}}" onClick="{{toggleTolls}}" style="height: 44px; padding: 0 12px 0 7px; border: 0; border-radius: 22px; background: {{c.surface}}; color: {{c.ink}}; display: flex; align-items: center; gap: 8px; box-shadow: 0 6px 16px rgba(0,0,0,0.2)">
+<span style="position: relative; width: 30px; height: 30px; border-radius: 50%; background: {{tollIconBg}}; color: {{tollIconInk}}; display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: 800">€<sc-if value="{{tollsOff}}" hint-placeholder-val="{{ false }}"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" style="position: absolute; inset: 0"><path d="M8 22 22 8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"></path></svg></sc-if></span>
+<span style="font-size: 15px; font-weight: 700">{{tollLabel}}</span>
+<span style="position: relative; width: 36px; height: 22px; border-radius: 11px; background: {{switchBg}}">
+<span style="position: absolute; top: 2px; left: {{knobLeft}}; width: 18px; height: 18px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 3px rgba(0,0,0,0.3)"></span>
+</span>
+</button>
+<button aria-label="Vehicle: car" style="height: 44px; padding: 0 14px; border: 0; border-radius: 22px; background: {{c.surface}}; color: {{c.ink}}; display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; box-shadow: 0 6px 16px rgba(0,0,0,0.2)">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 16V11l2-5h10l2 5v5"></path><path d="M3 16h18v3H3z"></path><path d="M5 11h14"></path></svg>
+Car
+</button>
+</div>
+
+<div style="position: absolute; left: 0; right: 0; bottom: 0; height: 382px; box-sizing: border-box; background: {{c.surface}}; border-radius: 28px 28px 0 0; padding: 8px 16px 24px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 -10px 30px rgba(0,0,0,0.18)">
+<div style="align-self: center; width: 36px; height: 5px; border-radius: 3px; background: {{c.grabber}}"></div>
+<sc-if value="{{tollsOff}}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; align-items: center; gap: 8px; padding: 2px 4px; font-size: 13px; font-weight: 600; color: {{c.muted}}">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v5"></path><path d="M12 16h.01"></path></svg>
+Fastest route hidden: it uses a €2.40 toll
+</div>
+</sc-if>
+<div style="display: flex; flex-direction: column; gap: 8px">
+<sc-for list="{{cards}}" as="r" hint-placeholder-count="3">
+<button aria-pressed="{{r.selected}}" onClick="{{r.pick}}" style="width: 100%; border: 2px solid {{r.border}}; border-radius: 18px; background: {{c.surface2}}; color: {{c.ink}}; padding: 10px 12px; display: flex; align-items: center; gap: 12px">
+<span style="flex: none; width: 40px; height: 40px; border-radius: 50%; background: {{r.color}}; color: #0B0F14; display: flex; align-items: center; justify-content: center">
+<sc-if value="{{r.isFastest}}" hint-placeholder-val="{{ false }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"></path></svg></sc-if>
+<sc-if value="{{r.isEco}}" hint-placeholder-val="{{ false }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19c0-8 6-14 15-14 0 9-6 14-14 14"></path><path d="M5 19l7-7"></path></svg></sc-if>
+<sc-if value="{{r.isShortest}}" hint-placeholder-val="{{ false }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16"></path><path d="M8 8l-4 4 4 4"></path><path d="M16 8l4 4-4 4"></path></svg></sc-if>
+</span>
+<span style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+<span style="font-size: 17px; font-weight: 800">{{r.name}}</span>
+<span style="font-size: 15px; font-weight: 600">{{r.time}} · {{r.dist}}</span>
+<span style="font-size: 13px; font-weight: 500; color: {{c.muted}}">{{r.note}}</span>
+</span>
+<span style="flex: none; display: flex; flex-direction: column; align-items: flex-end">
+<span style="font-size: 18px; font-weight: 800">{{r.eta}}</span>
+<span style="font-size: 13px; font-weight: 500; color: {{c.muted}}">arrival</span>
+</span>
+</button>
+</sc-for>
+</div>
+<a href="Main.dc.html" style="margin-top: auto; height: 56px; border-radius: 18px; background: {{c.turn}}; color: #FFFFFF; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 17px; font-weight: 800; text-decoration: none">
+<span style="width: 14px; height: 14px; border-radius: 50%; background: {{sel.color}}; border: 2px solid #FFFFFF"></span>
+Start · {{sel.name}}
+</a>
+</div>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["night","day"],"default":"night"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { tolls: true, picked: 'fastest' };
+  }
+  renderVals() {
+    const night = {
+      bg: '#111418', block: '#181C22', minor: '#262C35', major: '#343C48', casing: '#111418',
+      water: '#0B1824', park: '#13231C', ink: '#F2F4F7', muted: '#9AA3B1',
+      surface: '#1B2027', surface2: '#252B34', grabber: '#3A424E', turn: '#2B63F0', halo: 'rgba(79,139,255,0.25)'
+    };
+    const day = {
+      bg: '#ECEFF3', block: '#DFE3E9', minor: '#FFFFFF', major: '#FFFFFF', casing: '#CDD4DD',
+      water: '#B7D6F1', park: '#CBE6D0', ink: '#11151A', muted: '#5C6673',
+      surface: '#FFFFFF', surface2: '#F1F3F6', grabber: '#D2D8E0', turn: '#2F6BFF', halo: 'rgba(47,107,255,0.2)'
+    };
+    const c = (this.props.theme ?? 'night') === 'day' ? day : night;
+    const on = this.state.tolls;
+    const routes = [
+      { id: 'fastest', name: 'Fastest', color: '#8B5CF6', time: '18 min', dist: '9.4 km', eta: '14:32', note: 'Highway A7 · €2.40 toll', tolls: true,
+        d: 'M70 430C160 450 300 440 345 380C372 342 350 290 318 252', left: '264px', top: '402px' },
+      { id: 'eco', name: 'Eco', color: '#1FA463', time: '21 min', dist: '8.1 km', eta: '14:35', note: 'Uses 0.4 L less fuel · no tolls', tolls: false,
+        d: 'M70 430L70 350Q70 330 90 330L230 330Q250 330 262 312L318 252', left: '128px', top: '316px' },
+      { id: 'shortest', name: 'Shortest', color: '#0FB5C9', time: '24 min', dist: '7.2 km', eta: '14:38', note: 'City streets · no tolls', tolls: false,
+        d: 'M70 430C80 360 130 290 200 275C250 264 290 260 318 252', left: '168px', top: '254px' }
+    ];
+    const visible = routes.filter((r) => on || !r.tolls);
+    const sel = visible.find((r) => r.id === this.state.picked) || visible[0];
+    return {
+      c,
+      sel,
+      tollsOn: on,
+      tollsOff: !on,
+      tollLabel: on ? 'Tolls' : 'No tolls',
+      tollIconBg: on ? c.turn : c.surface2,
+      tollIconInk: on ? '#FFFFFF' : c.muted,
+      switchBg: on ? c.turn : c.grabber,
+      knobLeft: on ? '16px' : '2px',
+      fastOpacity: on ? 0.55 : 0,
+      hiFast: sel.id === 'fastest' ? 1 : 0,
+      hiEco: sel.id === 'eco' ? 1 : 0,
+      hiShort: sel.id === 'shortest' ? 1 : 0,
+      pills: visible.map((r) => ({ left: r.left, top: r.top, color: r.color, time: r.time })),
+      cards: visible.map((r) => ({
+        ...r,
+        selected: r.id === sel.id,
+        border: r.id === sel.id ? r.color : 'transparent',
+        isFastest: r.id === 'fastest',
+        isEco: r.id === 'eco',
+        isShortest: r.id === 'shortest',
+        pick: () => this.setState({ picked: r.id })
+      })),
+      toggleTolls: () => this.setState({ tolls: !this.state.tolls })
+    };
+  }
+}
+</script>
+</body>
+</html>

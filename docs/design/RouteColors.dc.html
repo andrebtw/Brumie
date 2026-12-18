@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Route colors</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;600;700;800&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2F6BFF}a:hover{color:#1C4BC2}
+</style>
+</helmet>
+<div style="width: 760px; height: 820px; box-sizing: border-box; padding: 48px; background: #FFFFFF; color: #11151A; font-family: Figtree, system-ui, sans-serif; display: flex; flex-direction: column; gap: 28px">
+<div style="display: flex; flex-direction: column; gap: 10px">
+<h1 style="margin: 0; font-size: 40px; line-height: 1.05; font-weight: 800">Route colors</h1>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A5462; max-width: 620px">Each route type keeps one color everywhere: the route list, the line on the map and its time label. Seven types at most. A color always comes with its icon and name, so nobody has to tell routes apart by color alone.</p>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+<sc-for list="{{types}}" as="t" hint-placeholder-count="7">
+<div style="display: flex; align-items: center; gap: 14px; padding: 14px; border-radius: 18px; background: #F3F5F8">
+<div style="flex: none; width: 48px; height: 48px; border-radius: 50%; background: {{t.color}}; color: #0B0F14; display: flex; align-items: center; justify-content: center; "><sc-if value="{{t.is_fastest}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"></path></svg></sc-if><sc-if value="{{t.is_eco}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19c0-8 6-14 15-14 0 9-6 14-14 14"></path><path d="M5 19l7-7"></path></svg></sc-if><sc-if value="{{t.is_shortest}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16"></path><path d="M8 8l-4 4 4 4"></path><path d="M16 8l4 4-4 4"></path></svg></sc-if><sc-if value="{{t.is_notolls}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M15 8.5a4 4 0 1 0 0 7"></path><path d="M7.5 11h5M7.5 13.5h5"></path><path d="M5 19 19 5"></path></svg></sc-if><sc-if value="{{t.is_nohighway}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3 5 21"></path><path d="M16 3l3 18"></path><path d="M12 5v3M12 11v3M12 17v3"></path></svg></sc-if><sc-if value="{{t.is_simplest}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21V4"></path><path d="M7 9l5-5 5 5"></path></svg></sc-if><sc-if value="{{t.is_truck}}" hint-placeholder-val="{{ false }}"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11v10H3z"></path><path d="M14 9h4l3 3v4h-7"></path><circle cx="7" cy="18" r="1.8"></circle><circle cx="17" cy="18" r="1.8"></circle></svg></sc-if></div>
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+<div style="display: flex; align-items: baseline; justify-content: space-between; gap: 8px">
+<span style="font-size: 17px; font-weight: 800">{{t.name}}</span>
+<span style="font-size: 13px; font-weight: 600; color: #5C6673">{{t.hex}}</span>
+</div>
+<span style="font-size: 14px; line-height: 1.35; color: #4A5462">{{t.meaning}}</span>
+</div>
+</div>
+</sc-for>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 12px">
+<h2 style="margin: 0; font-size: 20px; font-weight: 800">Reserved, never used for a route type</h2>
+<div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px">
+<sc-for list="{{reserved}}" as="r" hint-placeholder-count="4">
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: 18px; background: #F3F5F8">
+<div style="width: 32px; height: 32px; border-radius: 50%; background: {{r.color}}"></div>
+<span style="font-size: 15px; font-weight: 800">{{r.name}}</span>
+<span style="font-size: 13px; line-height: 1.35; color: #4A5462">{{r.use}}</span>
+</div>
+</sc-for>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":760,"height":820}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {
+      types: [
+        { name: 'Fastest', color: '#8B5CF6', hex: '#8B5CF6', is_fastest: true, meaning: 'Quickest arrival, highways and tolls allowed' },
+        { name: 'Eco', color: '#1FA463', hex: '#1FA463', is_eco: true, meaning: 'Least fuel or battery used' },
+        { name: 'Shortest', color: '#0FB5C9', hex: '#0FB5C9', is_shortest: true, meaning: 'Fewest kilometres' },
+        { name: 'No tolls', color: '#E3B505', hex: '#E3B505', is_notolls: true, meaning: 'Best route that avoids every toll road' },
+        { name: 'No highways', color: '#E84393', hex: '#E84393', is_nohighway: true, meaning: 'Stays on regular roads' },
+        { name: 'Simplest', color: '#8C97A6', hex: '#8C97A6', is_simplest: true, meaning: 'Fewest turns and junctions' },
+        { name: 'Truck-safe', color: '#A8743A', hex: '#A8743A', is_truck: true, meaning: 'Fits your truck’s height, weight and length (truck mode)' }
+      ],
+      reserved: [
+        { name: 'Navigation blue', color: '#2F6BFF', use: 'The route you are driving, your position, turn card' },
+        { name: 'Hazard orange', color: '#FF7A2F', use: 'Hazard reports and the report button' },
+        { name: 'Police blue', color: '#3346C9', use: 'Police reports' },
+        { name: 'Closure red', color: '#E5332A', use: 'Closed roads, restrictions, end navigation' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+# Design
+
+Live mockups (interactive): https://claude.ai/artifact/DtYVvy42cuaRj5cAQiDwfL
+
+- `screens.png`: driving screen and route choice screen, night and day.
+- `route-colors.png`: the route color system.
+- `*.dc.html`: source of each mockup screen. These open in the design canvas
+  linked above, not as plain web pages.
+
+## Driving screen
+
+- Turn card at the top (distance, street, lanes, next turn).
+- Hazard alert under it, with "gone" and "still there" buttons.
+- Toll toggle always reachable on the left, above the speed. Switching it
+  re-routes at once and updates arrival time, time left and distance.
+- Speed and speed limit bottom left, report button bottom right.
+- Bottom panel: arrival, time left, distance, end button, "Offline map" and
+  "Trip not recorded" badges.
+
+## Route choice screen
+
+- From/To at the top, then the toll toggle and vehicle type.
+- Map with every proposed route in its route type color and a time label on
+  each line. The selected route is drawn thicker.
+- One card per route: icon in the route color, name, time, distance, a short
+  note (tolls, fuel saved), arrival time.
+- With tolls off, routes that use tolls are hidden and a line says why.
+
+## Route colors
+
+Each route type has one color, used everywhere: list, map line, time label.
+Seven types at most. A color always comes with its icon and name.
+
+| Route type | Color | Icon | Meaning |
+|---|---|---|---|
+| Fastest | `#8B5CF6` purple | lightning | Quickest arrival, highways and tolls allowed |
+| Eco | `#1FA463` green | leaf | Least fuel or battery used |
+| Shortest | `#0FB5C9` cyan | double arrow | Fewest kilometres |
+| No tolls | `#E3B505` gold | crossed-out coin | Best route with no toll roads |
+| No highways | `#E84393` pink | road | Stays on regular roads |
+| Simplest | `#8C97A6` slate | straight arrow | Fewest turns and junctions |
+| Truck-safe | `#A8743A` brown | truck | Fits the truck's height, weight and length (truck mode) |
+
+Reserved, never used for a route type:
+
+| Color | Use |
+|---|---|
+| Navigation blue `#2F6BFF` | The route being driven, your position, turn card |
+| Hazard orange `#FF7A2F` | Hazard reports and the report button |
+| Police blue `#3346C9` | Police reports |
+| Closure red `#E5332A` | Closed roads, restrictions, end navigation |
+
+Once driving starts, the active route switches to navigation blue.
