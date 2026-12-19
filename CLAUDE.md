@@ -107,7 +107,8 @@ Made:
 - Language: Rust for the core and the renderers.
 - Map data: OpenStreetMap. Own rendering engine (MapLibre can't run on
   microcontrollers).
-- Phone version first (tier 2: iOS and Android). Microcontrollers come later;
+- Phone version first (tier 2), Android first; iOS later (built on a Mac,
+  reusing the core through UniFFI's Swift bindings). Microcontrollers come later;
   the first one will be an ESP32-P4 board with screen, GPS module and SD card.
 - Build order: Rust core + GPU renderer for phones → phone apps (car
   navigation + hazards = v0.1) → sessions (v0.2) → `.brm` mods → truck mode →
@@ -117,12 +118,17 @@ Made:
   platform access (GPS, storage, network, notifications).
 - Phone map renderer: wgpu (Vulkan on Android, Metal on iOS), in its own
   renderer crate. Core itself never depends on wgpu.
+- Rust core exposed to Kotlin (later Swift) through UniFFI, in a separate
+  `crates/ffi` crate (std). Core itself stays `no_std` + `alloc`.
+- v0.1 build design: `docs/superpowers/specs/2026-12-19-v0.1-build-design.md`
+  (tiled A* routing, France base + régions packs in PMTiles/MVT, BAN + OSM
+  search, France-wide 30 s hazard feed, Ed25519-signed packs and feed).
+- Approved core crates: `ed25519-dalek` (pack and feed signatures).
 - License for the project's code: GPL-3.0-or-later (apps, core, renderers and
   servers). Use the SPDX identifier `GPL-3.0-or-later` in `Cargo.toml` and
   file headers.
 
 Open (ask before assuming):
-- How the Rust core is exposed to Kotlin and Swift (UniFFI proposed).
 - Tier 0 map pack binary format.
 
 ## Commands
