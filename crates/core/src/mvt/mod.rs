@@ -622,7 +622,7 @@ mod tests {
             Err(MvtError::BadCommand)
         );
         assert_eq!(
-            decode_geometry(GeomType::Point, &[u32::MAX - 7 | 1]),
+            decode_geometry(GeomType::Point, &[(u32::MAX - 7) | 1]),
             Err(MvtError::BadCommand)
         );
         assert_eq!(

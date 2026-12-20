@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use brumie_core::geo::TileId;
+use brumie_core::pack::{Pack, PublicKey, SectionKind};
+use brumie_core::pmtiles::{Compression, write_pmtiles};
+
+fn packer(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_brumie-packer"))
+        .args(args)
+        .output()
+        .expect("run packer")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("brumie-packer-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn keygen_then_wrap_roundtrip() {
+    let dir = temp_dir("roundtrip");
+    let keys = dir.join("keys");
+    let out = packer(&["keygen", "--out", s(&keys), "--name", "t"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let secret = keys.join("t.secret");
+    let public = keys.join("t.pub");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&secret).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read(&secret).unwrap().len(), 32);
+    let pubkey: [u8; 32] = std::fs::read(&public).unwrap().try_into().unwrap();
+
+    // Refuses to overwrite an existing secret.
+    let again = packer(&["keygen", "--out", s(&keys), "--name", "t"]);
+    assert!(!again.status.success());
+
+    let tiles = vec![(TileId { z: 0, x: 0, y: 0 }, b"tile-bytes".to_vec())];
+    let pm = write_pmtiles(&tiles, Compression::Gzip);
+    let pm_path = dir.join("in.pmtiles");
+    std::fs::write(&pm_path, &pm).unwrap();
+    let pack_path = dir.join("out.brumiepack");
+    let out = packer(&[
+        "wrap",
+        "--pmtiles",
+        s(&pm_path),
+        "--pack-id",
+        "test",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(&secret),
+        "--key-id",
+        "3",
+        "--out",
+        s(&pack_path),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bytes = std::fs::read(&pack_path).unwrap();
+    let pack = Pack::open(&bytes, &[(3, PublicKey(pubkey))]).expect("open");
+    pack.verify_sections().expect("verify");
+    assert_eq!(pack.section(SectionKind::MapTiles).unwrap(), &pm[..]);
+    assert_eq!(pack.manifest().pack_id, "test");
+    assert_eq!(pack.manifest().osm_date, 20261201);
+    assert_eq!(pack.manifest().ban_date, 0);
+    assert_eq!(pack.manifest().attribution, "© OpenStreetMap contributors");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrap_rejects_non_pmtiles() {
+    let dir = temp_dir("reject");
+    let keys = dir.join("keys");
+    assert!(
+        packer(&["keygen", "--out", s(&keys), "--name", "t"])
+            .status
+            .success()
+    );
+    let bad = dir.join("bad.pmtiles");
+    std::fs::write(&bad, b"this is not a pmtiles file at all").unwrap();
+    let out = packer(&[
+        "wrap",
+        "--pmtiles",
+        s(&bad),
+        "--pack-id",
+        "x",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(&keys.join("t.secret")),
+        "--key-id",
+        "0",
+        "--out",
+        s(&dir.join("o.brumiepack")),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a PMTiles file"));
+    assert!(!dir.join("o.brumiepack").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrap_rejects_bad_osm_date() {
+    let dir = temp_dir("date");
+    let out = packer(&[
+        "wrap",
+        "--pmtiles",
+        "x",
+        "--pack-id",
+        "x",
+        "--osm-date",
+        "2026-12",
+        "--key",
+        "k",
+        "--key-id",
+        "0",
+        "--out",
+        s(&dir.join("o")),
+    ]);
+    assert!(!out.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
