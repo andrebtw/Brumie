@@ -318,6 +318,7 @@ pub fn decode_geometry(kind: GeomType, cmds: &[u32]) -> Result<Geometry, MvtErro
     let mut lines: Vec<Vec<[i32; 2]>> = Vec::new();
     let mut polys: Vec<Polygon> = Vec::new();
     let mut path: Vec<[i32; 2]> = Vec::new();
+    let mut last_exterior_kept = false;
     let mut open = false; // a MoveTo started `path` and it is not yet flushed
 
     if kind == GeomType::Unknown {
@@ -381,18 +382,23 @@ pub fn decode_geometry(kind: GeomType, cmds: &[u32]) -> Result<Geometry, MvtErro
                 }
                 let ring = core::mem::take(&mut path);
                 if ring.len() < 3 {
+                    last_exterior_kept = false;
                     continue;
                 }
                 let a = area2(&ring);
                 if a > 0 {
+                    last_exterior_kept = true;
                     polys.push(Polygon {
                         exterior: ring,
                         holes: Vec::new(),
                     });
-                } else if a < 0
-                    && let Some(p) = polys.last_mut()
-                {
-                    p.holes.push(ring);
+                } else if a < 0 {
+                    // Holes of a dropped exterior are dropped too.
+                    if last_exterior_kept && let Some(p) = polys.last_mut() {
+                        p.holes.push(ring);
+                    }
+                } else {
+                    last_exterior_kept = false;
                 }
             }
             _ => return Err(MvtError::BadCommand),
@@ -625,6 +631,105 @@ mod tests {
         assert_eq!(
             decode_geometry(GeomType::LineString, &cmds),
             Err(MvtError::BadCommand)
+        );
+    }
+
+    #[test]
+    fn holes_of_dropped_exterior_are_dropped() {
+        let good = vec![[0, 0], [10, 0], [10, 10], [0, 10]];
+        let g = Geometry::Polygons(vec![
+            Polygon {
+                exterior: good.clone(),
+                holes: vec![],
+            },
+            Polygon {
+                exterior: vec![[20, 20], [25, 25], [30, 30]],
+                holes: vec![vec![[21, 21], [21, 24], [24, 24]]],
+            },
+        ]);
+        let out = decode_geometry(GeomType::Polygon, &encode_geometry(&g)).unwrap();
+        assert_eq!(
+            out,
+            Geometry::Polygons(vec![Polygon {
+                exterior: good,
+                holes: vec![]
+            }])
+        );
+    }
+
+    fn empty_layer() -> Layer {
+        Layer {
+            name: String::new(),
+            extent: 4096,
+            keys: vec![],
+            values: vec![],
+            features: vec![],
+        }
+    }
+
+    #[test]
+    fn too_many_layers() {
+        let ok = Tile {
+            layers: vec![empty_layer(); MAX_LAYERS],
+        };
+        assert!(decode(&encode(&ok)).is_ok());
+        let t = Tile {
+            layers: vec![empty_layer(); MAX_LAYERS + 1],
+        };
+        assert_eq!(decode(&encode(&t)), Err(MvtError::TooLarge));
+    }
+
+    #[test]
+    fn too_many_features() {
+        let f = Feature {
+            id: None,
+            kind: GeomType::Point,
+            tags: vec![],
+            geometry: vec![],
+        };
+        let mut l = empty_layer();
+        l.features = vec![f; MAX_FEATURES_PER_LAYER + 1];
+        assert_eq!(
+            decode(&encode(&Tile { layers: vec![l] })),
+            Err(MvtError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn too_many_geometry_words_in_tile() {
+        let big = |n| Feature {
+            id: None,
+            kind: GeomType::Point,
+            tags: vec![],
+            geometry: vec![0; n],
+        };
+        // one feature over the limit
+        let mut l = empty_layer();
+        l.features = vec![big(MAX_COORDS_PER_TILE + 1)];
+        assert_eq!(
+            decode(&encode(&Tile { layers: vec![l] })),
+            Err(MvtError::TooLarge)
+        );
+        // two features that together pass the limit
+        let mut l = empty_layer();
+        l.features = vec![
+            big(MAX_COORDS_PER_TILE / 2 + 1),
+            big(MAX_COORDS_PER_TILE / 2),
+        ];
+        assert_eq!(
+            decode(&encode(&Tile { layers: vec![l] })),
+            Err(MvtError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn too_many_points_in_one_geometry() {
+        let n = MAX_COORDS_PER_TILE + 1;
+        let mut cmds = vec![0u32; 1 + 2 * n];
+        cmds[0] = ((n as u32) << 3) | 1;
+        assert_eq!(
+            decode_geometry(GeomType::Point, &cmds),
+            Err(MvtError::TooLarge)
         );
     }
 }
