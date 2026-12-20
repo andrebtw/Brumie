@@ -123,7 +123,9 @@ Made:
 - v0.1 build design: `docs/superpowers/specs/2026-12-19-v0.1-build-design.md`
   (tiled A* routing, France base + régions packs in PMTiles/MVT, BAN + OSM
   search, France-wide 30 s hazard feed, Ed25519-signed packs and feed).
-- Approved core crates: `ed25519-dalek` (pack and feed signatures).
+- Approved core crates: `ed25519-dalek` (pack and feed signatures),
+  `miniz_oxide` (gzip in PMTiles), `libm` (math in `no_std`),
+  `sha2` (SHA-512 pack section hashes).
 - License for the project's code: GPL-3.0-or-later (apps, core, renderers and
   servers). Use the SPDX identifier `GPL-3.0-or-later` in `Cargo.toml` and
   file headers.
