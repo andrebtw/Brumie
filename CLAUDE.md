@@ -135,7 +135,13 @@ Open (ask before assuming):
 
 ## Commands
 
-Add build, test, lint and run commands here as soon as the repo has them.
+```sh
+cargo test --workspace
+cargo build -p brumie-core --target riscv32imafc-unknown-none-elf
+cargo clippy --workspace -- -D warnings
+cargo fmt --check
+cd crates/core && cargo +nightly fuzz run <target> -- -max_total_time=60
+```
 
 ## Working rules for Claude
 

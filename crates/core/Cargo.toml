@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-core"
+version = "0.0.0"
+description = "Portable navigation core for Brumie (no_std + alloc)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+write = []
+test-util = []
+
+[dependencies]
