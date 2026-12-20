@@ -6,3 +6,4 @@
 extern crate alloc;
 
 pub mod geo;
+pub mod mvt;
