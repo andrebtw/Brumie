@@ -471,6 +471,18 @@ mod tests {
         }
     }
 
+    /// Writes the committed fuzz seed. Run with `BRUMIE_WRITE_FUZZ_SEEDS=1`.
+    #[test]
+    fn write_fuzz_seeds() {
+        extern crate std;
+        if std::env::var_os("BRUMIE_WRITE_FUZZ_SEEDS").is_none() {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/mvt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sample.mvt"), encode(&sample_tile())).unwrap();
+    }
+
     #[test]
     fn round_trip_layers_tags_and_geometry() {
         let t = sample_tile();

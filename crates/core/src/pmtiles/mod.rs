@@ -328,6 +328,8 @@ impl<'a> PmTiles<'a> {
 
     /// Decompressed MVT bytes of tile `t`, or `Ok(None)` if absent.
     /// Ids that cannot exist (`z > 31`, `x` or `y` outside `0..2^z`) are `Ok(None)`.
+    /// The header's `min_zoom..=max_zoom` range is not checked; absent tiles are simply
+    /// not found in the directory.
     pub fn tile(&self, t: TileId) -> Result<Option<Vec<u8>>, PmError> {
         if t.z > 31 || u64::from(t.x) >= 1u64 << t.z || u64::from(t.y) >= 1u64 << t.z {
             return Ok(None);
@@ -335,7 +337,8 @@ impl<'a> PmTiles<'a> {
         let id = tile_hilbert_id(t);
         let h = &self.header;
         let mut owned: Option<Vec<Entry>> = None;
-        for _ in 0..=MAX_DIRECTORY_DEPTH {
+        let mut depth = 0;
+        loop {
             let dir: &[Entry] = owned.as_deref().unwrap_or(&self.root);
             let idx = dir.partition_point(|e| e.tile_id <= id);
             let Some(e) = idx.checked_sub(1).and_then(|i| dir.get(i)).copied() else {
@@ -353,6 +356,10 @@ impl<'a> PmTiles<'a> {
                 return inflate(raw, h.tile_compression, MAX_TILE_BYTES)
                     .map(|c| Some(c.into_owned()));
             }
+            if depth >= MAX_DIRECTORY_DEPTH {
+                return Err(PmError::BadDirectory);
+            }
+            depth += 1;
             let leaf = section(
                 section(self.bytes, h.leaf_dir_offset, h.leaf_dir_length)?,
                 e.offset,
@@ -361,7 +368,6 @@ impl<'a> PmTiles<'a> {
             let dir = inflate(leaf, h.internal_compression, MAX_DIRECTORY_BYTES)?;
             owned = Some(parse_directory(&dir)?);
         }
-        Err(PmError::BadDirectory)
     }
 }
 
@@ -551,5 +557,199 @@ mod tests {
         ));
         file[0] = b'X';
         assert!(matches!(PmTiles::open(&file), Err(PmError::BadMagic)));
+    }
+
+    fn raw_dir(count: u64, deltas: &[u64], runs: &[u64], lens: &[u64], offs: &[u64]) -> Vec<u8> {
+        use super::write::put_varint;
+        let mut out = Vec::new();
+        put_varint(&mut out, count);
+        for col in [deltas, runs, lens, offs] {
+            for &v in col {
+                put_varint(&mut out, v);
+            }
+        }
+        out
+    }
+
+    fn open_dir(dir: &[u8], tiles: &[u8]) -> Result<(), PmError> {
+        let file = assemble(dir, &[], tiles, Compression::None, 1);
+        PmTiles::open(&file).map(|_| ())
+    }
+
+    #[test]
+    fn zero_delta_is_bad_directory() {
+        let d = raw_dir(2, &[1, 0], &[1, 1], &[1, 1], &[1, 0]);
+        assert_eq!(open_dir(&d, b"ab"), Err(PmError::BadDirectory));
+    }
+
+    #[test]
+    fn oversized_entry_count_is_bad_directory() {
+        let d = raw_dir(1 << 30, &[1], &[1], &[1], &[1]);
+        assert_eq!(open_dir(&d, b"a"), Err(PmError::BadDirectory));
+        let d = raw_dir(u64::MAX, &[1], &[1], &[1], &[1]);
+        assert_eq!(open_dir(&d, b"a"), Err(PmError::BadDirectory));
+    }
+
+    #[test]
+    fn first_entry_zero_offset_marker_is_bad_directory() {
+        let d = raw_dir(1, &[1], &[1], &[1], &[0]);
+        assert_eq!(open_dir(&d, b"a"), Err(PmError::BadDirectory));
+    }
+
+    #[test]
+    fn entry_past_tile_data_is_truncated() {
+        let entries = [Entry {
+            tile_id: 0,
+            offset: 100,
+            length: 10,
+            run_length: 1,
+        }];
+        let file = assemble(
+            &encode_directory(&entries),
+            &[],
+            b"abc",
+            Compression::None,
+            1,
+        );
+        let pm = PmTiles::open(&file).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::Truncated));
+        let entries = [Entry {
+            tile_id: 0,
+            offset: u64::MAX - 100,
+            length: 10,
+            run_length: 1,
+        }];
+        let file = assemble(
+            &encode_directory(&entries),
+            &[],
+            b"abc",
+            Compression::None,
+            1,
+        );
+        let pm = PmTiles::open(&file).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::Truncated));
+    }
+
+    #[test]
+    fn brotli_and_zstd_are_unsupported() {
+        let entries = [Entry {
+            tile_id: 0,
+            offset: 0,
+            length: 3,
+            run_length: 1,
+        }];
+        let file = assemble(
+            &encode_directory(&entries),
+            &[],
+            b"abc",
+            Compression::None,
+            1,
+        );
+        for code in [3u8, 4] {
+            let mut f = file.clone();
+            f[97] = code;
+            assert!(matches!(
+                PmTiles::open(&f),
+                Err(PmError::UnsupportedCompression)
+            ));
+            let mut f = file.clone();
+            f[98] = code;
+            let pm = PmTiles::open(&f).unwrap();
+            assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::UnsupportedCompression));
+        }
+    }
+
+    #[test]
+    fn directory_inflating_past_limit_is_too_large() {
+        let zeros = vec![0u8; MAX_DIRECTORY_BYTES + 1];
+        let root = gzip(&zeros);
+        let mut file = assemble(&root, &[], &[], Compression::None, 1);
+        file[97] = 2;
+        assert!(matches!(PmTiles::open(&file), Err(PmError::TooLarge)));
+    }
+
+    #[test]
+    fn raw_tile_over_limit_is_too_large() {
+        let big = vec![1u8; MAX_TILE_BYTES + 1];
+        let entries = [Entry {
+            tile_id: 0,
+            offset: 0,
+            length: big.len() as u32,
+            run_length: 1,
+        }];
+        let file = assemble(&encode_directory(&entries), &[], &big, Compression::None, 1);
+        let pm = PmTiles::open(&file).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::TooLarge));
+    }
+
+    #[test]
+    fn corrupt_gzip_body_is_decompress_error() {
+        let mut bad = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        bad.extend_from_slice(&[0xff; 12]);
+        let entries = [Entry {
+            tile_id: 0,
+            offset: 0,
+            length: bad.len() as u32,
+            run_length: 1,
+        }];
+        let file = assemble(&encode_directory(&entries), &[], &bad, Compression::Gzip, 1);
+        let pm = PmTiles::open(&file).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::Decompress));
+    }
+
+    /// File with `levels` nested leaf directories above one tile (uncompressed).
+    fn chain(levels: usize) -> Vec<u8> {
+        let id = tile_hilbert_id(tid(0, 0, 0));
+        let mut leaves = Vec::new();
+        let mut dir = encode_directory(&[Entry {
+            tile_id: id,
+            offset: 0,
+            length: 2,
+            run_length: 1,
+        }]);
+        for _ in 0..levels {
+            let off = leaves.len() as u64;
+            leaves.extend_from_slice(&dir);
+            dir = encode_directory(&[Entry {
+                tile_id: id,
+                offset: off,
+                length: dir.len() as u32,
+                run_length: 0,
+            }]);
+        }
+        assemble(&dir, &leaves, b"ok", Compression::None, 1)
+    }
+
+    #[test]
+    fn leaf_depth_four_succeeds_five_fails() {
+        let f = chain(4);
+        let pm = PmTiles::open(&f).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)).unwrap().as_deref(), Some(&b"ok"[..]));
+        let f = chain(5);
+        let pm = PmTiles::open(&f).unwrap();
+        assert_eq!(pm.tile(tid(0, 0, 0)), Err(PmError::BadDirectory));
+    }
+
+    /// Writes the committed fuzz seeds. Run with `BRUMIE_WRITE_FUZZ_SEEDS=1`.
+    #[test]
+    fn write_fuzz_seeds() {
+        extern crate std;
+        if std::env::var_os("BRUMIE_WRITE_FUZZ_SEEDS").is_none() {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/pmtiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiles = sample();
+        std::fs::write(
+            dir.join("none.bin"),
+            write_pmtiles(&tiles, Compression::None),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("gzip.bin"),
+            write_pmtiles(&tiles, Compression::Gzip),
+        )
+        .unwrap();
+        std::fs::write(dir.join("leaf.bin"), chain(2)).unwrap();
     }
 }

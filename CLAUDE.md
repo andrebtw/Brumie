@@ -140,7 +140,7 @@ cargo test --workspace
 cargo build -p brumie-core --target riscv32imafc-unknown-none-elf
 cargo clippy --workspace -- -D warnings
 cargo fmt --check
-cd crates/core && cargo +nightly fuzz run <target> -- -max_total_time=60
+cd crates/core && cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=60
 ```
 
 ## Working rules for Claude

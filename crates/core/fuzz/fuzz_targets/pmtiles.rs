@@ -25,4 +25,17 @@ fuzz_target!(|data: &[u8]| {
         let y = (s >> 28) as u32 & if z < 32 { (1u32 << z).wrapping_sub(1) } else { u32::MAX };
         let _ = pm.tile(TileId { z, x, y });
     }
+    // 32 more ids that are always valid: z within the header's zoom range, x/y inside 2^z.
+    let h = pm.header();
+    let (lo, hi) = (h.min_zoom.min(31), h.max_zoom.min(31));
+    if lo <= hi {
+        for _ in 0..32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let z = lo + ((s >> 56) as u8) % (hi - lo + 1);
+            let mask = (1u32 << z) - 1;
+            let x = (s >> 8) as u32 & mask;
+            let y = (s >> 28) as u32 & mask;
+            let _ = pm.tile(TileId { z, x, y });
+        }
+    }
 });
