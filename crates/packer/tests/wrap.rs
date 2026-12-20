@@ -41,11 +41,14 @@ fn keygen_then_wrap_roundtrip() {
     let mode = std::fs::metadata(&secret).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(std::fs::read(&secret).unwrap().len(), 32);
+    let secret_before = std::fs::read(&secret).unwrap();
     let pubkey: [u8; 32] = std::fs::read(&public).unwrap().try_into().unwrap();
 
     // Refuses to overwrite an existing secret.
     let again = packer(&["keygen", "--out", s(&keys), "--name", "t"]);
     assert!(!again.status.success());
+    assert_eq!(std::fs::read(&secret).unwrap().len(), 32);
+    assert_eq!(std::fs::read(&secret).unwrap(), secret_before);
 
     let tiles = vec![(TileId { z: 0, x: 0, y: 0 }, b"tile-bytes".to_vec())];
     let pm = write_pmtiles(&tiles, Compression::Gzip);
@@ -135,5 +138,73 @@ fn wrap_rejects_bad_osm_date() {
         s(&dir.join("o")),
     ]);
     assert!(!out.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn build(dir: &Path, bounds: &str) -> Output {
+    // Key file does not exist: a valid build must get past bounds and fail on the key,
+    // before Planetiler is ever launched.
+    packer(&[
+        "build",
+        "--pbf",
+        "x.pbf",
+        &format!("--bounds={bounds}"),
+        "--planetiler",
+        "x.jar",
+        "--pack-id",
+        "x",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(&dir.join("missing.secret")),
+        "--key-id",
+        "0",
+        "--out",
+        s(&dir.join("o.brumiepack")),
+    ])
+}
+
+#[test]
+fn build_accepts_negative_longitudes() {
+    let dir = temp_dir("neg");
+    let out = build(&dir, "-4.5,47,-1,48");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(!err.contains("bounds"), "{err}");
+    assert!(err.contains("missing.secret"), "{err}");
+    // The space-separated form with a leading hyphen also parses.
+    let out = packer(&[
+        "build",
+        "--pbf",
+        "x",
+        "--bounds",
+        "-4.5,47,-1,48",
+        "--planetiler",
+        "x",
+        "--pack-id",
+        "x",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(&dir.join("missing.secret")),
+        "--key-id",
+        "0",
+        "--out",
+        s(&dir.join("o")),
+    ]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_rejects_bad_bounds_without_echo() {
+    let dir = temp_dir("bad");
+    let out = build(&dir, "12.3456,67.8901,11.2233,45.6677");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("invalid --bounds"), "{err}");
+    for n in ["12.3456", "67.8901", "11.2233", "45.6677"] {
+        assert!(!err.contains(n), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

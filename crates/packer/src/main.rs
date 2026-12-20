@@ -41,7 +41,7 @@ enum Cmd {
         #[arg(long)]
         pbf: PathBuf,
         /// minlon,minlat,maxlon,maxlat
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         bounds: String,
         #[arg(long)]
         planetiler: PathBuf,
@@ -99,6 +99,15 @@ fn run(cli: Cli) -> Result<(), String> {
             wrap: w,
         } => {
             parse_osm_date(&w.osm_date)?;
+            validate_bounds(&bounds)?;
+            read_secret(&w.key)?;
+            let parent = match w.out.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if !parent.is_dir() {
+                return Err("the --out directory does not exist".into());
+            }
             let tmp = w.out.with_extension("tmp.pmtiles");
             let job = planetiler::Job {
                 jar: &planetiler,
@@ -132,6 +141,35 @@ fn keygen(dir: &Path, name: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", pub_path.display()))?;
     println!("wrote {} and {}", secret_path.display(), pub_path.display());
     Ok(())
+}
+
+/// Checks `minlon,minlat,maxlon,maxlat`. Errors never echo the value.
+fn validate_bounds(s: &str) -> Result<(), String> {
+    let bad = || "invalid --bounds: expected minlon,minlat,maxlon,maxlat".to_string();
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad())?;
+    let [x0, y0, x1, y1] = v[..] else {
+        return Err(bad());
+    };
+    let ok = v.iter().all(|n| n.is_finite())
+        && (-180.0..=180.0).contains(&x0)
+        && (-180.0..=180.0).contains(&x1)
+        && (-90.0..=90.0).contains(&y0)
+        && (-90.0..=90.0).contains(&y1)
+        && x0 < x1
+        && y0 < y1;
+    if ok { Ok(()) } else { Err(bad()) }
+}
+
+fn read_secret(path: &Path) -> Result<SigningKey, String> {
+    let secret = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let secret: [u8; 32] = secret
+        .try_into()
+        .map_err(|_| format!("{} must be exactly 32 bytes", path.display()))?;
+    Ok(SigningKey::from_bytes(&secret))
 }
 
 fn parse_osm_date(s: &str) -> Result<u32, String> {
@@ -170,11 +208,7 @@ fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
     let data = fs::read(pmtiles).map_err(|e| format!("cannot read {}: {e}", pmtiles.display()))?;
     PmTiles::open(&data).map_err(|e| format!("not a PMTiles file ({e:?})"))?;
 
-    let secret = fs::read(&c.key).map_err(|e| format!("cannot read {}: {e}", c.key.display()))?;
-    let secret: [u8; 32] = secret
-        .try_into()
-        .map_err(|_| format!("{} must be exactly 32 bytes", c.key.display()))?;
-    let key = SigningKey::from_bytes(&secret);
+    let key = read_secret(&c.key)?;
 
     let info = PackInfo {
         pack_id: c.pack_id.clone(),
@@ -203,6 +237,23 @@ fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_validation() {
+        assert!(validate_bounds("-4.5,47,-1,48").is_ok());
+        assert!(validate_bounds("2.38,45.28,3.99,46.26").is_ok());
+        for b in [
+            "1,2,3",
+            "a,b,c,d",
+            "3,2,1,4",
+            "1,2,3,95",
+            "-200,1,3,4",
+            "nan,1,2,3",
+            "1,2,3,4,5",
+        ] {
+            assert!(validate_bounds(b).is_err(), "{b}");
+        }
+    }
 
     #[test]
     fn civil_dates() {

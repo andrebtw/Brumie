@@ -23,7 +23,7 @@ fi
 
 args=(build
     --pbf "$PBF"
-    --bounds "$BOUNDS"
+    --bounds="$BOUNDS"
     --planetiler "$JAR"
     --pack-id "$PACK_ID"
     --osm-date "$OSM_DATE"
