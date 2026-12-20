@@ -12,3 +12,4 @@ write = []
 test-util = []
 
 [dependencies]
+libm = "0.2"
