@@ -22,3 +22,10 @@ path = "fuzz_targets/mvt.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pmtiles"
+path = "fuzz_targets/pmtiles.rs"
+test = false
+doc = false
+bench = false
