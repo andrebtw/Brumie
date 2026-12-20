@@ -6,5 +6,7 @@
 extern crate alloc;
 
 pub mod geo;
+pub mod keys;
 pub mod mvt;
+pub mod pack;
 pub mod pmtiles;

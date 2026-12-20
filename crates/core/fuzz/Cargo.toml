@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 brumie-core = { path = "..", features = ["test-util"] }
+ed25519-dalek = { version = "2", default-features = false }
 
 [workspace]
 members = ["."]
@@ -26,6 +27,13 @@ bench = false
 [[bin]]
 name = "pmtiles"
 path = "fuzz_targets/pmtiles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
 test = false
 doc = false
 bench = false
