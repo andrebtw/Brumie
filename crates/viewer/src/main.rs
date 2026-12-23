@@ -2,6 +2,7 @@
 //! `brumie-viewer <pack> [--key <pub-file> --key-id <u8>]`: a desktop window
 //! that verifies a signed `.brumiepack` and draws its map.
 
+mod adapter;
 mod app;
 mod overlay;
 mod pack_source;

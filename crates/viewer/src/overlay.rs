@@ -130,6 +130,31 @@ enum Anchor {
     BottomRight,
 }
 
+/// Where a `label`-sized bitmap goes on a `surface`-sized target, both in
+/// physical pixels: `[x, y, width, height]`. The margin is 8 px × `scale`;
+/// on a surface too small for the label, the margin shrinks and the label is
+/// scaled down, so it always stays fully inside (the attribution must stay
+/// visible on every map screen).
+fn place_label(anchor: Anchor, surface: (u32, u32), label: (u32, u32), scale: f32) -> [f32; 4] {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (sw, sh) = (surface.0.max(1) as f32, surface.1.max(1) as f32);
+    let margin = (8.0 * scale).min(sw.min(sh) / 4.0);
+    let (lw, lh) = (label.0.max(1) as f32, label.1.max(1) as f32);
+    let fit = ((sw - 2.0 * margin) / lw)
+        .min((sh - 2.0 * margin) / lh)
+        .min(1.0);
+    let (w, h) = (lw * fit, lh * fit);
+    let (x, y) = match anchor {
+        Anchor::TopLeft => (margin, margin),
+        Anchor::BottomRight => (sw - w - margin, sh - h - margin),
+    };
+    [x, y, w, h]
+}
+
 struct Label {
     key: (String, bool, u32),
     size: (u32, u32),
@@ -347,12 +372,7 @@ impl Overlay {
                 self.attribution.as_ref()
             }
             .expect("label was just built");
-            let (w, h) = (label.size.0 as f32, label.size.1 as f32);
-            let margin = 8.0 * scale;
-            let (x0, y0) = match anchor {
-                Anchor::TopLeft => (margin, margin),
-                Anchor::BottomRight => (size.0 as f32 - w - margin, size.1 as f32 - h - margin),
-            };
+            let [x0, y0, w, h] = place_label(anchor, size, label.size, scale);
             let to_ndc =
                 |x: f32, y: f32| [x / size.0 as f32 * 2.0 - 1.0, 1.0 - y / size.1 as f32 * 2.0];
             let (a, b) = (to_ndc(x0, y0), to_ndc(x0 + w, y0 + h));
@@ -435,6 +455,58 @@ mod tests {
             "© OpenStreetMap contributors"
         );
         assert_eq!(attribution_text(&manifest("© OSM x")), "© OSM x");
+    }
+
+    /// Asserts `r` lies inside a `surface`-sized target.
+    fn assert_inside(r: [f32; 4], surface: (u32, u32)) {
+        let [x, y, w, h] = r;
+        let (sw, sh) = (surface.0 as f32, surface.1 as f32);
+        assert!(w > 0.0 && h > 0.0, "{r:?} is empty");
+        assert!(x >= 0.0 && y >= 0.0, "{r:?} starts outside {surface:?}");
+        assert!(
+            x + w <= sw + 1e-3 && y + h <= sh + 1e-3,
+            "{r:?} ends outside {surface:?}"
+        );
+    }
+
+    #[test]
+    fn attribution_sits_bottom_right() {
+        // The window from the manual check: 783 x 766 px at scale 1.
+        let r = place_label(Anchor::BottomRight, (783, 766), (203, 29), 1.0);
+        assert_eq!(r, [572.0, 729.0, 203.0, 29.0]);
+        let r = place_label(Anchor::TopLeft, (783, 766), (500, 29), 1.0);
+        assert_eq!(r, [8.0, 8.0, 500.0, 29.0]);
+        // HiDPI: label and margin scale together.
+        let r = place_label(Anchor::BottomRight, (2048, 1440), (406, 58), 2.0);
+        assert_eq!(
+            r,
+            [2048.0 - 406.0 - 16.0, 1440.0 - 58.0 - 16.0, 406.0, 58.0]
+        );
+    }
+
+    #[test]
+    fn labels_stay_inside_any_surface() {
+        let surfaces = [
+            (1, 1),
+            (40, 20),
+            (150, 400),
+            (783, 766),
+            (1024, 720),
+            (3840, 2160),
+        ];
+        for surface in surfaces {
+            for scale in [0.0, 0.5, 1.0, 1.25, 2.0, 3.0, f32::NAN] {
+                for anchor in [Anchor::TopLeft, Anchor::BottomRight] {
+                    let s = if scale.is_finite() {
+                        scale.max(0.5)
+                    } else {
+                        1.0
+                    };
+                    let label = ((203.0 * s) as u32, (29.0 * s) as u32);
+                    assert_inside(place_label(anchor, surface, label, scale), surface);
+                }
+            }
+        }
     }
 
     #[test]

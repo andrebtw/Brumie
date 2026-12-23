@@ -21,32 +21,6 @@ const ZOOM_PER_LINE: f64 = 0.5;
 /// Pixels of touchpad scroll per zoom level.
 const PIXELS_PER_ZOOM: f64 = 200.0;
 
-/// Picks an adapter: hardware first, then the software fallback.
-fn pick_adapter(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'_>,
-) -> Result<wgpu::Adapter, String> {
-    for fallback in [false, true] {
-        let found = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: fallback,
-            compatible_surface: Some(surface),
-            apply_limit_buckets: false,
-        }));
-        if let Ok(adapter) = found {
-            let info = adapter.get_info();
-            eprintln!(
-                "GPU adapter: {} ({:?}, software: {})",
-                info.name,
-                info.backend,
-                fallback || info.device_type == wgpu::DeviceType::Cpu
-            );
-            return Ok(adapter);
-        }
-    }
-    Err("no usable GPU adapter (hardware or software) found".to_string())
-}
-
 struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -113,13 +87,15 @@ impl App {
                 )
                 .map_err(|e| format!("cannot create window: {e}"))?,
         );
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
-        ));
+        // WGPU_BACKEND and the other wgpu variables are read here.
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(event_loop.owned_display_handle()),
+            ));
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("cannot create surface: {e}"))?;
-        let adapter = pick_adapter(&instance, &surface)?;
+        let adapter = crate::adapter::pick(&instance, &surface)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("brumie viewer"),
             ..Default::default()
@@ -135,6 +111,12 @@ impl App {
             config.format = f;
         }
         surface.configure(&device, &config);
+        eprintln!(
+            "surface: {}x{} px, scale factor {}",
+            config.width,
+            config.height,
+            window.scale_factor()
+        );
         let map = MapRenderer::new(&device, config.format);
         let overlay = Overlay::new(&device, config.format);
         Ok(Gfx {
@@ -158,6 +140,14 @@ impl App {
             g.config.width = size.width;
             g.config.height = size.height;
             g.surface.configure(&g.device, &g.config);
+            // Sizes only, never map positions: helps check the window fits
+            // the screen (the attribution sits in its bottom-right corner).
+            eprintln!(
+                "surface: {}x{} px, scale factor {}",
+                size.width,
+                size.height,
+                g.window.scale_factor()
+            );
         }
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
@@ -172,8 +162,11 @@ impl App {
             }
             _ => return,
         };
-        self.camera.width = size.width;
-        self.camera.height = size.height;
+        // Draw for the texture actually acquired, so the map fills it and
+        // the overlay's bottom-right anchor is its real corner.
+        let target = (frame.texture.width(), frame.texture.height());
+        self.camera.width = target.0;
+        self.camera.height = target.1;
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -188,7 +181,7 @@ impl App {
             &g.device,
             &g.queue,
             &view,
-            (size.width, size.height),
+            target,
             g.window.scale_factor() as f32,
             self.is_night,
             &self.status,
