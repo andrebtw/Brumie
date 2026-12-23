@@ -221,9 +221,40 @@ mod tests {
             let t = cam(z, 4000, 4000).visible_tiles(0, 14);
             assert!(!t.is_empty() && t.len() <= 256, "zoom {z}: {}", t.len());
         }
-        // Last resort: min_zoom forces a big set.
-        let t = cam(10.0, 4000, 4000).visible_tiles(10, 14);
+    }
+
+    fn off_center() -> Camera {
+        Camera {
+            center: WorldPoint {
+                x: 0.5003,
+                y: 0.5003,
+            },
+            zoom: 10.0,
+            width: 4000,
+            height: 4000,
+        }
+    }
+
+    #[test]
+    fn too_many_tiles_drops_zoom() {
+        // At z10 the span is 17x17 = 289 tiles, so the zoom drops to z9.
+        let t = off_center().visible_tiles(0, 14);
         assert!(!t.is_empty() && t.len() <= 256);
+        assert!(t.iter().all(|r| r.draw.z == 9));
+    }
+
+    #[test]
+    fn min_zoom_forces_center_window() {
+        // Cannot drop below z10: keep a 16x16 window around the center tile.
+        let t = off_center().visible_tiles(10, 14);
+        assert_eq!(t.len(), 256);
+        assert!(t.iter().all(|r| r.draw.z == 10));
+        let c = TileId {
+            z: 10,
+            x: 512,
+            y: 512,
+        };
+        assert!(t.iter().any(|r| r.draw == c));
     }
 
     #[test]
