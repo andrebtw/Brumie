@@ -10,3 +10,5 @@ pub mod keys;
 pub mod mvt;
 pub mod pack;
 pub mod pmtiles;
+pub mod style;
+pub mod view;
