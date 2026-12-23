@@ -9,7 +9,7 @@ use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
-use brumie_render_wgpu::{TileSource, render_to_rgba};
+use brumie_render_wgpu::{HeadlessBackend, TileSource, render_to_rgba, render_to_rgba_on};
 use std::path::{Path, PathBuf};
 
 const SYNTH_TILE: TileId = TileId {
@@ -192,15 +192,20 @@ impl TileSource for PackTiles<'_> {
     }
 }
 
-#[test]
-fn reference_clermont() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
-    let bytes = std::fs::read(root.join("clermont.brumiepack")).unwrap();
-    let key: [u8; 32] = std::fs::read(root.join("dev.pub"))
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata")
+        .join(name)
+}
+
+/// The Clermont fixture's map tiles (from `testdata/clermont.brumiepack`)
+/// and the camera of `clermont_day.png`.
+fn clermont(pack_bytes: &[u8]) -> (PackTiles<'_>, Camera) {
+    let key: [u8; 32] = std::fs::read(testdata("dev.pub"))
         .unwrap()
         .try_into()
         .unwrap();
-    let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open pack");
+    let pack = Pack::open(pack_bytes, &[(0, PublicKey(key))]).expect("open pack");
     pack.verify_sections().expect("verify pack");
     let tiles = PmTiles::open(pack.section(SectionKind::MapTiles).unwrap()).expect("pmtiles");
     let camera = Camera {
@@ -209,12 +214,39 @@ fn reference_clermont() {
         width: 512,
         height: 512,
     };
-    check(
-        "clermont_day.png",
-        &camera,
-        &Style::day(),
-        &PackTiles(tiles),
+    (PackTiles(tiles), camera)
+}
+
+#[test]
+fn gl_frame_covers_whole_target() {
+    // On GL the MSAA resolve is a framebuffer blit, which the scissor test
+    // also clips: every pixel must still be written (opaque), not only the
+    // last tile's scissor rect.
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    let Some(img) = render_to_rgba_on(HeadlessBackend::Gl, &camera, &Style::day(), &tiles) else {
+        eprintln!("SKIPPED gl_frame_covers_whole_target: no GL adapter available");
+        return;
+    };
+    let unwritten = img
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] != 255)
+        .count();
+    assert_eq!(
+        unwritten,
+        0,
+        "{unwritten} of {} pixels not written",
+        img.len() / 4
     );
+}
+
+#[test]
+fn reference_clermont() {
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    check("clermont_day.png", &camera, &Style::day(), &tiles);
 }
 
 #[test]

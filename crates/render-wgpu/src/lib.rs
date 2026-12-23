@@ -362,6 +362,10 @@ impl MapRenderer {
                 pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..tile.index_count, 0, 0..1);
             }
+            // The GL backend resolves MSAA with a framebuffer blit at the end
+            // of the pass, and the blit is clipped by the scissor still set:
+            // without this only the last tile's rect reaches `target`.
+            pass.set_scissor_rect(0, 0, w, h);
         }
         queue.submit([encoder.finish()]);
     }
@@ -389,16 +393,30 @@ fn clear_color(c: Rgba, srgb: bool) -> wgpu::Color {
     }
 }
 
-/// Requests the CPU fallback adapter (lavapipe/llvmpipe on Linux) on Vulkan,
-/// so results do not depend on the host GPU. `None` if there is none.
-fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+/// Backend of the headless test device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadlessBackend {
+    /// The CPU fallback adapter (lavapipe/llvmpipe on Linux) on Vulkan, so
+    /// results do not depend on the host GPU. Used by the reference images.
+    Vulkan,
+    /// The default OpenGL adapter. GL implements some operations (such as
+    /// MSAA resolves) differently, so a few tests also run there.
+    Gl,
+}
+
+/// A headless device on `backend`. `None` if there is none.
+fn headless_device(backend: HeadlessBackend) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let (backends, force_fallback_adapter) = match backend {
+        HeadlessBackend::Vulkan => (wgpu::Backends::VULKAN, true),
+        HeadlessBackend::Gl => (wgpu::Backends::GL, false),
+    };
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::None,
-        force_fallback_adapter: true,
+        force_fallback_adapter,
         ..Default::default()
     }))
     .ok()?;
@@ -409,17 +427,35 @@ fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-/// One headless device per process, used by one caller at a time: lavapipe
-/// was seen to crash (SIGSEGV, about 1 run in 20) when parallel tests each
-/// created their own Vulkan instance and device.
-static HEADLESS: OnceLock<Option<Mutex<(wgpu::Device, wgpu::Queue)>>> = OnceLock::new();
+type SharedDevice = OnceLock<Option<Mutex<(wgpu::Device, wgpu::Queue)>>>;
 
-/// Test helper: renders one frame with a headless device and returns it as
-/// tightly packed RGBA8 (`width * height * 4` bytes). `None` if no adapter
-/// is available.
+/// One headless device per backend and process, used by one caller at a
+/// time: lavapipe was seen to crash (SIGSEGV, about 1 run in 20) when
+/// parallel tests each created their own Vulkan instance and device.
+static HEADLESS_VULKAN: SharedDevice = OnceLock::new();
+static HEADLESS_GL: SharedDevice = OnceLock::new();
+
+/// Test helper: renders one frame with the headless Vulkan fallback device
+/// and returns it as tightly packed RGBA8 (`width * height * 4` bytes).
+/// `None` if no adapter is available.
 pub fn render_to_rgba(camera: &Camera, style: &Style, source: &dyn TileSource) -> Option<Vec<u8>> {
-    let shared = HEADLESS
-        .get_or_init(|| headless_device().map(Mutex::new))
+    render_to_rgba_on(HeadlessBackend::Vulkan, camera, style, source)
+}
+
+/// [`render_to_rgba`] on a chosen backend. The target starts zeroed
+/// (transparent black), so pixels the frame never wrote have alpha 0.
+pub fn render_to_rgba_on(
+    backend: HeadlessBackend,
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+) -> Option<Vec<u8>> {
+    let cell = match backend {
+        HeadlessBackend::Vulkan => &HEADLESS_VULKAN,
+        HeadlessBackend::Gl => &HEADLESS_GL,
+    };
+    let shared = cell
+        .get_or_init(|| headless_device(backend).map(Mutex::new))
         .as_ref()?;
     let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     let (device, queue) = (&guard.0, &guard.1);
