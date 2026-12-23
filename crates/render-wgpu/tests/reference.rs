@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Reference-image tests. Run with `BRUMIE_UPDATE_REFS=1` to rewrite the PNGs.
+
+use brumie_core::geo::{TileId, WorldPoint, project, tile_origin, tile_size};
+use brumie_core::mvt::{
+    Feature, GeomType, Geometry, Layer, Polygon, Tile, Value, encode, encode_geometry,
+};
+use brumie_core::pack::{Pack, PublicKey, SectionKind};
+use brumie_core::pmtiles::PmTiles;
+use brumie_core::style::Style;
+use brumie_core::view::Camera;
+use brumie_render_wgpu::{TileSource, render_to_rgba};
+use std::path::{Path, PathBuf};
+
+const SYNTH_TILE: TileId = TileId {
+    z: 14,
+    x: 8_330,
+    y: 5_860,
+};
+
+/// One synthetic z14 tile: water, park, building and a motorway.
+struct Synthetic(Vec<u8>);
+
+impl Synthetic {
+    fn new() -> Self {
+        let square = |x0: i32, y0: i32, x1: i32, y1: i32| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let layer =
+            |name: &str, kind, g: Geometry, tags: Vec<u32>, keys: Vec<String>, values| Layer {
+                name: name.into(),
+                extent: 4096,
+                keys,
+                values,
+                features: vec![Feature {
+                    id: None,
+                    kind,
+                    tags,
+                    geometry: encode_geometry(&g),
+                }],
+            };
+        let water = Geometry::Polygons(vec![Polygon {
+            exterior: square(-64, -64, 2200, 1800).to_vec(),
+            holes: vec![
+                // A small island; holes wind the other way.
+                vec![[800, 600], [800, 1000], [1200, 1000], [1200, 600]],
+            ],
+        }]);
+        let park = Geometry::Polygons(vec![Polygon {
+            exterior: square(2500, 2400, 4160, 4160).to_vec(),
+            holes: vec![],
+        }]);
+        let building = Geometry::Polygons(vec![Polygon {
+            exterior: vec![[600, 2600], [1500, 2500], [1600, 3400], [700, 3500]],
+            holes: vec![],
+        }]);
+        let motorway = Geometry::Lines(vec![vec![[-64, 3900], [1800, 2200], [4160, 1500]]]);
+        let tile = Tile {
+            layers: vec![
+                layer("water", GeomType::Polygon, water, vec![], vec![], vec![]),
+                layer("park", GeomType::Polygon, park, vec![], vec![], vec![]),
+                layer(
+                    "building",
+                    GeomType::Polygon,
+                    building,
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                layer(
+                    "transportation",
+                    GeomType::LineString,
+                    motorway,
+                    vec![0, 0],
+                    vec!["class".into()],
+                    vec![Value::String("motorway".into())],
+                ),
+            ],
+        };
+        Synthetic(encode(&tile))
+    }
+
+    fn camera() -> Camera {
+        let o = tile_origin(SYNTH_TILE);
+        let half = tile_size(SYNTH_TILE.z) / 2.0;
+        Camera {
+            center: WorldPoint {
+                x: o.x + half,
+                y: o.y + half,
+            },
+            zoom: f64::from(SYNTH_TILE.z),
+            width: 256,
+            height: 256,
+        }
+    }
+}
+
+impl TileSource for Synthetic {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        (id == SYNTH_TILE).then(|| self.0.clone())
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        (14, 14)
+    }
+}
+
+fn ref_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/ref")
+        .join(name)
+}
+
+fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(rgba).unwrap();
+}
+
+fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("missing reference {}: {e}", path.display()));
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; dec.output_buffer_size().unwrap()];
+    let info = dec.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+/// Renders and compares against `tests/ref/<name>`: every channel within 2,
+/// except at most 0.1 % of pixels.
+fn check(name: &str, camera: &Camera, style: &Style, source: &dyn TileSource) {
+    let Some(img) = render_to_rgba(camera, style, source) else {
+        eprintln!("SKIPPED {name}: no wgpu adapter (Vulkan fallback/lavapipe) available");
+        return;
+    };
+    let (w, h) = (camera.width, camera.height);
+    assert_eq!(img.len(), (w * h * 4) as usize);
+    let path = ref_path(name);
+    if std::env::var_os("BRUMIE_UPDATE_REFS").is_some_and(|v| v == "1") {
+        write_png(&path, w, h, &img);
+        eprintln!("wrote {}", path.display());
+        return;
+    }
+    let (rw, rh, reference) = read_png(&path);
+    assert_eq!((rw, rh), (w, h), "{name}: size differs");
+    let bad = img
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
+        .count();
+    let allowed = (w * h) as usize / 1000;
+    assert!(
+        bad <= allowed,
+        "{name}: {bad} pixels differ (allowed {allowed})"
+    );
+}
+
+#[test]
+fn reference_day() {
+    check(
+        "synthetic_day.png",
+        &Synthetic::camera(),
+        &Style::day(),
+        &Synthetic::new(),
+    );
+}
+
+#[test]
+fn reference_night() {
+    check(
+        "synthetic_night.png",
+        &Synthetic::camera(),
+        &Style::night(),
+        &Synthetic::new(),
+    );
+}
+
+struct PackTiles<'a>(PmTiles<'a>);
+
+impl TileSource for PackTiles<'_> {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        self.0.tile(id).ok().flatten()
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        let h = self.0.header();
+        (h.min_zoom, h.max_zoom)
+    }
+}
+
+#[test]
+fn reference_clermont() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+    let bytes = std::fs::read(root.join("clermont.brumiepack")).unwrap();
+    let key: [u8; 32] = std::fs::read(root.join("dev.pub"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open pack");
+    pack.verify_sections().expect("verify pack");
+    let tiles = PmTiles::open(pack.section(SectionKind::MapTiles).unwrap()).expect("pmtiles");
+    let camera = Camera {
+        center: project(tiles.header().center),
+        zoom: 15.0,
+        width: 512,
+        height: 512,
+    };
+    check(
+        "clermont_day.png",
+        &camera,
+        &Style::day(),
+        &PackTiles(tiles),
+    );
+}
+
+#[test]
+fn reference_renders_synthetic_content() {
+    // Guards against a renderer that only clears: the tile must add colours.
+    let Some(img) = render_to_rgba(&Synthetic::camera(), &Style::day(), &Synthetic::new()) else {
+        eprintln!("SKIPPED reference_renders_synthetic_content: no wgpu adapter available");
+        return;
+    };
+    let bg = Style::day().background.0;
+    let painted = img.as_chunks::<4>().0.iter().filter(|p| **p != bg).count();
+    // Water, park, building and motorway cover about 45 % of the tile.
+    assert!(painted > img.len() / 4 / 3, "only {painted} painted pixels");
+}
+
+#[test]
+fn night_background_is_graphite() {
+    let cam = Synthetic::camera();
+    let Some(img) = render_to_rgba(&cam, &Style::night(), &Synthetic::new()) else {
+        eprintln!("SKIPPED night_background_is_graphite: no wgpu adapter available");
+        return;
+    };
+    // (200, 20) is outside every synthetic feature.
+    let i = (20 * cam.width as usize + 200) * 4;
+    assert_eq!(img[i..i + 4], [0x11, 0x14, 0x18, 0xff]);
+}

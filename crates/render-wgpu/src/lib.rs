@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! wgpu map renderer: tessellates MVT tiles from the core and draws them.
+//! The core never depends on this crate.
+
+pub mod cache;
+pub mod tessellate;
+
+pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
+pub use tessellate::{DrawRange, MESH_EXTENT, TileMesh, Vertex, tessellate_tile};
+
+use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
+use brumie_core::mvt;
+use brumie_core::pmtiles::PmTiles;
+use brumie_core::style::{Rgba, Style};
+use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_VISIBLE_TILES};
+use std::sync::{Mutex, OnceLock};
+use wgpu::util::DeviceExt;
+
+/// MSAA sample count of the map pass.
+const SAMPLE_COUNT: u32 = 4;
+
+/// Where the renderer gets decompressed MVT tiles from.
+pub trait TileSource {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>>;
+    /// `(min_zoom, max_zoom)` of the available tiles.
+    fn zoom_range(&self) -> (u8, u8);
+}
+
+/// A PMTiles archive (for example a pack's map section). Read errors count as
+/// missing tiles.
+impl TileSource for PmTiles<'_> {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        PmTiles::tile(self, id).ok().flatten()
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        let h = self.header();
+        (h.min_zoom, h.max_zoom)
+    }
+}
+
+/// Style zoom for a camera zoom: `floor(zoom)` clamped to `0..=20`.
+fn style_zoom(zoom: f64) -> u8 {
+    if zoom.is_nan() {
+        0
+    } else {
+        zoom.clamp(0.0, MAX_CAMERA_ZOOM).floor() as u8
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TileUniform {
+    scale: [f32; 2],
+    offset: [f32; 2],
+    srgb_target: f32,
+    _pad: [f32; 3],
+}
+
+/// A tile's mesh on the GPU. `None` in the cache means "nothing to draw".
+struct GpuTile {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct Msaa {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+pub struct MapRenderer {
+    format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    uniforms: wgpu::Buffer,
+    uniform_stride: u64,
+    bind_group: wgpu::BindGroup,
+    staging: Vec<u8>,
+    msaa: Option<Msaa>,
+    cache: TileCache<Option<GpuTile>>,
+    style: StyleGeneration,
+}
+
+/// Counts style changes so cached tiles of an old style are never reused.
+#[derive(Default)]
+struct StyleGeneration {
+    last: Option<Style>,
+    generation: u64,
+}
+
+impl StyleGeneration {
+    /// Returns the generation of `style`, bumping it when `style` differs
+    /// from the previous one.
+    fn update(&mut self, style: &Style) -> u64 {
+        if self.last.as_ref() != Some(style) {
+            if self.last.is_some() {
+                self.generation += 1;
+            }
+            self.last = Some(style.clone());
+        }
+        self.generation
+    }
+}
+
+impl MapRenderer {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("brumie map shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let uniform_size = size_of::<TileUniform>() as u64;
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let uniform_stride = uniform_size.div_ceil(align) * align;
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("brumie tile uniforms"),
+            size: uniform_stride * MAX_VISIBLE_TILES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("brumie tile layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(uniform_size),
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("brumie tile bind group"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniforms,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(uniform_size),
+                }),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("brumie map pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let vertex_attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("brumie map pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &vertex_attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: SAMPLE_COUNT,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        MapRenderer {
+            format,
+            pipeline,
+            uniforms,
+            uniform_stride,
+            bind_group,
+            staging: Vec::with_capacity(uniform_stride as usize * MAX_VISIBLE_TILES),
+            msaa: None,
+            cache: TileCache::new(),
+            style: StyleGeneration::default(),
+        }
+    }
+
+    /// (Re)creates the multisampled color target when the size changes.
+    fn ensure_msaa(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.msaa.as_ref().is_none_or(|m| m.size != size) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("brumie msaa"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: SAMPLE_COUNT,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            self.msaa = Some(Msaa {
+                view: tex.create_view(&Default::default()),
+                size,
+            });
+        }
+    }
+
+    /// Decodes, tessellates and uploads one tile. `None` if there is nothing
+    /// to draw (missing tile, undecodable tile, or no matching features).
+    fn prepare(
+        device: &wgpu::Device,
+        source: &dyn TileSource,
+        id: TileId,
+        style: &Style,
+        zs: u8,
+    ) -> Option<GpuTile> {
+        let bytes = source.tile(id)?;
+        let tile = mvt::decode(&bytes).ok()?;
+        let mesh = tessellate_tile(&tile, style, zs, id.z);
+        if mesh.indices.is_empty() {
+            return None;
+        }
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("brumie tile vertices"),
+            contents: bytemuck::cast_slice(&mesh.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("brumie tile indices"),
+            contents: bytemuck::cast_slice(&mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Some(GpuTile {
+            vertices,
+            indices,
+            index_count: mesh.indices.len() as u32,
+        })
+    }
+
+    /// Draws one frame into `target`, which must be `camera.width` ×
+    /// `camera.height` pixels in the format given to [`MapRenderer::new`].
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        camera: &Camera,
+        style: &Style,
+        source: &dyn TileSource,
+    ) {
+        if camera.width == 0 || camera.height == 0 {
+            return;
+        }
+        let generation = self.style.update(style);
+        let zs = style_zoom(camera.zoom);
+        let (lo, hi) = source.zoom_range();
+        let requests = camera.visible_tiles(lo, hi);
+        let (w, h) = (camera.width, camera.height);
+        let srgb = self.format != self.format.remove_srgb_suffix();
+
+        // Prepare missing tiles. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
+        // are visible and they are the most recently used, so preparing one
+        // never evicts another visible tile.
+        for req in &requests {
+            let key = CacheKey {
+                tile: req.source,
+                generation,
+                style_zoom: zs,
+            };
+            if self.cache.get(&key).is_none() {
+                let gpu = Self::prepare(device, source, req.source, style, zs);
+                self.cache.insert(key, gpu);
+            }
+        }
+
+        // Per-tile transforms and scissor rects. In Plan 1 `source == draw`;
+        // the mesh is in source-tile units placed at the draw tile.
+        let mut draws: Vec<(CacheKey, [u32; 4], u32)> = Vec::with_capacity(requests.len());
+        self.staging.clear();
+        for req in &requests {
+            let key = CacheKey {
+                tile: req.source,
+                generation,
+                style_zoom: zs,
+            };
+            if !matches!(self.cache.peek(&key), Some(Some(_))) {
+                continue;
+            }
+            let o = tile_origin(req.draw);
+            let s = tile_size(req.draw.z);
+            let p0 = camera.world_to_screen(o);
+            let p1 = camera.world_to_screen(WorldPoint {
+                x: o.x + s,
+                y: o.y + s,
+            });
+            let clampx = |v: f32| v.round().clamp(0.0, w as f32) as u32;
+            let clampy = |v: f32| v.round().clamp(0.0, h as f32) as u32;
+            let (x0, x1, y0, y1) = (clampx(p0[0]), clampx(p1[0]), clampy(p0[1]), clampy(p1[1]));
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let (fw, fh) = (w as f32, h as f32);
+            let u = TileUniform {
+                scale: [
+                    (p1[0] - p0[0]) / MESH_EXTENT * 2.0 / fw,
+                    -(p1[1] - p0[1]) / MESH_EXTENT * 2.0 / fh,
+                ],
+                offset: [p0[0] * 2.0 / fw - 1.0, 1.0 - p0[1] * 2.0 / fh],
+                srgb_target: if srgb { 1.0 } else { 0.0 },
+                _pad: [0.0; 3],
+            };
+            let offset = self.staging.len() as u32;
+            self.staging.extend_from_slice(bytemuck::bytes_of(&u));
+            self.staging
+                .resize(offset as usize + self.uniform_stride as usize, 0);
+            draws.push((key, [x0, y0, x1 - x0, y1 - y0], offset));
+        }
+        if !self.staging.is_empty() {
+            queue.write_buffer(&self.uniforms, 0, &self.staging);
+        }
+
+        let clear = clear_color(style.background, srgb);
+        self.ensure_msaa(device, (w, h));
+        let msaa = &self.msaa.as_ref().expect("created above").view;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("brumie map frame"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("brumie map pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: msaa,
+                    depth_slice: None,
+                    resolve_target: Some(target),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            for (key, [x, y, sw, sh], offset) in &draws {
+                let Some(Some(tile)) = self.cache.peek(key) else {
+                    continue;
+                };
+                pass.set_scissor_rect(*x, *y, *sw, *sh);
+                pass.set_bind_group(0, &self.bind_group, &[*offset]);
+                pass.set_vertex_buffer(0, tile.vertices.slice(..));
+                pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..tile.index_count, 0, 0..1);
+            }
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+fn clear_color(c: Rgba, srgb: bool) -> wgpu::Color {
+    let ch = |v: u8| {
+        let f = f64::from(v) / 255.0;
+        if srgb {
+            if f <= 0.04045 {
+                f / 12.92
+            } else {
+                ((f + 0.055) / 1.055).powf(2.4)
+            }
+        } else {
+            f
+        }
+    };
+    let [r, g, b, a] = c.0;
+    wgpu::Color {
+        r: ch(r),
+        g: ch(g),
+        b: ch(b),
+        a: f64::from(a) / 255.0,
+    }
+}
+
+/// Requests the CPU fallback adapter (lavapipe/llvmpipe on Linux) on Vulkan,
+/// so results do not depend on the host GPU. `None` if there is none.
+fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .ok()?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("brumie headless"),
+        ..Default::default()
+    }))
+    .ok()
+}
+
+/// One headless device per process, used by one caller at a time: lavapipe
+/// was seen to crash (SIGSEGV, about 1 run in 20) when parallel tests each
+/// created their own Vulkan instance and device.
+static HEADLESS: OnceLock<Option<Mutex<(wgpu::Device, wgpu::Queue)>>> = OnceLock::new();
+
+/// Test helper: renders one frame with a headless device and returns it as
+/// tightly packed RGBA8 (`width * height * 4` bytes). `None` if no adapter
+/// is available.
+pub fn render_to_rgba(camera: &Camera, style: &Style, source: &dyn TileSource) -> Option<Vec<u8>> {
+    let shared = HEADLESS
+        .get_or_init(|| headless_device().map(Mutex::new))
+        .as_ref()?;
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let (device, queue) = (&guard.0, &guard.1);
+    let (w, h) = (camera.width.max(1), camera.height.max(1));
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("brumie headless target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&Default::default());
+    let mut renderer = MapRenderer::new(device, format);
+    let cam = Camera {
+        width: w,
+        height: h,
+        ..*camera
+    };
+    renderer.render(device, queue, &view, &cam, style, source);
+
+    let row = w * 4;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("brumie readback"),
+        size: u64::from(padded) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map readback buffer"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("wait for GPU");
+    let data = slice.get_mapped_range().expect("mapped readback");
+    let mut out = Vec::with_capacity((row * h) as usize);
+    for r in 0..h as usize {
+        let start = r * padded as usize;
+        out.extend_from_slice(&data[start..start + row as usize]);
+    }
+    drop(data);
+    readback.unmap();
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_generation_bumps_only_on_change() {
+        let mut g = StyleGeneration::default();
+        let day = Style::day();
+        assert_eq!(g.update(&day), 0);
+        assert_eq!(g.update(&Style::day()), 0);
+        assert_eq!(g.update(&Style::night()), 1);
+        assert_eq!(g.update(&Style::night()), 1);
+        assert_eq!(g.update(&day), 2);
+    }
+
+    #[test]
+    fn style_zoom_is_floor_clamped() {
+        assert_eq!(style_zoom(15.9), 15);
+        assert_eq!(style_zoom(-3.0), 0);
+        assert_eq!(style_zoom(42.0), 20);
+        assert_eq!(style_zoom(f64::NAN), 0);
+        assert_eq!(style_zoom(f64::INFINITY), 20);
+    }
+}

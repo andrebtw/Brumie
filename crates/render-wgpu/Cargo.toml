@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-render-wgpu"
+version = "0.0.0"
+description = "wgpu map renderer for Brumie (phones and desktop)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+brumie-core = { path = "../core" }
+bytemuck = { version = "1", features = ["derive"] }
+lyon_tessellation = "1"
+pollster = "0.4"
+wgpu = "31"
+
+[dev-dependencies]
+brumie-core = { path = "../core", features = ["test-util"] }
+png = "0.18"
