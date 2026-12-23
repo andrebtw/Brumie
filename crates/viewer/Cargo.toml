@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-viewer"
+version = "0.0.0"
+description = "Desktop viewer for signed Brumie packs"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "brumie-viewer"
+path = "src/main.rs"
+
+[dependencies]
+brumie-core = { path = "../core" }
+brumie-render-wgpu = { path = "../render-wgpu" }
+clap = { version = "4", features = ["derive"] }
+cosmic-text = "0.19"
+memmap2 = "0.9"
+pollster = "0.4"
+wgpu = "31"
+winit = "0.30"
