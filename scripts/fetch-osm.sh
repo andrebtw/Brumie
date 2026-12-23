@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p data
 
-PBF_URL="https://download.geofabrik.de/europe/france/auvergne-rhone-alpes-latest.osm.pbf"
+PBF_URL="https://download.geofabrik.de/europe/france/auvergne/auvergne-latest.osm.pbf"
 PLANETILER_SHA256="f310bd0413e2e4512b27f4046d418664e8e1d3bf31603c2a70e23de06c167e4d"
 PLANETILER_URL="https://github.com/onthegomap/planetiler/releases/download/v0.10.2/planetiler.jar"
 
@@ -21,6 +21,6 @@ fetch() {
     mv "$dest.part" "$dest"
 }
 
-fetch "$PBF_URL" data/auvergne-rhone-alpes-latest.osm.pbf
+fetch "$PBF_URL" data/auvergne-latest.osm.pbf
 fetch "$PLANETILER_URL" data/planetiler-0.10.2.jar
 echo "$PLANETILER_SHA256  data/planetiler-0.10.2.jar" | sha256sum -c -

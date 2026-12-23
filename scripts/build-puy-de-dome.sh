@@ -10,7 +10,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PBF=data/auvergne-rhone-alpes-latest.osm.pbf
+PBF=data/auvergne-latest.osm.pbf
 JAR=data/planetiler-0.10.2.jar
 BOUNDS="${BOUNDS:-2.38,45.28,3.99,46.26}"
 OUT="${OUT:-data/puy-de-dome.brumiepack}"

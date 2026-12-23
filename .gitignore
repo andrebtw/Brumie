@@ -26,7 +26,7 @@ rustc-ice-*.txt
 # Brumie
 target/
 data/
-keys/*.secret
+keys/
 *.pmtiles
 !testdata/**/*.pmtiles
 .superpowers/

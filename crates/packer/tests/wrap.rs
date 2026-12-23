@@ -138,6 +138,8 @@ fn wrap_rejects_bad_osm_date() {
         s(&dir.join("o")),
     ]);
     assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--osm-date"), "stderr: {stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -207,4 +209,20 @@ fn build_rejects_bad_bounds_without_echo() {
         assert!(!err.contains(n), "{err}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn committed_fixture_verifies_with_dev_key() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+    let bytes = std::fs::read(root.join("clermont.brumiepack")).unwrap();
+    assert!(bytes.len() < 2_000_000);
+    let key: [u8; 32] = std::fs::read(root.join("dev.pub"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open");
+    pack.verify_sections().expect("verify");
+    assert_eq!(pack.manifest().pack_id, "clermont");
+    assert_eq!(pack.manifest().attribution, "© OpenStreetMap contributors");
+    assert!(pack.section(SectionKind::MapTiles).is_some());
 }
