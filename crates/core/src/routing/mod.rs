@@ -23,6 +23,7 @@
 //! The reader never trusts the bytes: every count is limited and every index is
 //! bounds-checked, so a malformed tile yields an error or `None`, never a panic.
 
+mod costing;
 #[cfg(feature = "write")]
 mod graph_builder;
 mod snap;
@@ -33,6 +34,9 @@ mod tile;
 #[cfg(feature = "write")]
 mod write;
 
+pub use costing::{
+    Costing, RouteType, Turn, classify_turn, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s,
+};
 #[cfg(feature = "write")]
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
 pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap};

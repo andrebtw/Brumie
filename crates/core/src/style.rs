@@ -48,6 +48,19 @@ pub const NAV_BLUE: Rgba = rgb(0x2F, 0x6B, 0xFF);
 pub const HAZARD_ORANGE: Rgba = rgb(0xFF, 0x7A, 0x2F);
 pub const CLOSURE_RED: Rgba = rgb(0xE5, 0x33, 0x2A);
 
+/// Fixed color of each route type (docs/design/README.md).
+pub fn route_color(t: crate::routing::RouteType) -> Rgba {
+    use crate::routing::RouteType as T;
+    match t {
+        T::Fastest => rgb(0x8B, 0x5C, 0xF6),
+        T::Eco => rgb(0x1F, 0xA4, 0x63),
+        T::Shortest => rgb(0x0F, 0xB5, 0xC9),
+        T::NoTolls => rgb(0xE3, 0xB5, 0x05),
+        T::NoHighways => rgb(0xE8, 0x43, 0x93),
+        T::Simplest => rgb(0x8C, 0x97, 0xA6),
+    }
+}
+
 struct Palette {
     background: Rgba,
     water: Rgba,
@@ -210,6 +223,27 @@ mod tests {
     use crate::mvt::GeomType;
     use alloc::string::String;
     use alloc::vec;
+
+    #[test]
+    fn route_colors_exact() {
+        use crate::routing::RouteType as T;
+        let want = [
+            (T::Fastest, 0x8B5CF6),
+            (T::Eco, 0x1FA463),
+            (T::Shortest, 0x0FB5C9),
+            (T::NoTolls, 0xE3B505),
+            (T::NoHighways, 0xE84393),
+            (T::Simplest, 0x8C97A6),
+        ];
+        let police = rgb(0x33, 0x46, 0xC9);
+        for (t, hex) in want {
+            let c = route_color(t);
+            assert_eq!(c, rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8));
+            for reserved in [NAV_BLUE, HAZARD_ORANGE, CLOSURE_RED, police] {
+                assert_ne!(c, reserved);
+            }
+        }
+    }
 
     fn road_layer(class: &str) -> (Layer, Feature) {
         (
