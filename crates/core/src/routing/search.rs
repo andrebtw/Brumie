@@ -10,7 +10,10 @@
 //! * **Seeds.** Each origin candidate costs `(1 - fraction) * edge_cost`.
 //! * **Arrival.** Reaching a destination candidate's edge pushes a separate
 //!   arrival entry costing `fraction * edge_cost` for that edge (instead of
-//!   the full edge). An origin and destination on the same edge with the
+//!   the full edge), plus [`Costing::snap_penalty`] of the candidate's
+//!   `penalty_m`. The penalty only ranks destination candidates (it is
+//!   never negative and only arrival entries carry it, so every other
+//!   priority stays a lower bound); route assembly leaves it out. An origin and destination on the same edge with the
 //!   destination ahead push a one-edge arrival costing the part in between.
 //!   The search ends when an arrival entry is popped: every other entry's
 //!   priority is a lower bound, so that arrival is the cheapest.
@@ -347,7 +350,7 @@ fn search(
         for (di, d) in dest.iter().enumerate() {
             let fd = frac(d.fraction);
             if d.edge == o.edge && fd >= f {
-                let c = (fd - f) * ec;
+                let c = (fd - f) * ec + costing.snap_penalty(d.penalty_m);
                 s.push(Entry {
                     prio: c,
                     cost: c,
@@ -481,7 +484,7 @@ impl Expansion<'_> {
             for (di, d) in self.dest.iter().enumerate() {
                 if d.edge == o {
                     is_dest = true;
-                    let c = base + frac(d.fraction) * ec;
+                    let c = base + frac(d.fraction) * ec + costing.snap_penalty(d.penalty_m);
                     if c.is_finite() {
                         s.push(Entry {
                             prio: c,
@@ -634,6 +637,7 @@ mod tests {
         PathLocation {
             edge: directed(g, a, b),
             fraction,
+            penalty_m: 0.0,
         }
     }
 
@@ -871,10 +875,12 @@ mod tests {
         let origin = [PathLocation {
             edge: ab,
             fraction: 0.5,
+            penalty_m: 0.0,
         }];
         let dest = [PathLocation {
             edge: ba,
             fraction: 0.6,
+            penalty_m: 0.0,
         }];
         let p = find_path(&mut g, &origin, &dest, &fastest(), &mut s).unwrap();
         assert_eq!(p.edges, vec![ab, ba]);

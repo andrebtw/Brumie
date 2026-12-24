@@ -31,6 +31,8 @@ const SIMPLEST_ROUNDABOUT_S: f32 = 30.0;
 const SIGNAL_PENALTY_S: f32 = 10.0;
 const SIGNAL_PENALTY_L: f32 = 0.02;
 const TURN_PENALTY_L: f32 = 0.01;
+/// [`Costing::snap_penalty`] per metre, as a multiple of the heuristic.
+pub const SNAP_PENALTY_FACTOR: f32 = 70.0;
 
 /// The six route types of v0.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,11 +223,41 @@ impl Costing {
             _ => time,
         }
     }
+
+    /// What arriving `extra_m` metres farther from the destination than the
+    /// nearest candidate road costs, in the unit of [`Self::edge_cost`]:
+    /// [`SNAP_PENALTY_FACTOR`] times the heuristic of that distance (about
+    /// 2 s per metre for time-based types, 70 m per metre for Shortest).
+    /// A ranking device for destination candidates only: it is never part of
+    /// a route's reported duration, length or fuel. Never negative.
+    pub fn snap_penalty(&self, extra_m: f32) -> f32 {
+        if extra_m > 0.0 && extra_m.is_finite() {
+            SNAP_PENALTY_FACTOR * self.heuristic(extra_m)
+        } else {
+            0.0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_penalty_scale() {
+        let fastest = Costing::new(RouteType::Fastest, true);
+        // About 2 s per metre: 30 m is about a minute.
+        assert!((fastest.snap_penalty(30.0) - 58.15).abs() < 0.1);
+        let shortest = Costing::new(RouteType::Shortest, true);
+        assert_eq!(shortest.snap_penalty(30.0), 2100.0);
+        for t in RouteType::ALL {
+            let c = Costing::new(t, true);
+            assert!(c.snap_penalty(10.0) > 0.0, "{t:?}");
+            for bad in [0.0, -5.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(c.snap_penalty(bad), 0.0, "{t:?} {bad}");
+            }
+        }
+    }
     use crate::routing::{EdgeRec, GraphId, RoadClass};
 
     const CLASSES: [RoadClass; 9] = [

@@ -11,6 +11,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::costing::Costing;
+use super::search::haversine_m;
 use super::source::Graph;
 use super::tile::{EdgeRec, GraphId, LEVEL_TILE_DEG, RoadClass, tile_for};
 use crate::geo::LonLat;
@@ -26,6 +27,10 @@ pub struct PathLocation {
     pub edge: GraphId,
     /// 0 = edge start, 1 = edge end.
     pub fraction: f32,
+    /// Destinations only: how much farther this road is from the
+    /// destination than the nearest candidate road, in metres. The search
+    /// adds [`Costing::snap_penalty`] of it to arriving here. 0 for origins.
+    pub penalty_m: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,7 +117,7 @@ pub fn snap_origin(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
 
 fn result(g: &mut Graph, b: &Near) -> SnapResult {
     let mut candidates = Vec::with_capacity(2);
-    push_with_opposing(g, b, None, &mut candidates);
+    push_with_opposing(g, b, None, 0.0, &mut candidates);
     SnapResult {
         candidates,
         distance_m: b.dist as f32,
@@ -126,16 +131,19 @@ fn pick_origin(g: &mut Graph, near: &[&Near]) -> usize {
         .unwrap_or(0)
 }
 
-/// Pushes `b` and, for a two-way road, its opposing edge (if `costing` allows it).
+/// Pushes `b` and, for a two-way road, its opposing edge (if `costing` allows
+/// it), both with `penalty_m`.
 fn push_with_opposing(
     g: &mut Graph,
     b: &Near,
     costing: Option<&Costing>,
+    penalty_m: f32,
     out: &mut Vec<PathLocation>,
 ) {
     out.push(PathLocation {
         edge: b.edge,
         fraction: b.fraction as f32,
+        penalty_m,
     });
     if let Some(o) = b.rec.opposing
         && let Some(opp) = g.outgoing(b.rec.end).get(usize::from(o)).copied()
@@ -145,6 +153,7 @@ fn push_with_opposing(
         out.push(PathLocation {
             edge: opp,
             fraction: (1.0 - b.fraction) as f32,
+            penalty_m,
         });
     }
 }
@@ -157,16 +166,31 @@ impl Nearby {
 
     /// Origin candidates for `costing`: the nearest edge it allows that leads
     /// out (see [`snap_origin`]), or the nearest it allows, with its opposing
-    /// edge. Empty when it allows none of the nearby edges.
+    /// edge.
+    ///
+    /// When `costing` forbids the nearest edge (the car is on a toll road
+    /// with No tolls, say), only roads within [`DEST_WINDOW_M`] of it may
+    /// stand in: a road farther away is not where the car is, so the result
+    /// is empty and the route fails (ruling R9). Empty too when it allows
+    /// none of the nearby edges.
     pub fn origin(&self, g: &mut Graph, costing: &Costing) -> Vec<PathLocation> {
+        let Some(nearest) = self.near.first() else {
+            return Vec::new();
+        };
+        let limit = if costing.allowed(&nearest.rec) {
+            f64::INFINITY
+        } else {
+            nearest.dist + f64::from(DEST_WINDOW_M)
+        };
         let allowed: Vec<&Near> = self
             .near
             .iter()
+            .take_while(|b| b.dist <= limit)
             .filter(|b| costing.allowed(&b.rec))
             .collect();
         let mut out = Vec::with_capacity(2);
         if let Some(b) = allowed.get(pick_origin(g, &allowed)) {
-            push_with_opposing(g, b, Some(costing), &mut out);
+            push_with_opposing(g, b, Some(costing), 0.0, &mut out);
         }
         out
     }
@@ -175,9 +199,12 @@ impl Nearby {
     /// [`DEST_WINDOW_M`] of the nearest one it allows, both directions, at
     /// most four roads. Motorways and links are dropped when another road
     /// is among them, so a house near a motorway is reached by its street.
-    /// The search arrives on whichever is cheapest, which also gets past an
-    /// edge that can be left but not entered. Empty when it allows none of
-    /// the nearby edges.
+    /// Each candidate carries its distance beyond the nearest kept road as
+    /// `penalty_m`, so the search arrives on a farther road only when that
+    /// saves more than [`Costing::snap_penalty`] of the difference (an edge
+    /// that can be left but not entered, say), not merely because the route
+    /// already drives along it. Empty when it allows none of the nearby
+    /// edges.
     pub fn destination(&self, g: &mut Graph, costing: &Costing) -> Vec<PathLocation> {
         let mut allowed = self.near.iter().filter(|b| costing.allowed(&b.rec));
         let Some(first) = allowed.next() else {
@@ -191,9 +218,11 @@ impl Nearby {
         if window.iter().any(minor) {
             window.retain(minor);
         }
+        let base = window.first().map_or(0.0, |b| b.dist);
         let mut out = Vec::with_capacity(2 * MAX_DEST_ROADS);
         for b in window.into_iter().take(MAX_DEST_ROADS) {
-            push_with_opposing(g, b, Some(costing), &mut out);
+            let penalty_m = (b.dist - base).max(0.0) as f32;
+            push_with_opposing(g, b, Some(costing), penalty_m, &mut out);
         }
         out
     }
@@ -231,14 +260,17 @@ fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Ve
 }
 
 /// Lower bound of the distance from `p` to any point of an edge whose start
-/// is `d_start` from `p` and whose length is `length_m`: every shape point is
-/// within `length_m` of the start along the shape. `length_m` is haversine
-/// and distances here are equirectangular, so it gets 1 % and 1 m of slack.
-/// A corrupt length (NaN, negative) gives 0: the edge is never skipped.
+/// is `d_start` (haversine) from `p` and whose length is `length_m` (the
+/// haversine length of its shape): every shape point is within `length_m` of
+/// the start along the shape, so the triangle inequality bounds it exactly.
+/// The 1 m of slack covers the equirectangular distances `scan_tile`
+/// compares it with (they differ from haversine by centimetres within
+/// [`SNAP_RADIUS_M`]). A corrupt length (NaN, negative) gives 0: the edge is
+/// never skipped.
 fn lower_bound(d_start: f64, length_m: f32) -> f64 {
     let len = f64::from(length_m);
     if len >= 0.0 {
-        (d_start - len * 1.01 - 1.0).max(0.0)
+        (d_start - len - 1.0).max(0.0)
     } else {
         0.0
     }
@@ -253,8 +285,11 @@ fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut 
         let (Some(node), Some(edges)) = (view.node(ni), view.node_edges(ni)) else {
             continue;
         };
-        let s = local(node.pos);
-        let d_start = libm::hypot(s.0, s.1);
+        // The latitude gap alone is a lower bound of the haversine distance
+        // (M_PER_DEG is just below the haversine radius per degree), so most
+        // far nodes are passed over without computing the haversine.
+        let lat_gap = libm::fabs(node.pos.lat - p.lat) * M_PER_DEG;
+        let mut d_start: Option<f64> = None;
         for ei in edges {
             let Some(rec) = view.edge(ei) else {
                 continue;
@@ -266,7 +301,12 @@ fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut 
             } else {
                 f64::INFINITY
             };
-            if lower_bound(d_start, rec.length_m) > f64::from(SNAP_RADIUS_M).min(worst) {
+            let limit = f64::from(SNAP_RADIUS_M).min(worst);
+            if lower_bound(lat_gap, rec.length_m) > limit {
+                continue;
+            }
+            let d = *d_start.get_or_insert_with(|| haversine_m(p, node.pos));
+            if lower_bound(d, rec.length_m) > limit {
                 continue;
             }
             let Some(shape) = view.edge_shape(ei) else {
@@ -306,7 +346,7 @@ fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut 
                 }
                 prev = Some(cur);
             }
-            if count != usize::from(shape.count) || d_min > f64::from(SNAP_RADIUS_M).min(worst) {
+            if count != usize::from(shape.count) || d_min > limit {
                 continue;
             }
             if best.len() >= NEAREST_KEPT && worst <= d_min {
@@ -633,6 +673,33 @@ mod tests {
         for (i, b) in n.near.iter().enumerate() {
             assert!((b.dist - 10.0 * (i as f64 + 1.0)).abs() < 0.5, "entry {i}");
         }
+    }
+
+    #[test]
+    fn latitude_gap_never_exceeds_haversine() {
+        let a = origin();
+        for (dx, dy) in [
+            (0.0, 1000.0),
+            (5000.0, 300.0),
+            (-80_000.0, 20_000.0),
+            (0.0, -3.0),
+        ] {
+            let b = offset(a, dx, dy);
+            let gap = libm::fabs(b.lat - a.lat) * M_PER_DEG;
+            assert!(gap <= haversine_m(a, b), "({dx}, {dy})");
+        }
+    }
+
+    #[test]
+    fn lower_bound_with_odd_lengths() {
+        assert_eq!(lower_bound(1000.0, 0.0), 999.0);
+        assert_eq!(lower_bound(1000.0, 400.0), 599.0);
+        assert_eq!(lower_bound(100.0, 400.0), 0.0);
+        // A corrupt length never skips an edge.
+        for bad in [f32::NAN, -1.0, f32::NEG_INFINITY] {
+            assert_eq!(lower_bound(1000.0, bad), 0.0, "{bad}");
+        }
+        assert_eq!(lower_bound(1000.0, f32::INFINITY), 0.0);
     }
 
     #[test]

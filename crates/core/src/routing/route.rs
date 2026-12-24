@@ -160,7 +160,9 @@ pub fn visible_cards(cards: &[RouteCard], tolls_allowed: bool) -> (Vec<&RouteCar
 ///   the same edge) in length, travel time and fuel.
 /// * Each node between two edges adds [`time_penalty_s`] and
 ///   [`fuel_penalty_l`] for its turn and signals, as the search does, so a
-///   Fastest route's `duration_s` is its search cost.
+///   Fastest route's `duration_s` is its search cost minus the destination
+///   candidate's [`Costing::snap_penalty`]: that penalty ranks candidates
+///   and is not driving time, so it is left out.
 /// * The shape is cut at the partial ends by length along the shape.
 ///   Maneuver distances use the prorated edge lengths, like `length_m`, so
 ///   they sum to it.
@@ -332,7 +334,9 @@ fn sub_shape(info: &EdgeInfo, from: f64, to: f64) -> Vec<LonLat> {
 mod tests {
     use super::*;
     use crate::routing::testgraph::{TestGraph, offset};
-    use crate::routing::{LaneDir, Maneuver, ManeuverKind, Oneway, RoadClass, RoutingSection};
+    use crate::routing::{
+        LaneDir, Maneuver, ManeuverKind, Oneway, PathLocation, RoadClass, RoutingSection,
+    };
 
     fn at(east_m: f64, north_m: f64) -> LonLat {
         offset(
@@ -1046,5 +1050,118 @@ mod tests {
             end_fraction: 0.0,
         };
         assert!(!assemble(&mut g, &p, RouteType::Fastest).unwrap().uses_tolls);
+    }
+
+    #[test]
+    fn destination_prefers_its_own_street_over_the_arterial() {
+        // Primary road M along y = 0, driven from the west. Side street S
+        // leaves it at x = 1100, runs 40 m north, then west along y = 40.
+        // The destination is 5 m from S and 35 m from M: arriving on M is
+        // cheaper (no turns, no detour), but S is the destination's street.
+        let mut t = TestGraph::new();
+        let m: Vec<usize> = [-2000.0, 1100.0, 3000.0]
+            .into_iter()
+            .map(|x| t.node_at(at(x, 0.0)))
+            .collect();
+        for w in m.windows(2) {
+            let e = t.way_class(w[0], w[1], RoadClass::Primary);
+            t.edge_mut(e).speed_kmh = [50, 50];
+        }
+        let k = t.node_at(at(1100.0, 40.0));
+        let l = t.node_at(at(800.0, 40.0));
+        t.way(m[1], k);
+        t.way(k, l);
+        let bytes = t.build();
+        for ty in [RouteType::Fastest, RouteType::Shortest, RouteType::Eco] {
+            let r = route_of(&bytes, at(-500.0, 5.0), at(1000.0, 35.0), ty)
+                .unwrap_or_else(|e| panic!("{ty:?}: {e:?}"));
+            assert_eq!(
+                last_edge(&bytes, &r).class,
+                RoadClass::Residential,
+                "{ty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_excludes_snap_penalty() {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(400.0, 0.0));
+        t.way(a, b);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let o = crate::routing::snap(&mut g, at(100.0, 5.0))
+            .unwrap()
+            .candidates;
+        let d = crate::routing::snap(&mut g, at(300.0, 5.0))
+            .unwrap()
+            .candidates;
+        let costing = Costing::new(RouteType::Fastest, true);
+        let mut s = SearchScratch::new();
+        let plain = find_path(&mut g, &o, &d, &costing, &mut s).unwrap();
+        let penalised: Vec<PathLocation> = d
+            .iter()
+            .map(|c| PathLocation {
+                penalty_m: 30.0,
+                ..*c
+            })
+            .collect();
+        let p = find_path(&mut g, &o, &penalised, &costing, &mut s).unwrap();
+        assert_eq!(p, plain);
+        let r = assemble(&mut g, &p, RouteType::Fastest).unwrap();
+        // 200 m at 30 km/h, no penalty seconds.
+        assert!(
+            (r.duration_s - 24.0).abs() < 0.1,
+            "duration {}",
+            r.duration_s
+        );
+    }
+
+    /// A one-way motorway along y = 0 and a residential street along
+    /// y = `street_y`, joined at their west ends.
+    fn motorway_and_street(street_y: f64) -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let m0 = t.node_at(at(-1000.0, 0.0));
+        let m1 = t.node_at(at(1000.0, 0.0));
+        let e = t.way_class(m0, m1, RoadClass::Motorway);
+        t.edge_mut(e).oneway = Oneway::Forward;
+        let s: Vec<usize> = (0..=10)
+            .map(|i| t.node_at(at(-1000.0 + 200.0 * f64::from(i), street_y)))
+            .collect();
+        for w in s.windows(2) {
+            t.way(w[0], w[1]);
+        }
+        t.way(s[10], m1);
+        t.build()
+    }
+
+    #[test]
+    fn origin_on_a_forbidden_road_uses_only_a_road_alongside() {
+        // Ruling R9: the car is on the motorway. A street 200 m away is not
+        // where it is: No highways fails, without a search.
+        let bytes = motorway_and_street(200.0);
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(0.0, 5.0),
+            destination: at(-500.0, 195.0),
+            route_type: RouteType::NoHighways,
+            tolls_allowed: true,
+        };
+        let mut none = SearchScratch::with_cap(0);
+        assert_eq!(route(&sec, &req, &mut none), Err(RouteError::NoRoute));
+        // A street 30 m away (within the 40 m window) stands in.
+        let bytes = motorway_and_street(35.0);
+        let r = route_of(
+            &bytes,
+            at(0.0, 5.0),
+            at(-500.0, 30.0),
+            RouteType::NoHighways,
+        )
+        .expect("a route from the street alongside");
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        assert_eq!(g.edge(r.edges[0]).unwrap().class, RoadClass::Residential);
     }
 }

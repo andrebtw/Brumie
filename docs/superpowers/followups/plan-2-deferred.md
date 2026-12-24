@@ -43,10 +43,12 @@ says when it starts to matter. Delete an entry when it is fixed.
   after big searches. Tier 0 needs a much smaller label cap.
 - **U-turns refused at pack borders**: `dead_end` counts edges into
   missing tiles.
-- **Rerouting from a forbidden origin road** (ruling R9): starting on a
-  toll road with No tolls, or on a motorway with No highways, gives
-  NoRoute. The search must be allowed to leave the origin road to its
-  first allowed exit.
+- **Rerouting from a forbidden origin road** (ruling R9): when the nearest
+  road to the origin is one the route type forbids (a toll road with No
+  tolls, a motorway with No highways), the origin may use an allowed road
+  within 40 m of it instead (a service road or street alongside);
+  otherwise the route fails at once with NoRoute. The search must be
+  allowed to leave the origin road to its first allowed exit.
 - `street` is empty on an unnamed link.
 
 ## Viewer
@@ -66,11 +68,13 @@ says when it starts to matter. Delete an entry when it is fixed.
 
 ## Snapping and search
 
-- **Destination window has no distance penalty.** The search arrives on
-  whichever candidate within 40 m of the nearest allowed road is cheapest,
-  so it can end on a road up to 40 m farther than the nearest (ruling R14
-  accepts this). A per-candidate penalty in the costing's unit would rank
-  them properly.
+- **Destination snap penalty is a fixed factor.** A candidate road farther
+  than the nearest costs 70 × the heuristic per extra metre (about 2 s/m
+  for time-based types, 70 m/m for Shortest). On the Clermont grid the
+  route now ends on the nearest road's street for 198 of 224 Fastest and
+  214 of 224 Shortest destinations (126 and 124 before). Tune with real
+  feedback; the penalty also costs about 10–20 ms more search on long
+  routes.
 - `leads_out` runs once per route type in `route_choices` (bounded, cheap).
 - Heap cap (4 × labels) can trigger `SearchLimit` before the label cap.
 - A destination fraction just below the origin fraction on the same edge
