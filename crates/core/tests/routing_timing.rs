@@ -86,7 +86,7 @@ fn puy_de_dome_corner_to_corner() {
         );
     }
     let start = Instant::now();
-    let cards = route_choices(&section, o, d, &mut scratch).expect("route choices");
+    let cards = route_choices(&section, o, d, true, &mut scratch).expect("route choices");
     println!(
         "route_choices: {:?}, {} cards",
         start.elapsed(),
@@ -123,7 +123,7 @@ fn puy_de_dome_corner_to_corner() {
         r.length_m / 1000.0
     );
     let start = Instant::now();
-    let cards = route_choices(&section, o, d, &mut scratch).expect("city choices");
+    let cards = route_choices(&section, o, d, true, &mut scratch).expect("city choices");
     println!(
         "city route_choices: {:?}, {} cards",
         start.elapsed(),
@@ -206,7 +206,7 @@ fn puy_de_dome_corner_to_corner() {
                 );
             }
             let start = Instant::now();
-            let cards = route_choices(&section, o, dest, &mut scratch).map(|c| c.len());
+            let cards = route_choices(&section, o, dest, true, &mut scratch).map(|c| c.len());
             println!(
                 "motorway dest #{found} route_choices: {cards:?} cards in {:?}",
                 start.elapsed()

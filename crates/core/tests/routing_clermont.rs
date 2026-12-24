@@ -66,7 +66,7 @@ fn jaude_to_station() {
 #[test]
 fn all_types_route() {
     with_section(|section| {
-        let cards = route_choices(section, JAUDE, STATION, &mut SearchScratch::new())
+        let cards = route_choices(section, JAUDE, STATION, true, &mut SearchScratch::new())
             .expect("route choices");
         assert!(!cards.is_empty());
         for t in RouteType::ALL {

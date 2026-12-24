@@ -132,7 +132,7 @@ impl RouteUi {
 
     fn compute(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
         let t0 = Instant::now();
-        let result = route_choices(src, from, to, &mut self.scratch);
+        let result = route_choices(src, from, to, true, &mut self.scratch);
         eprintln!(
             "route choices: {} searches in {} ms",
             RouteType::ALL.len(),

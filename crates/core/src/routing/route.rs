@@ -102,7 +102,8 @@ fn route_snapped(
     assemble(g, &path, t)
 }
 
-/// Routes of all six types, tolls allowed. Types that give the same edge
+/// Routes of all six types for the toll setting (No tolls always forbids
+/// tolls). Types that give the same edge
 /// sequence share one card; cards come in the order their first type has in
 /// [`RouteType::ALL`], and so do the types on a card. A type that finds no
 /// route is left out; the error (the first type's) only comes back when every
@@ -111,6 +112,7 @@ pub fn route_choices(
     src: &dyn RoutingSource,
     origin: LonLat,
     destination: LonLat,
+    tolls_allowed: bool,
     scratch: &mut SearchScratch,
 ) -> Result<Vec<RouteCard>, RouteError> {
     let mut g = Graph::new(src);
@@ -118,7 +120,7 @@ pub fn route_choices(
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
     for t in RouteType::ALL {
-        match route_snapped(&mut g, &o, &d, t, true, scratch) {
+        match route_snapped(&mut g, &o, &d, t, tolls_allowed, scratch) {
             Ok(r) => match cards.iter_mut().find(|c| c.route.edges == r.edges) {
                 Some(c) => c.types.push(t),
                 None => cards.push(RouteCard {
@@ -439,7 +441,7 @@ mod tests {
             Err(RouteError::NoRoadNearDestination)
         );
         assert_eq!(
-            route_choices(&sec, near, far, &mut s),
+            route_choices(&sec, near, far, true, &mut s),
             Err(RouteError::NoRoadNearDestination)
         );
     }
@@ -766,9 +768,9 @@ mod tests {
         t.build()
     }
 
-    fn choices(bytes: &[u8], o: LonLat, d: LonLat) -> Vec<RouteCard> {
+    fn choices(bytes: &[u8], o: LonLat, d: LonLat, tolls_allowed: bool) -> Vec<RouteCard> {
         let sec = RoutingSection::open(bytes).unwrap();
-        route_choices(&sec, o, d, &mut SearchScratch::new()).expect("choices")
+        route_choices(&sec, o, d, tolls_allowed, &mut SearchScratch::new()).expect("choices")
     }
 
     #[test]
@@ -779,28 +781,29 @@ mod tests {
         let c = t.node_at(at(600.0, 0.0));
         t.way(a, b);
         t.way(b, c);
-        let cards = choices(&t.build(), at(100.0, 5.0), at(500.0, 5.0));
+        let cards = choices(&t.build(), at(100.0, 5.0), at(500.0, 5.0), true);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].types, RouteType::ALL);
         assert_eq!(cards[0].route.route_type, RouteType::Fastest);
     }
 
     #[test]
-    fn toll_card_hidden() {
-        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0));
+    fn tolls_on_keeps_toll_route() {
+        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), true);
         assert_eq!(cards.len(), 2);
         assert!(cards[0].types.contains(&RouteType::Fastest));
         assert!(cards[0].route.uses_tolls);
         assert_eq!(cards[1].types, [RouteType::NoTolls]);
         assert!(!cards[1].route.uses_tolls);
+    }
 
-        let (shown, hidden) = visible_cards(&cards, false);
-        assert_eq!(hidden, 1);
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].types, [RouteType::NoTolls]);
-
-        let (shown, hidden) = visible_cards(&cards, true);
-        assert_eq!((shown.len(), hidden), (2, 0));
+    #[test]
+    fn tolls_off_recomputes_every_type() {
+        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), false);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].types, RouteType::ALL);
+        assert!(!cards[0].route.uses_tolls);
+        assert_eq!(cards[0].route.route_type, RouteType::Fastest);
     }
 
     #[test]
@@ -811,10 +814,23 @@ mod tests {
         let b = t.node_at(at(600.0, 0.0));
         let e = t.way_class(a, b, RoadClass::Primary);
         t.edge_mut(e).toll = true;
-        let cards = choices(&t.build(), at(100.0, 5.0), at(500.0, 5.0));
+        let bytes = t.build();
+        let cards = choices(&bytes, at(100.0, 5.0), at(500.0, 5.0), true);
         assert_eq!(cards.len(), 1);
         assert!(!cards[0].types.contains(&RouteType::NoTolls));
         assert_eq!(cards[0].types.len(), 5);
+
+        let sec = RoutingSection::open(&bytes).unwrap();
+        assert_eq!(
+            route_choices(
+                &sec,
+                at(100.0, 5.0),
+                at(500.0, 5.0),
+                false,
+                &mut SearchScratch::new()
+            ),
+            Err(RouteError::NoRoute)
+        );
     }
 
     fn grid() -> Vec<u8> {
@@ -851,7 +867,7 @@ mod tests {
             (grid(), at(0.0, 140.0), at(800.0, 140.0)),
             (grid(), at(380.0, 610.0), at(5.0, 50.0)),
         ] {
-            let cards = choices(&bytes, o, d);
+            let cards = choices(&bytes, o, d, true);
             let fastest = cards
                 .iter()
                 .find(|c| c.types.contains(&RouteType::Fastest))
@@ -865,7 +881,7 @@ mod tests {
             }
         }
         // The grid has more than one choice.
-        assert!(choices(&grid(), at(0.0, 140.0), at(800.0, 140.0)).len() > 1);
+        assert!(choices(&grid(), at(0.0, 140.0), at(800.0, 140.0), true).len() > 1);
     }
 
     /// A residential street along y = 0 (x from -1000 to 3000 m, 200 m
