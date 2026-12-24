@@ -40,25 +40,12 @@ struct Best {
 
 /// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`].
 ///
-/// Scans the tile containing `p` at each level, plus the 8 neighbours at
-/// level 2. Distances use an equirectangular projection around `p`.
+/// Scans the tile containing `p` at each level, plus its 8 neighbours. Distances use an equirectangular projection around `p`.
 pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
     let k = libm::cos(p.lat.to_radians());
     let mut best: Option<Best> = None;
-    for level in 0..2u8 {
-        scan_tile(g, level, tile_for(level, p), p, k, &mut best);
-    }
-    let cols = libm::round(360.0 / LEVEL_TILE_DEG[2]) as i64;
-    let rows = libm::round(180.0 / LEVEL_TILE_DEG[2]) as i64;
-    let centre = i64::from(tile_for(2, p));
-    let (row, col) = (centre / cols, centre % cols);
-    for dr in -1..=1 {
-        for dc in -1..=1 {
-            let (r, c) = (row + dr, col + dc);
-            if (0..rows).contains(&r) && (0..cols).contains(&c) {
-                scan_tile(g, 2, (r * cols + c) as u32, p, k, &mut best);
-            }
-        }
+    for level in 0..3u8 {
+        scan_neighbourhood(g, level, p, k, &mut best);
     }
     let b = best?;
     let mut candidates = Vec::with_capacity(2);
@@ -79,6 +66,24 @@ pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
         candidates,
         distance_m: b.dist as f32,
     })
+}
+
+/// Scans the tile containing `p` at `level` and its 8 neighbours. An edge lives
+/// in its start node's tile, so edges next to a tile line can be in either tile.
+fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Option<Best>) {
+    let deg = LEVEL_TILE_DEG[usize::from(level)];
+    let cols = libm::round(360.0 / deg) as i64;
+    let rows = libm::round(180.0 / deg) as i64;
+    let centre = i64::from(tile_for(level, p));
+    let (row, col) = (centre / cols, centre % cols);
+    for dr in -1..=1 {
+        for dc in -1..=1 {
+            let (r, c) = (row + dr, col + dc);
+            if (0..rows).contains(&r) && (0..cols).contains(&c) {
+                scan_tile(g, level, (r * cols + c) as u32, p, k, best);
+            }
+        }
+    }
 }
 
 fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut Option<Best>) {
@@ -299,6 +304,30 @@ mod tests {
         let mut g = Graph::new(&sec);
         let r = snap(&mut g, offset(border, -10.0, 0.0)).unwrap();
         assert!((r.distance_m - 40.0).abs() < 1.0, "distance off");
+    }
+
+    #[test]
+    fn snap_finds_long_edges_starting_in_neighbouring_tile() {
+        // Level 1 tiles are 1 degree wide, level 0 tiles 4 degrees: put the
+        // edge's start nodes just east of the tile line and p just west of it.
+        for (class, lon) in [(RoadClass::Secondary, 3.0), (RoadClass::Motorway, 4.0)] {
+            let border = LonLat { lon, lat: 48.1 };
+            let mut t = TestGraph::new();
+            let n0 = t.node_at(offset(border, 30.0, -100.0));
+            let n1 = t.node_at(offset(border, 30.0, 100.0));
+            t.way_class(n0, n1, class);
+            let bytes = t.build();
+            let sec = RoutingSection::open(&bytes).unwrap();
+            let mut g = Graph::new(&sec);
+            let probe = offset(border, -10.0, 0.0);
+            assert_ne!(
+                crate::routing::tile_for(class.level(), probe),
+                crate::routing::tile_for(class.level(), offset(border, 30.0, 0.0))
+            );
+            let r = snap(&mut g, probe).expect("edge in neighbouring tile");
+            assert!((r.distance_m - 40.0).abs() < 1.0, "distance off");
+            assert_eq!(r.candidates[0].edge.level, class.level());
+        }
     }
 
     #[test]
