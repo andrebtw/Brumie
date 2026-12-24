@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Offline search: shared text rules and the French category table.
+//!
+//! # Entry model
+//!
+//! Search entries come in four kinds: commune, street, locality and place
+//! (an OSM point of interest). Each has a display name in its original
+//! spelling, a context line, a position and a set of tokens. The tokens of an
+//! entry are its name tokens, plus (for streets and places) the tokens and
+//! postcode of its commune, plus (for places) the words of its category.
+//! Commune tokens and postcodes are context tokens: they match but score
+//! below a name match.
+//!
+//! # Conventions later tasks rely on
+//!
+//! * The index writer, the query engine and the packer all normalize text
+//!   with [`tokenize`], so they cannot drift apart.
+//! * A query's last word is still being typed: match it as a prefix, using
+//!   [`fold_into`] (no abbreviation expansion) as well as its expansion.
+//! * Stop words are indexed but optional in a query.
+//! * Category ids ([`Category::id`]) are stored in packs and never change.
+
+mod category;
+mod text;
+
+pub use category::{CATEGORIES, Category, category, is_category_word};
+pub use text::{MAX_TOKEN_BYTES, expand, fold_into, is_stop_word, tokenize};
