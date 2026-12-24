@@ -3,8 +3,9 @@
 //!
 //! A label is a directed edge, so turn costs, turn restrictions and the U-turn
 //! rule apply between consecutive edges. A label's cost covers its whole edge;
-//! the priority adds [`Costing::heuristic`] of the straight-line distance from
-//! the edge's end node to the nearest destination point.
+//! the priority adds [`Costing::heuristic`] of a lower bound of the
+//! straight-line distance from the edge's end node to the nearest destination
+//! point.
 //!
 //! * **Seeds.** Each origin candidate costs `(1 - fraction) * edge_cost`.
 //! * **Arrival.** Reaching a destination candidate's edge pushes a separate
@@ -18,7 +19,8 @@
 //!   forbids it, a restriction bit of the incoming edge forbids it, or it is
 //!   the opposing edge (a U-turn) while `n` has another usable edge.
 //! * **Hierarchy limits.** Level 2 edges are expanded only when their start
-//!   node is within 5 km (straight line) of an origin or destination point,
+//!   node is within 5 km (straight line) of an origin or destination point
+//!   (measured to the disc holding that end's points, see `Disc`),
 //!   level 1 edges within 100 km, level 0 always. Destination edges are never
 //!   limited. If the limited pass prunes an edge and finds nothing, the search
 //!   runs once more without limits.
@@ -236,26 +238,43 @@ impl SearchScratch {
     }
 }
 
+/// The smallest disc around the first of some points that holds them all.
+/// The distance to it is a lower bound of the distance to the nearest
+/// point, for one haversine whatever the number of candidates.
+struct Disc {
+    centre: LonLat,
+    radius: f64,
+}
+
+impl Disc {
+    fn around(pts: &[LonLat]) -> Option<Disc> {
+        let centre = *pts.first()?;
+        let radius = pts
+            .iter()
+            .map(|q| haversine_m(centre, *q))
+            .fold(0.0, f64::max);
+        Some(Disc { centre, radius })
+    }
+
+    fn dist(&self, p: LonLat) -> f64 {
+        (haversine_m(self.centre, p) - self.radius).max(0.0)
+    }
+}
+
 /// Origin and destination points, for the heuristic and hierarchy limits.
 struct Ends {
-    origin: Vec<LonLat>,
-    dest: Vec<LonLat>,
+    origin: Disc,
+    dest: Disc,
 }
 
 impl Ends {
     fn to_dest(&self, p: LonLat) -> f64 {
-        min_dist(&self.dest, p)
+        self.dest.dist(p)
     }
 
     fn to_nearest_end(&self, p: LonLat) -> f64 {
-        min_dist(&self.origin, p).min(self.to_dest(p))
+        self.origin.dist(p).min(self.to_dest(p))
     }
-}
-
-fn min_dist(pts: &[LonLat], p: LonLat) -> f64 {
-    pts.iter()
-        .map(|q| haversine_m(*q, p))
-        .fold(f64::INFINITY, f64::min)
 }
 
 enum Outcome {
@@ -284,13 +303,13 @@ pub fn find_path(
             .filter_map(|l| point_at(&g.edge_info(l.edge)?, frac(l.fraction)))
             .collect()
     };
-    let ends = Ends {
-        origin: points(g, origin),
-        dest: points(g, dest),
-    };
-    if ends.origin.is_empty() || ends.dest.is_empty() {
+    let (Some(o), Some(d)) = (
+        Disc::around(&points(g, origin)),
+        Disc::around(&points(g, dest)),
+    ) else {
         return Err(RouteError::NoRoute);
-    }
+    };
+    let ends = Ends { origin: o, dest: d };
     let result = match search(g, &ends, origin, dest, costing, scratch, true)? {
         Outcome::Found(p) => Ok(p),
         Outcome::Exhausted { pruned: false } => Err(RouteError::NoRoute),

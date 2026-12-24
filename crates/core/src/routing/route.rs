@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::costing::{Costing, RouteType, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s};
 use super::maneuver::{Maneuver, ManeuverKind, PathEdge, at_node, lanes_for};
 use super::search::{Path, RouteError, SearchScratch, find_path, frac, haversine_m};
-use super::snap::{PathLocation, snap, snap_origin};
+use super::snap::{Nearby, nearby};
 use super::source::{Graph, RoutingSource};
 use super::tile::{EdgeInfo, GraphId, RoadClass};
 use crate::geo::LonLat;
@@ -52,33 +52,53 @@ pub struct RouteCard {
 
 /// Snaps both ends, searches with the request's costing and assembles the
 /// route. Rerouting calls this again from the current position.
+///
+/// No road within [`SNAP_RADIUS_M`](super::snap::SNAP_RADIUS_M) of an end
+/// gives [`RouteError::NoRoadNearOrigin`] or
+/// [`RouteError::NoRoadNearDestination`]; roads near an end that the route
+/// type may not use (tolls for No tolls, motorways for No highways) give
+/// [`RouteError::NoRoute`] at once, without a search.
 pub fn route(
     src: &dyn RoutingSource,
     req: &RouteRequest,
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
-    let origin = snap_origin(&mut g, req.origin).ok_or(RouteError::NoRoadNearOrigin)?;
-    let dest = snap(&mut g, req.destination).ok_or(RouteError::NoRoadNearDestination)?;
-    route_snapped(
-        &mut g,
-        &origin.candidates,
-        &dest.candidates,
-        req.route_type,
-        req.tolls_allowed,
-        scratch,
-    )
+    let (o, d) = snap_ends(&mut g, req.origin, req.destination)?;
+    route_snapped(&mut g, &o, &d, req.route_type, req.tolls_allowed, scratch)
+}
+
+fn snap_ends(
+    g: &mut Graph,
+    origin: LonLat,
+    destination: LonLat,
+) -> Result<(Nearby, Nearby), RouteError> {
+    let o = nearby(g, origin);
+    if o.is_empty() {
+        return Err(RouteError::NoRoadNearOrigin);
+    }
+    let d = nearby(g, destination);
+    if d.is_empty() {
+        return Err(RouteError::NoRoadNearDestination);
+    }
+    Ok((o, d))
 }
 
 fn route_snapped(
     g: &mut Graph,
-    origin: &[PathLocation],
-    dest: &[PathLocation],
+    origin: &Nearby,
+    dest: &Nearby,
     t: RouteType,
     tolls_allowed: bool,
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
-    let path = find_path(g, origin, dest, &Costing::new(t, tolls_allowed), scratch)?;
+    let costing = Costing::new(t, tolls_allowed);
+    let o = origin.origin(g, &costing);
+    let d = dest.destination(g, &costing);
+    if o.is_empty() || d.is_empty() {
+        return Err(RouteError::NoRoute);
+    }
+    let path = find_path(g, &o, &d, &costing, scratch)?;
     assemble(g, &path, t)
 }
 
@@ -94,12 +114,11 @@ pub fn route_choices(
     scratch: &mut SearchScratch,
 ) -> Result<Vec<RouteCard>, RouteError> {
     let mut g = Graph::new(src);
-    let o = snap_origin(&mut g, origin).ok_or(RouteError::NoRoadNearOrigin)?;
-    let d = snap(&mut g, destination).ok_or(RouteError::NoRoadNearDestination)?;
+    let (o, d) = snap_ends(&mut g, origin, destination)?;
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
     for t in RouteType::ALL {
-        match route_snapped(&mut g, &o.candidates, &d.candidates, t, true, scratch) {
+        match route_snapped(&mut g, &o, &d, t, true, scratch) {
             Ok(r) => match cards.iter_mut().find(|c| c.route.edges == r.edges) {
                 Some(c) => c.types.push(t),
                 None => cards.push(RouteCard {
@@ -190,7 +209,9 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
         r.length_m += f64::from(e.rec.length_m) * part;
         r.duration_s += f64::from(travel_time_s(&e.rec)) * part;
         r.fuel_l += f64::from(fuel_l(&e.rec)) * part;
-        r.uses_tolls |= e.rec.toll;
+        // A toll edge driven for 0 m (the route starts at its end or ends at
+        // its start) does not make the route a toll route.
+        r.uses_tolls |= e.rec.toll && f64::from(e.rec.length_m) * part > 0.0;
         r.uses_motorway |= e.rec.class == RoadClass::Motorway;
 
         let start_index = index(r.shape.len().saturating_sub(1));
@@ -841,5 +862,189 @@ mod tests {
         }
         // The grid has more than one choice.
         assert!(choices(&grid(), at(0.0, 140.0), at(800.0, 140.0)).len() > 1);
+    }
+
+    /// A residential street along y = 0 (x from -1000 to 3000 m, 200 m
+    /// edges), plus whatever `extra` adds. Returns the street's node ids.
+    fn street(t: &mut TestGraph) -> Vec<usize> {
+        let n: Vec<usize> = (0..=20)
+            .map(|i| t.node_at(at(-1000.0 + 200.0 * f64::from(i), 0.0)))
+            .collect();
+        for w in n.windows(2) {
+            t.way(w[0], w[1]);
+        }
+        n
+    }
+
+    fn route_of(bytes: &[u8], o: LonLat, d: LonLat, t: RouteType) -> Result<Route, RouteError> {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let req = RouteRequest {
+            origin: o,
+            destination: d,
+            route_type: t,
+            tolls_allowed: true,
+        };
+        route(&sec, &req, &mut SearchScratch::new())
+    }
+
+    fn last_edge(bytes: &[u8], r: &Route) -> crate::routing::EdgeRec {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        g.edge(*r.edges.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn destination_near_a_motorway_arrives_on_the_street() {
+        // A one-way motorway 70 m north of the street, joined to it at both
+        // ends. The destination is 30 m from the motorway, 40 m from the street.
+        let mut t = TestGraph::new();
+        let s = street(&mut t);
+        let m: Vec<usize> = (0..=4)
+            .map(|i| t.node_at(at(-1000.0 + 1000.0 * f64::from(i), 70.0)))
+            .collect();
+        for w in m.windows(2) {
+            let e = t.way_class(w[0], w[1], RoadClass::Motorway);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).speed_kmh = [130, 130];
+        }
+        for (a, b) in [(s[0], m[0]), (m[4], s[20])] {
+            let e = t.way_class(a, b, RoadClass::Motorway);
+            t.edge_mut(e).link = true;
+            t.edge_mut(e).oneway = Oneway::Forward;
+        }
+        let bytes = t.build();
+        let (o, d) = (at(-500.0, 5.0), at(1100.0, 40.0));
+        for ty in [RouteType::NoHighways, RouteType::Fastest] {
+            let r = route_of(&bytes, o, d, ty).unwrap_or_else(|e| panic!("{ty:?}: {e:?}"));
+            assert_eq!(
+                last_edge(&bytes, &r).class,
+                RoadClass::Residential,
+                "{ty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn destination_near_a_toll_road_arrives_on_the_street_without_tolls() {
+        // A toll primary road 30 m north; the destination is 10 m from it and
+        // 20 m from the street.
+        let mut t = TestGraph::new();
+        let s = street(&mut t);
+        let a = t.node_at(at(-1000.0, 30.0));
+        let b = t.node_at(at(3000.0, 30.0));
+        let e = t.way_class(a, b, RoadClass::Primary);
+        t.edge_mut(e).toll = true;
+        t.way(s[0], a);
+        t.way(s[20], b);
+        let bytes = t.build();
+        let r = route_of(
+            &bytes,
+            at(-500.0, 5.0),
+            at(1100.0, 20.0),
+            RouteType::NoTolls,
+        )
+        .expect("a route");
+        assert!(!r.uses_tolls);
+        assert!(!last_edge(&bytes, &r).toll);
+    }
+
+    #[test]
+    fn no_allowed_destination_fails_without_a_search() {
+        // The only road near the destination is a toll road, 2 km from the
+        // street's end.
+        let mut t = TestGraph::new();
+        let s = street(&mut t);
+        let a = t.node_at(at(5000.0, 0.0));
+        let b = t.node_at(at(7000.0, 0.0));
+        t.way(s[20], a);
+        let e = t.way_class(a, b, RoadClass::Primary);
+        t.edge_mut(e).toll = true;
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = |route_type| RouteRequest {
+            origin: at(-500.0, 5.0),
+            destination: at(6000.0, 10.0),
+            route_type,
+            tolls_allowed: true,
+        };
+        // A scratch with room for nothing: any search would hit its limit.
+        let mut none = SearchScratch::with_cap(0);
+        assert_eq!(
+            route(&sec, &req(RouteType::NoTolls), &mut none),
+            Err(RouteError::NoRoute)
+        );
+        assert_eq!(
+            route(&sec, &req(RouteType::Fastest), &mut none),
+            Err(RouteError::SearchLimit),
+            "the check above proves nothing"
+        );
+        // Same with the toll toggle off.
+        let mut off = req(RouteType::Fastest);
+        off.tolls_allowed = false;
+        assert_eq!(route(&sec, &off, &mut none), Err(RouteError::NoRoute));
+    }
+
+    #[test]
+    fn destination_on_an_edge_that_cannot_be_entered_still_routes() {
+        // A one-way stub 5 m from the destination: it starts at a dead end, so
+        // it can be left but never entered. The street is 30 m away.
+        let mut t = TestGraph::new();
+        let s = street(&mut t);
+        let s0 = t.node_at(at(980.0, 35.0));
+        let s1 = t.node_at(at(1020.0, 35.0));
+        let stub = t.way(s0, s1);
+        t.edge_mut(stub).oneway = Oneway::Forward;
+        t.way(s1, s[10]);
+        let bytes = t.build();
+        let r = route_of(
+            &bytes,
+            at(-500.0, 5.0),
+            at(1000.0, 30.0),
+            RouteType::Fastest,
+        )
+        .expect("a route");
+        // Arrives on a two-way road, not on the stub.
+        assert!(last_edge(&bytes, &r).opposing.is_some());
+    }
+
+    #[test]
+    fn toll_part_of_zero_metres_is_not_a_toll_route() {
+        // One-way toll road a -> b, then a one-way street b -> c.
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(400.0, 0.0));
+        let c = t.node_at(at(800.0, 0.0));
+        let toll = t.way_class(a, b, RoadClass::Primary);
+        t.edge_mut(toll).toll = true;
+        t.edge_mut(toll).oneway = Oneway::Forward;
+        let st = t.way(b, c);
+        t.edge_mut(st).oneway = Oneway::Forward;
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let toll_id = crate::routing::snap(&mut g, at(200.0, 5.0))
+            .unwrap()
+            .candidates[0]
+            .edge;
+        let street_id = crate::routing::snap(&mut g, at(600.0, 5.0))
+            .unwrap()
+            .candidates[0]
+            .edge;
+        let path = |start_fraction| Path {
+            edges: vec![toll_id, street_id],
+            start_fraction,
+            end_fraction: 0.5,
+        };
+        let r = assemble(&mut g, &path(1.0), RouteType::Fastest).unwrap();
+        assert!(!r.uses_tolls);
+        let r = assemble(&mut g, &path(0.5), RouteType::Fastest).unwrap();
+        assert!(r.uses_tolls);
+        // Ending at the very start of a toll edge does not count either.
+        let p = Path {
+            edges: vec![street_id, toll_id],
+            start_fraction: 0.5,
+            end_fraction: 0.0,
+        };
+        assert!(!assemble(&mut g, &p, RouteType::Fastest).unwrap().uses_tolls);
     }
 }

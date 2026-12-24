@@ -2,13 +2,17 @@
 //! Snapping a position onto the routing graph.
 //!
 //! The graph holds car-accessible edges only (the packer filters), so every
-//! edge found is a valid candidate; a oneway has no opposing edge. [`snap_origin`] passes
-//! over trap edges among the nearest.
+//! edge found is a valid candidate; a oneway has no opposing edge.
+//!
+//! [`nearby`] finds the edges near a point once; [`Nearby::origin`] and
+//! [`Nearby::destination`] then pick the candidates a route type may use
+//! (ruling R14). [`snap`] and [`snap_origin`] pick without a costing.
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+use super::costing::Costing;
 use super::source::Graph;
-use super::tile::{GraphId, LEVEL_TILE_DEG, tile_for};
+use super::tile::{EdgeRec, GraphId, LEVEL_TILE_DEG, RoadClass, tile_for};
 use crate::geo::LonLat;
 
 /// Farthest an edge may be from the probe point, in metres.
@@ -32,18 +36,33 @@ pub struct SnapResult {
     pub distance_m: f32,
 }
 
-/// How many of the nearest edges `snap` keeps to choose from.
+/// How many of the nearest roads [`nearby`] keeps to choose from. The two
+/// edges of a two-way road count once.
 const NEAREST_KEPT: usize = 16;
 /// An edge leads out when this many real nodes can be reached after it.
 const MIN_REACH_NODES: usize = 50;
+/// Destination candidates: roads up to this much farther than the nearest
+/// allowed one.
+pub const DEST_WINDOW_M: f32 = 40.0;
+/// Most roads a destination keeps (each gives one or two candidates).
+const MAX_DEST_ROADS: usize = 4;
 
-struct Best {
+/// One edge near the probe point.
+#[derive(Clone, Copy, Debug)]
+struct Near {
     edge: GraphId,
     start: GraphId,
-    end: GraphId,
-    opposing: Option<u8>,
+    rec: EdgeRec,
+    /// Along the edge's own direction.
     fraction: f64,
     dist: f64,
+}
+
+/// The roads nearest a point within [`SNAP_RADIUS_M`], nearest first, at most
+/// 16 (a two-way road counts once). Routing picks its candidates from these.
+#[derive(Clone, Debug, Default)]
+pub struct Nearby {
+    near: Vec<Near>,
 }
 
 /// True when at least [`MIN_REACH_NODES`] real nodes can be reached from
@@ -72,12 +91,12 @@ fn leads_out(g: &mut Graph, start: GraphId) -> bool {
     false
 }
 
-/// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`]. Use it for a
-/// destination: a dead-end edge can be arrived at.
-///
-/// Scans the tile containing `p` at each level, plus its 8 neighbours. Distances use an equirectangular projection around `p`.
+/// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`]. A dead-end edge
+/// can be arrived at.
 pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
-    snap_with(g, p, false)
+    let n = nearby(g, p);
+    let b = n.near.first()?;
+    Some(result(g, b))
 }
 
 /// Like [`snap`], for a route origin: among the nearest edges, one that leads
@@ -85,44 +104,117 @@ pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
 /// Without any other, the nearest edge is used. Only forward reach is
 /// checked.
 pub fn snap_origin(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
-    snap_with(g, p, true)
+    let n = nearby(g, p);
+    let all: Vec<&Near> = n.near.iter().collect();
+    let b = all.get(pick_origin(g, &all))?;
+    Some(result(g, b))
 }
 
-fn snap_with(g: &mut Graph, p: LonLat, skip_traps: bool) -> Option<SnapResult> {
-    let k = libm::cos(p.lat.to_radians());
-    let mut near: Vec<Best> = Vec::with_capacity(NEAREST_KEPT + 1);
-    for level in 0..3u8 {
-        scan_neighbourhood(g, level, p, k, &mut near);
-    }
-    let pick = if skip_traps {
-        near.iter().position(|b| leads_out(g, b.end)).unwrap_or(0)
-    } else {
-        0
-    };
-    let b = near.into_iter().nth(pick)?;
+fn result(g: &mut Graph, b: &Near) -> SnapResult {
     let mut candidates = Vec::with_capacity(2);
-    candidates.push(PathLocation {
+    push_with_opposing(g, b, None, &mut candidates);
+    SnapResult {
+        candidates,
+        distance_m: b.dist as f32,
+    }
+}
+
+/// The first of `near` (nearest first) whose edge leads out, else 0.
+fn pick_origin(g: &mut Graph, near: &[&Near]) -> usize {
+    near.iter()
+        .position(|b| leads_out(g, b.rec.end))
+        .unwrap_or(0)
+}
+
+/// Pushes `b` and, for a two-way road, its opposing edge (if `costing` allows it).
+fn push_with_opposing(
+    g: &mut Graph,
+    b: &Near,
+    costing: Option<&Costing>,
+    out: &mut Vec<PathLocation>,
+) {
+    out.push(PathLocation {
         edge: b.edge,
         fraction: b.fraction as f32,
     });
-    if let Some(o) = b.opposing
-        && let Some(opp) = g.outgoing(b.end).get(usize::from(o)).copied()
-        && g.edge(opp).is_some_and(|r| r.end == b.start)
+    if let Some(o) = b.rec.opposing
+        && let Some(opp) = g.outgoing(b.rec.end).get(usize::from(o)).copied()
+        && g.edge(opp)
+            .is_some_and(|r| r.end == b.start && costing.is_none_or(|c| c.allowed(&r)))
     {
-        candidates.push(PathLocation {
+        out.push(PathLocation {
             edge: opp,
             fraction: (1.0 - b.fraction) as f32,
         });
     }
-    Some(SnapResult {
-        candidates,
-        distance_m: b.dist as f32,
-    })
+}
+
+impl Nearby {
+    /// No edge within [`SNAP_RADIUS_M`].
+    pub fn is_empty(&self) -> bool {
+        self.near.is_empty()
+    }
+
+    /// Origin candidates for `costing`: the nearest edge it allows that leads
+    /// out (see [`snap_origin`]), or the nearest it allows, with its opposing
+    /// edge. Empty when it allows none of the nearby edges.
+    pub fn origin(&self, g: &mut Graph, costing: &Costing) -> Vec<PathLocation> {
+        let allowed: Vec<&Near> = self
+            .near
+            .iter()
+            .filter(|b| costing.allowed(&b.rec))
+            .collect();
+        let mut out = Vec::with_capacity(2);
+        if let Some(b) = allowed.get(pick_origin(g, &allowed)) {
+            push_with_opposing(g, b, Some(costing), &mut out);
+        }
+        out
+    }
+
+    /// Destination candidates for `costing`: the roads it allows within
+    /// [`DEST_WINDOW_M`] of the nearest one it allows, both directions, at
+    /// most four roads. Motorways and links are dropped when another road
+    /// is among them, so a house near a motorway is reached by its street.
+    /// The search arrives on whichever is cheapest, which also gets past an
+    /// edge that can be left but not entered. Empty when it allows none of
+    /// the nearby edges.
+    pub fn destination(&self, g: &mut Graph, costing: &Costing) -> Vec<PathLocation> {
+        let mut allowed = self.near.iter().filter(|b| costing.allowed(&b.rec));
+        let Some(first) = allowed.next() else {
+            return Vec::new();
+        };
+        let limit = first.dist + f64::from(DEST_WINDOW_M);
+        let mut window: Vec<&Near> = core::iter::once(first)
+            .chain(allowed.take_while(|b| b.dist <= limit))
+            .collect();
+        let minor = |b: &&Near| b.rec.class != RoadClass::Motorway && !b.rec.link;
+        if window.iter().any(minor) {
+            window.retain(minor);
+        }
+        let mut out = Vec::with_capacity(2 * MAX_DEST_ROADS);
+        for b in window.into_iter().take(MAX_DEST_ROADS) {
+            push_with_opposing(g, b, Some(costing), &mut out);
+        }
+        out
+    }
+}
+
+/// The roads nearest `p`: see [`Nearby`].
+///
+/// Scans the tile containing `p` at each level, plus its 8 neighbours.
+/// Distances use an equirectangular projection around `p`.
+pub fn nearby(g: &mut Graph, p: LonLat) -> Nearby {
+    let k = libm::cos(p.lat.to_radians());
+    let mut near: Vec<Near> = Vec::with_capacity(NEAREST_KEPT + 1);
+    for level in 0..3u8 {
+        scan_neighbourhood(g, level, p, k, &mut near);
+    }
+    Nearby { near }
 }
 
 /// Scans the tile containing `p` at `level` and its 8 neighbours. An edge lives
 /// in its start node's tile, so edges next to a tile line can be in either tile.
-fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Vec<Best>) {
+fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Vec<Near>) {
     let deg = LEVEL_TILE_DEG[usize::from(level)];
     let cols = libm::round(360.0 / deg) as i64;
     let rows = libm::round(180.0 / deg) as i64;
@@ -138,23 +230,56 @@ fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Ve
     }
 }
 
-fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut Vec<Best>) {
+/// Lower bound of the distance from `p` to any point of an edge whose start
+/// is `d_start` from `p` and whose length is `length_m`: every shape point is
+/// within `length_m` of the start along the shape. `length_m` is haversine
+/// and distances here are equirectangular, so it gets 1 % and 1 m of slack.
+/// A corrupt length (NaN, negative) gives 0: the edge is never skipped.
+fn lower_bound(d_start: f64, length_m: f32) -> f64 {
+    let len = f64::from(length_m);
+    if len >= 0.0 {
+        (d_start - len * 1.01 - 1.0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut Vec<Near>) {
     let Some(view) = g.view(level, tile) else {
         return;
     };
     let local = |q: LonLat| ((q.lon - p.lon) * k * M_PER_DEG, (q.lat - p.lat) * M_PER_DEG);
     for ni in 0..view.node_count() {
-        let Some(edges) = view.node_edges(ni) else {
+        let (Some(node), Some(edges)) = (view.node(ni), view.node_edges(ni)) else {
             continue;
         };
+        let s = local(node.pos);
+        let d_start = libm::hypot(s.0, s.1);
         for ei in edges {
-            let (Some(rec), Some(info)) = (view.edge(ei), view.edge_info(ei)) else {
+            let Some(rec) = view.edge(ei) else {
                 continue;
             };
-            // Nearest point on the polyline, and how far along it that is.
+            // Skip without decoding the shape when no point can be close
+            // enough (Important 2 of the final review).
+            let worst = if best.len() >= NEAREST_KEPT {
+                best.last().map_or(f64::INFINITY, |b| b.dist)
+            } else {
+                f64::INFINITY
+            };
+            if lower_bound(d_start, rec.length_m) > f64::from(SNAP_RADIUS_M).min(worst) {
+                continue;
+            }
+            let Some(shape) = view.edge_shape(ei) else {
+                continue;
+            };
+            // Nearest point on the polyline in stored order, how far along it
+            // that is, and how many points came out (all of them, or the
+            // shape is malformed).
             let (mut d_min, mut along_min) = (f64::INFINITY, 0.0);
             let (mut cum, mut prev): (f64, Option<(f64, f64)>) = (0.0, None);
-            for q in info.shape() {
+            let mut count = 0usize;
+            for q in shape.points() {
+                count += 1;
                 let cur = local(q);
                 match prev {
                     None => {
@@ -181,32 +306,42 @@ fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut 
                 }
                 prev = Some(cur);
             }
-            if d_min > f64::from(SNAP_RADIUS_M)
-                || (best.len() >= NEAREST_KEPT && best.last().is_some_and(|b| b.dist <= d_min))
+            if count != usize::from(shape.count) || d_min > f64::from(SNAP_RADIUS_M).min(worst) {
+                continue;
+            }
+            if best.len() >= NEAREST_KEPT && worst <= d_min {
+                continue;
+            }
+            let start = GraphId {
+                level,
+                tile,
+                index: ni,
+            };
+            // The other edge of a two-way road found already: keep one.
+            if rec.opposing.is_some()
+                && best.iter().any(|b| {
+                    b.start == rec.end && b.rec.end == start && libm::fabs(b.dist - d_min) < 0.01
+                })
             {
                 continue;
             }
+            let stored = if cum > 1e-9 {
+                (along_min / cum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let at = best.partition_point(|b| b.dist <= d_min);
             best.insert(
                 at,
-                Best {
+                Near {
                     edge: GraphId {
                         level,
                         tile,
                         index: ei,
                     },
-                    start: GraphId {
-                        level,
-                        tile,
-                        index: ni,
-                    },
-                    end: rec.end,
-                    opposing: rec.opposing,
-                    fraction: if cum > 1e-9 {
-                        (along_min / cum).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
+                    start,
+                    rec,
+                    fraction: if shape.reversed { 1.0 - stored } else { stored },
                     dist: d_min,
                 },
             );
@@ -453,6 +588,51 @@ mod tests {
         let mut g = Graph::new(&sec);
         let r = snap_origin(&mut g, a).unwrap();
         assert!((r.distance_m - 5.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn prefilter_keeps_a_long_edge_that_passes_close() {
+        // Both ends 2 km away; the shape bends to pass 10 m from the probe.
+        let a = origin();
+        let mut t = TestGraph::new();
+        let n0 = t.node_at(offset(a, -2000.0, 0.0));
+        let n1 = t.node_at(offset(a, 0.0, 2000.0));
+        let e = t.way(n0, n1);
+        t.edge_mut(e).shape = alloc::vec![offset(a, 0.0, 10.0)];
+        // Sixteen short streets 100-250 m away fill the kept list first.
+        for i in 0..16 {
+            let y = -100.0 - 10.0 * f64::from(i);
+            let s0 = t.node_at(offset(a, -20.0, y));
+            let s1 = t.node_at(offset(a, 20.0, y));
+            t.way(s0, s1);
+        }
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let r = snap(&mut g, a).unwrap();
+        assert!((r.distance_m - 10.0).abs() < 0.5, "distance off");
+        assert_eq!(r.candidates.len(), 2);
+    }
+
+    #[test]
+    fn nearby_counts_a_two_way_road_once() {
+        let a = origin();
+        let mut t = TestGraph::new();
+        for i in 0..20 {
+            let y = 10.0 * f64::from(i + 1);
+            let s0 = t.node_at(offset(a, -20.0, y));
+            let s1 = t.node_at(offset(a, 20.0, y));
+            t.way(s0, s1);
+        }
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let n = nearby(&mut g, a);
+        assert_eq!(n.near.len(), NEAREST_KEPT);
+        // Nearest first, one entry per road: 10 m, 20 m, ...
+        for (i, b) in n.near.iter().enumerate() {
+            assert!((b.dist - 10.0 * (i as f64 + 1.0)).abs() < 0.5, "entry {i}");
+        }
     }
 
     #[test]
