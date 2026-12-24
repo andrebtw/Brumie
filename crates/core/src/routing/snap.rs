@@ -2,8 +2,8 @@
 //! Snapping a position onto the routing graph.
 //!
 //! The graph holds car-accessible edges only (the packer filters), so every
-//! edge found is a valid candidate; a oneway has no opposing edge. Among the
-//! nearest edges, one that leads into a trap is passed over.
+//! edge found is a valid candidate; a oneway has no opposing edge. [`snap_origin`] passes
+//! over trap edges among the nearest.
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
@@ -26,14 +26,15 @@ pub struct PathLocation {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapResult {
-    /// The nearest edge and, for a two-way road, its opposing edge.
+    /// The chosen edge (the nearest one, see [`snap_origin`]) and, for a
+    /// two-way road, its opposing edge.
     pub candidates: Vec<PathLocation>,
     pub distance_m: f32,
 }
 
 /// How many of the nearest edges `snap` keeps to choose from.
 const NEAREST_KEPT: usize = 16;
-/// An edge leads out when this many nodes can be reached after it.
+/// An edge leads out when this many real nodes can be reached after it.
 const MIN_REACH_NODES: usize = 50;
 
 struct Best {
@@ -45,21 +46,23 @@ struct Best {
     dist: f64,
 }
 
-/// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`].
-///
-/// True when at least [`MIN_REACH_NODES`] nodes can be reached from `start`
-/// (turn restrictions ignored). Bounded: stops at that count.
+/// True when at least [`MIN_REACH_NODES`] real nodes can be reached from
+/// `start` (turn restrictions ignored). A node with copies on several levels
+/// counts once: `outgoing` already gathers the edges of every copy, and the
+/// count is keyed by position. Bounded: stops at that count.
 fn leads_out(g: &mut Graph, start: GraphId) -> bool {
-    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut stack = alloc::vec![start];
     while let Some(n) = stack.pop() {
-        if !seen.insert(n.to_u64()) {
+        let Some(rec) = g.node(n) else {
+            continue;
+        };
+        if !seen.insert((rec.pos.lon.to_bits(), rec.pos.lat.to_bits())) {
             continue;
         }
         if seen.len() >= MIN_REACH_NODES {
             return true;
         }
-        stack.extend(g.transitions(n));
         for e in g.outgoing(n) {
             if let Some(r) = g.edge(e) {
                 stack.push(r.end);
@@ -69,16 +72,33 @@ fn leads_out(g: &mut Graph, start: GraphId) -> bool {
     false
 }
 
+/// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`]. Use it for a
+/// destination: a dead-end edge can be arrived at.
+///
 /// Scans the tile containing `p` at each level, plus its 8 neighbours. Distances use an equirectangular projection around `p`.
 pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
+    snap_with(g, p, false)
+}
+
+/// Like [`snap`], for a route origin: among the nearest edges, one that leads
+/// into a trap (a one-way service road into a car park, say) is passed over.
+/// Without any other, the nearest edge is used. Only forward reach is
+/// checked.
+pub fn snap_origin(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
+    snap_with(g, p, true)
+}
+
+fn snap_with(g: &mut Graph, p: LonLat, skip_traps: bool) -> Option<SnapResult> {
     let k = libm::cos(p.lat.to_radians());
     let mut near: Vec<Best> = Vec::with_capacity(NEAREST_KEPT + 1);
     for level in 0..3u8 {
         scan_neighbourhood(g, level, p, k, &mut near);
     }
-    // Prefer the nearest edge that does not lead into a trap (a one-way
-    // service road into a car park, say). Without one, the nearest edge.
-    let pick = near.iter().position(|b| leads_out(g, b.end)).unwrap_or(0);
+    let pick = if skip_traps {
+        near.iter().position(|b| leads_out(g, b.end)).unwrap_or(0)
+    } else {
+        0
+    };
     let b = near.into_iter().nth(pick)?;
     let mut candidates = Vec::with_capacity(2);
     candidates.push(PathLocation {
@@ -388,8 +408,36 @@ mod tests {
         let bytes = t.build();
         let sec = RoutingSection::open(&bytes).unwrap();
         let mut g = Graph::new(&sec);
-        let r = snap(&mut g, a).unwrap();
+        let r = snap_origin(&mut g, a).unwrap();
         assert!((r.distance_m - 40.0).abs() < 1.0, "took the trap");
+    }
+
+    /// A long street 40 m south and a one-way dead-end stub 5 m north.
+    fn street_and_stub() -> alloc::vec::Vec<u8> {
+        let a = origin();
+        let mut t = TestGraph::new();
+        let mut prev = t.node_at(offset(a, -300.0, -40.0));
+        for i in 1..=60 {
+            let n = t.node_at(offset(a, -300.0 + 10.0 * f64::from(i), -40.0));
+            t.way(prev, n);
+            prev = n;
+        }
+        let s0 = t.node_at(offset(a, -20.0, 5.0));
+        let s1 = t.node_at(offset(a, 20.0, 5.0));
+        let stub = t.way(s0, s1);
+        t.edge_mut(stub).oneway = Oneway::Forward;
+        t.build()
+    }
+
+    #[test]
+    fn origin_skips_a_trap_but_destination_does_not() {
+        let bytes = street_and_stub();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let o = snap_origin(&mut g, origin()).unwrap();
+        assert!((o.distance_m - 40.0).abs() < 1.0, "origin took the trap");
+        let d = snap(&mut g, origin()).unwrap();
+        assert!((d.distance_m - 5.0).abs() < 0.5, "destination moved away");
     }
 
     #[test]
@@ -403,7 +451,7 @@ mod tests {
         let bytes = t.build();
         let sec = RoutingSection::open(&bytes).unwrap();
         let mut g = Graph::new(&sec);
-        let r = snap(&mut g, a).unwrap();
+        let r = snap_origin(&mut g, a).unwrap();
         assert!((r.distance_m - 5.0).abs() < 0.5);
     }
 

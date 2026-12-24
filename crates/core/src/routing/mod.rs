@@ -47,7 +47,7 @@ pub use route::{
     Route, RouteCard, RouteRequest, SpeedLimitSpan, route, route_choices, visible_cards,
 };
 pub use search::{MAX_LABELS, Path, RouteError, SearchScratch, find_path};
-pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap};
+pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap, snap_origin};
 pub use source::{Graph, ROUTING_TILE_CACHE, RoutingSource};
 pub use tile::*;
 #[cfg(feature = "write")]

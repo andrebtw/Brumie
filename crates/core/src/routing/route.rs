@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::costing::{Costing, RouteType, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s};
 use super::maneuver::{Maneuver, ManeuverKind, PathEdge, at_node, lanes_for};
 use super::search::{Path, RouteError, SearchScratch, find_path, frac, haversine_m};
-use super::snap::{PathLocation, snap};
+use super::snap::{PathLocation, snap, snap_origin};
 use super::source::{Graph, RoutingSource};
 use super::tile::{EdgeInfo, GraphId, RoadClass};
 use crate::geo::LonLat;
@@ -58,7 +58,7 @@ pub fn route(
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
-    let origin = snap(&mut g, req.origin).ok_or(RouteError::NoRoadNearOrigin)?;
+    let origin = snap_origin(&mut g, req.origin).ok_or(RouteError::NoRoadNearOrigin)?;
     let dest = snap(&mut g, req.destination).ok_or(RouteError::NoRoadNearDestination)?;
     route_snapped(
         &mut g,
@@ -94,7 +94,7 @@ pub fn route_choices(
     scratch: &mut SearchScratch,
 ) -> Result<Vec<RouteCard>, RouteError> {
     let mut g = Graph::new(src);
-    let o = snap(&mut g, origin).ok_or(RouteError::NoRoadNearOrigin)?;
+    let o = snap_origin(&mut g, origin).ok_or(RouteError::NoRoadNearOrigin)?;
     let d = snap(&mut g, destination).ok_or(RouteError::NoRoadNearDestination)?;
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
