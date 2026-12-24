@@ -61,6 +61,11 @@ says when it starts to matter. Delete an entry when it is fixed.
   cards); cache on state change.
 - A corrupt routing section shows "no routing data"; `on_right_click`
   return value unused; a route under 30 s shows "0 min".
+- With tolls off, the No tolls search repeats Fastest's (same costing once
+  tolls are forbidden); skipping it saves about 1/6 of the first T. Worth
+  it when `route_choices` moves off-thread.
+- `app.rs` reopens the routing section on every key, digits included
+  (cheap: tile directory scan only).
 
 ## Snapping and search
 
@@ -131,6 +136,10 @@ says when it starts to matter. Delete an entry when it is fixed.
 
 ## Test gaps
 
+- Viewer: "No route found" with tolls on (the `!tolls_allowed` guard on
+  "No route without tolls") has no test.
+- `routing_timing` only times `route_choices` with tolls on; add a tolls-off
+  run (the first T on a long route is estimated, not measured).
 - **The routing fuzz target covers the reader only.** Add a target that
   runs `nearby`, `snap` and `find_path` on a fuzzed section.
 - Tile: the tile-prefix half of `truncated_never_panics` is dead (exact
