@@ -79,7 +79,8 @@ Routing takes the vehicle profile as input (Valhalla-style costing). On tier
   `docs/design/README.md`. Once driving starts, the active route turns
   navigation blue.
 - The toll toggle is always one tap away, on the driving screen and on the
-  route choice screen.
+  route choice screen. The highway toggle sits next to it on the route
+  choice screen only.
 - Font: Figtree. Night background: graphite #111418, not pure black.
 - Driving mode shows as little as possible. Browsing mode shows full detail.
 

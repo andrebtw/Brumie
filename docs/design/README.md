@@ -19,12 +19,15 @@ Live mockups (interactive): https://claude.ai/artifact/DtYVvy42cuaRj5cAQiDwfL
 
 ## Route choice screen
 
-- From/To at the top, then the toll toggle and vehicle type.
+- From/To at the top, then the toll toggle, the highway toggle and vehicle
+  type.
 - Map with every proposed route in its route type color and a time label on
   each line. The selected route is drawn thicker.
 - One card per route: icon in the route color, name, time, distance, a short
   note (tolls, fuel saved), arrival time.
-- Switching the toll toggle recomputes every route with or without tolls.
+- Switching the toll toggle recomputes every route with or without tolls;
+  the highway toggle does the same with motorways. The highway toggle is on
+  this screen only, never on the driving screen.
 
 ## Route colors
 
@@ -33,7 +36,7 @@ Seven types at most. A color always comes with its icon and name.
 
 | Route type | Color | Icon | Meaning |
 |---|---|---|---|
-| Fastest | `#8B5CF6` purple | lightning | Quickest arrival, highways allowed, tolls per the toggle |
+| Fastest | `#8B5CF6` purple | lightning | Quickest arrival, tolls and highways per the toggles |
 | Eco | `#1FA463` green | leaf | Least fuel or battery used |
 | Shortest | `#0FB5C9` cyan | double arrow | Fewest kilometres |
 | No tolls | `#E3B505` gold | crossed-out coin | Best route with no toll roads |

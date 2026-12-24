@@ -229,6 +229,9 @@ fn ui_key(c: &str) -> Option<UiKey> {
     if c.eq_ignore_ascii_case("t") {
         return Some(UiKey::Tolls);
     }
+    if c.eq_ignore_ascii_case("h") {
+        return Some(UiKey::Highways);
+    }
     let d = c.parse::<u8>().ok()?;
     (1..=6).contains(&d).then_some(UiKey::Digit(d))
 }
@@ -316,5 +319,19 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_screen_keys() {
+        assert_eq!(ui_key("t"), Some(UiKey::Tolls));
+        assert_eq!(ui_key("H"), Some(UiKey::Highways));
+        assert_eq!(ui_key("3"), Some(UiKey::Digit(3)));
+        assert_eq!(ui_key("7"), None);
+        assert_eq!(ui_key("n"), None);
     }
 }

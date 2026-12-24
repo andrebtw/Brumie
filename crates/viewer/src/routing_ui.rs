@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Route choice state machine: right-clicks set the start and end, cards list
-//! the route choices, keys pick a card or toggle tolls.
+//! the route choices, keys pick a card or toggle tolls or highways.
 //!
 //! No window or GPU here, so it is testable on its own. Nothing here prints
 //! or formats a position, a click or a shape (project rule 1).
@@ -24,6 +24,8 @@ pub enum UiKey {
     Digit(u8),
     /// `T`: toggle tolls.
     Tolls,
+    /// `H`: toggle highways.
+    Highways,
 }
 
 /// One card as the overlay draws it.
@@ -45,10 +47,11 @@ type Choices = Result<Vec<RouteCard>, RouteError>;
 
 pub struct RouteUi {
     stage: Stage,
-    /// Result for the current start and end, indexed by `tolls_allowed as usize`.
-    saved: [Option<Choices>; 2],
+    /// Result for the current start and end, one per toggle combination
+    /// (see [`slot`](Self::slot)).
+    saved: [Option<Choices>; 4],
     notice: Option<&'static str>,
-    tolls_allowed: bool,
+    options: RouteOptions,
     /// Index among the cards of the current setting.
     selected: usize,
     scratch: SearchScratch,
@@ -90,9 +93,9 @@ impl RouteUi {
     pub fn new() -> Self {
         Self {
             stage: Stage::Empty,
-            saved: [None, None],
+            saved: [None, None, None, None],
             notice: None,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
             selected: 0,
             scratch: SearchScratch::new(),
         }
@@ -100,7 +103,7 @@ impl RouteUi {
 
     fn clear(&mut self) {
         self.stage = Stage::Empty;
-        self.saved = [None, None];
+        self.saved = [None, None, None, None];
         self.notice = None;
         self.selected = 0;
     }
@@ -130,26 +133,39 @@ impl RouteUi {
         true
     }
 
-    /// Computes the choices for the current toll setting and saves them.
+    /// Computes the choices for the current toggles and saves them.
     fn compute(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
         let t0 = Instant::now();
-        let options = RouteOptions {
-            tolls_allowed: self.tolls_allowed,
-            highways_allowed: true,
-        };
-        let result = route_choices(src, from, to, options, &mut self.scratch);
+        let result = route_choices(src, from, to, self.options, &mut self.scratch);
         eprintln!(
             "route choices: {} searches in {} ms",
             RouteType::ALL.len(),
             t0.elapsed().as_millis()
         );
         self.selected = 0;
-        self.saved[usize::from(self.tolls_allowed)] = Some(result);
+        self.saved[self.slot()] = Some(result);
     }
 
-    /// The saved result for the current toll setting.
+    /// Index in `saved` of the current toggle combination.
+    fn slot(&self) -> usize {
+        usize::from(self.options.tolls_allowed) | usize::from(self.options.highways_allowed) << 1
+    }
+
+    /// The saved result for the current toggles.
     fn current(&self) -> Option<&Choices> {
-        self.saved[usize::from(self.tolls_allowed)].as_ref()
+        self.saved[self.slot()].as_ref()
+    }
+
+    /// Applies a toggle change: card 1 is selected, and with a route set the
+    /// saved result for the new toggles is used or computed.
+    fn toggled(&mut self, src: Option<&dyn RoutingSource>) {
+        self.selected = 0;
+        if let Stage::Done { from, to } = self.stage
+            && self.current().is_none()
+            && let Some(src) = src
+        {
+            self.compute(src, from, to);
+        }
     }
 
     fn current_cards(&self) -> &[RouteCard] {
@@ -164,14 +180,13 @@ impl RouteUi {
     pub fn on_key(&mut self, src: Option<&dyn RoutingSource>, key: UiKey) -> bool {
         match key {
             UiKey::Tolls => {
-                self.tolls_allowed = !self.tolls_allowed;
-                self.selected = 0;
-                if let Stage::Done { from, to } = self.stage
-                    && self.current().is_none()
-                    && let Some(src) = src
-                {
-                    self.compute(src, from, to);
-                }
+                self.options.tolls_allowed = !self.options.tolls_allowed;
+                self.toggled(src);
+                true
+            }
+            UiKey::Highways => {
+                self.options.highways_allowed = !self.options.highways_allowed;
+                self.toggled(src);
                 true
             }
             UiKey::Digit(n) => {
@@ -194,10 +209,15 @@ impl RouteUi {
             selected: false,
         };
         let mut out = Vec::new();
-        out.push(line(if self.tolls_allowed {
+        out.push(line(if self.options.tolls_allowed {
             "Tolls on · T to change"
         } else {
             "Tolls off · T to change"
+        }));
+        out.push(line(if self.options.highways_allowed {
+            "Highways on · H to change"
+        } else {
+            "Highways off · H to change"
         }));
         if let Stage::HasStart(_) = self.stage {
             out.push(line("Start set: right-click the end"));
@@ -206,9 +226,12 @@ impl RouteUi {
             out.push(line(n));
         }
         if let Some(Err(e)) = self.current() {
-            out.push(line(match e {
-                RouteError::NoRoute if !self.tolls_allowed => "No route without tolls",
-                e => error_text(*e),
+            let o = self.options;
+            out.push(line(match (e, o.tolls_allowed, o.highways_allowed) {
+                (RouteError::NoRoute, false, false) => "No route without tolls or highways",
+                (RouteError::NoRoute, false, true) => "No route without tolls",
+                (RouteError::NoRoute, true, false) => "No route without highways",
+                (e, _, _) => error_text(*e),
             }));
         }
         for (i, c) in self.current_cards().iter().enumerate() {
@@ -296,11 +319,11 @@ mod tests {
         click(&mut ui, &src, STATION);
         let text = ui.cards_text();
         assert!(!text.is_empty());
-        assert!(text[1].starts_with("1 "), "first card is numbered 1");
-        assert!(text[1].contains(" min · "));
-        assert!(text[1].contains(" km"));
+        assert!(text[2].starts_with("1 "), "first card is numbered 1");
+        assert!(text[2].contains(" min · "));
+        assert!(text[2].contains(" km"));
         assert!(!ui.lines().is_empty());
-        assert_eq!(ui.lines().len(), text.len() - 1);
+        assert_eq!(ui.lines().len(), text.len() - 2);
     }
 
     #[test]
@@ -310,7 +333,7 @@ mod tests {
         click(&mut ui, &src, JAUDE);
         click(&mut ui, &src, STATION);
         click(&mut ui, &src, JAUDE);
-        assert_eq!(ui.cards_text(), ["Tolls on · T to change"]);
+        assert_eq!(ui.cards_text(), ON);
         assert!(ui.lines().is_empty());
         // The fourth click starts over.
         click(&mut ui, &src, JAUDE);
@@ -329,8 +352,9 @@ mod tests {
         )
     }
 
-    /// A fast toll road and a slow free detour (as in core's route tests).
-    fn toll_graph() -> Vec<u8> {
+    /// A fast 110 km/h shortcut of `class` (a toll road when `toll`) and a
+    /// slow free detour (as in core's route tests).
+    fn shortcut_graph(class: RoadClass, toll: bool) -> Vec<u8> {
         let mut t = TestGraph::new();
         let o = t.node_at(at(0.0, 0.0));
         let a = t.node_at(at(200.0, 0.0));
@@ -339,15 +363,27 @@ mod tests {
         let c = t.node_at(at(200.0, 400.0));
         let d = t.node_at(at(2200.0, 400.0));
         t.way(o, a);
-        let toll = t.way_class(a, b, RoadClass::Primary);
-        t.edge_mut(toll).toll = true;
-        t.edge_mut(toll).speed_kmh = [110, 110];
+        let fast = t.way_class(a, b, class);
+        t.edge_mut(fast).toll = toll;
+        t.edge_mut(fast).speed_kmh = [110, 110];
         t.way(a, c);
         t.way(c, d);
         t.way(d, b);
         t.way(b, e);
         t.build()
     }
+
+    fn toll_graph() -> Vec<u8> {
+        shortcut_graph(RoadClass::Primary, true)
+    }
+
+    fn motorway_graph() -> Vec<u8> {
+        shortcut_graph(RoadClass::Motorway, false)
+    }
+
+    /// The toggle lines with both toggles on.
+    const ON: [&str; 2] = ["Tolls on · T to change", HIGHWAYS_ON];
+    const HIGHWAYS_ON: &str = "Highways on · H to change";
 
     const ALL_TYPES: &str = "Fastest · Eco · Shortest · No tolls · No highways · Simplest";
 
@@ -362,21 +398,32 @@ mod tests {
     }
 
     #[test]
-    fn toll_line_always_first() {
+    fn toggle_lines_always_first() {
         let mut ui = RouteUi::new();
-        assert_eq!(ui.cards_text(), ["Tolls on · T to change"]);
+        assert_eq!(ui.cards_text(), ON);
         assert!(ui.on_key(None, UiKey::Tolls));
-        assert_eq!(ui.cards_text(), ["Tolls off · T to change"]);
-        // With a route and an error the toll line stays first.
+        assert_eq!(ui.cards_text(), ["Tolls off · T to change", HIGHWAYS_ON]);
+        assert!(ui.on_key(None, UiKey::Highways));
+        assert_eq!(
+            ui.cards_text(),
+            ["Tolls off · T to change", "Highways off · H to change"]
+        );
+        // With a route and an error the toggle lines stay first.
         let bytes = toll_graph();
         let src = RoutingSection::open(&bytes).unwrap();
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
-        assert_eq!(ui.cards_text()[0], "Tolls off · T to change");
+        assert_eq!(
+            ui.cards_text()[..2],
+            ["Tolls off · T to change", "Highways off · H to change"]
+        );
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 30_000.0));
-        assert_eq!(ui.cards_text()[0], "Tolls off · T to change");
+        assert_eq!(
+            ui.cards_text()[..2],
+            ["Tolls off · T to change", "Highways off · H to change"]
+        );
     }
 
     #[test]
@@ -387,17 +434,17 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
         let on = ui.cards_text();
-        assert_eq!(on.len(), 3);
-        assert!(on[1].contains("Fastest") && on[1].contains(" · tolls"));
-        assert!(on[2].starts_with("2 No tolls") && !on[2].contains(" · tolls"));
+        assert_eq!(on.len(), 4);
+        assert!(on[2].contains("Fastest") && on[2].contains(" · tolls"));
+        assert!(on[3].starts_with("2 No tolls") && !on[3].contains(" · tolls"));
         assert_eq!(ui.lines().len(), 2);
 
         assert!(ui.on_key(Some(&src), UiKey::Tolls));
         let off = ui.cards_text();
-        assert_eq!(off.len(), 2);
-        assert_eq!(off[0], "Tolls off · T to change");
-        assert!(off[1].starts_with(&format!("1 {ALL_TYPES}\n")));
-        assert!(!off[1].contains(" · tolls"));
+        assert_eq!(off.len(), 3);
+        assert_eq!(off[..2], ["Tolls off · T to change", HIGHWAYS_ON]);
+        assert!(off[2].starts_with(&format!("1 {ALL_TYPES}\n")));
+        assert!(!off[2].contains(" · tolls"));
         assert_eq!(ui.lines().len(), 1);
 
         // No source: the saved tolls-on result is shown.
@@ -416,9 +463,9 @@ mod tests {
         assert!(ui.lines().is_empty());
         click(&mut ui, &src, at(2300.0, 5.0));
         let text = ui.cards_text();
-        assert_eq!(text.len(), 2);
+        assert_eq!(text.len(), 3);
         assert_eq!(text[0], "Tolls off · T to change");
-        assert!(text[1].starts_with(&format!("1 {ALL_TYPES}\n")));
+        assert!(text[2].starts_with(&format!("1 {ALL_TYPES}\n")));
     }
 
     #[test]
@@ -429,15 +476,19 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(500.0, 5.0));
         let text = ui.cards_text();
-        assert_eq!(text.len(), 2);
+        assert_eq!(text.len(), 3);
         // No tolls cannot route here, so the card has the other five types.
-        assert!(text[1].starts_with("1 Fastest · Eco · Shortest · No highways · Simplest\n"));
-        assert!(text[1].contains(" · tolls"));
+        assert!(text[2].starts_with("1 Fastest · Eco · Shortest · No highways · Simplest\n"));
+        assert!(text[2].contains(" · tolls"));
 
         assert!(ui.on_key(Some(&src), UiKey::Tolls));
         assert_eq!(
             ui.cards_text(),
-            ["Tolls off · T to change", "No route without tolls"]
+            [
+                "Tolls off · T to change",
+                HIGHWAYS_ON,
+                "No route without tolls"
+            ]
         );
         assert!(ui.lines().is_empty());
     }
@@ -452,7 +503,11 @@ mod tests {
         click(&mut ui, &src, at(2300.0, 30_000.0));
         assert_eq!(
             ui.cards_text(),
-            ["Tolls off · T to change", "No road within 500 m of the end"]
+            [
+                "Tolls off · T to change",
+                HIGHWAYS_ON,
+                "No road within 500 m of the end"
+            ]
         );
     }
 
@@ -464,15 +519,15 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 30_000.0));
         ui.on_key(Some(&src), UiKey::Tolls);
-        assert_eq!(ui.cards_text().len(), 2);
+        assert_eq!(ui.cards_text().len(), 3);
         click(&mut ui, &src, at(100.0, 5.0)); // clears both
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0)); // tolls off
-        assert_eq!(ui.cards_text().len(), 2);
+        assert_eq!(ui.cards_text().len(), 3);
         ui.on_key(Some(&src), UiKey::Tolls);
         let text = ui.cards_text();
-        assert_eq!(text.len(), 3, "two route cards, not the old error");
-        assert!(text[1].starts_with("1 Fastest"));
+        assert_eq!(text.len(), 4, "two route cards, not the old error");
+        assert!(text[2].starts_with("1 Fastest"));
     }
 
     #[test]
@@ -483,9 +538,9 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
         assert!(ui.on_key(Some(&src), UiKey::Digit(2)));
-        assert!(ui.cards()[2].selected);
+        assert!(ui.cards()[3].selected);
         ui.on_key(Some(&src), UiKey::Tolls);
-        assert!(ui.cards()[1].selected);
+        assert!(ui.cards()[2].selected);
         assert!(!ui.on_key(Some(&src), UiKey::Digit(2)));
         let lines = ui.lines();
         assert_eq!(lines.len(), 1);
@@ -499,7 +554,11 @@ mod tests {
         assert!(ui.on_key(None, UiKey::Tolls));
         assert_eq!(
             ui.cards_text(),
-            ["Tolls off · T to change", "This pack has no routing data"]
+            [
+                "Tolls off · T to change",
+                HIGHWAYS_ON,
+                "This pack has no routing data"
+            ]
         );
     }
 
@@ -540,7 +599,11 @@ mod tests {
         click(&mut ui, &src, at(2300.0, 30_000.0));
         assert_eq!(
             ui.cards_text(),
-            ["Tolls on · T to change", "No road within 500 m of the end"]
+            [
+                "Tolls on · T to change",
+                HIGHWAYS_ON,
+                "No road within 500 m of the end"
+            ]
         );
         // Third click clears, then a far start and a near end.
         click(&mut ui, &src, at(100.0, 5.0));
@@ -550,9 +613,108 @@ mod tests {
             ui.cards_text(),
             [
                 "Tolls on · T to change",
+                HIGHWAYS_ON,
                 "No road within 500 m of the start"
             ]
         );
         assert!(ui.lines().is_empty());
+    }
+
+    /// The only road is a free motorway.
+    fn motorway_only_graph() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(600.0, 0.0));
+        t.way_class(a, b, RoadClass::Motorway);
+        t.build()
+    }
+
+    #[test]
+    fn highway_toggle_recomputes_then_restores() {
+        let bytes = motorway_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        click(&mut ui, &src, at(2300.0, 5.0));
+        let on = ui.cards_text();
+        assert_eq!(on.len(), 4);
+        assert!(on[2].starts_with("1 Fastest"));
+        assert!(on[3].starts_with("2 No highways\n"));
+        assert_eq!(ui.lines().len(), 2);
+
+        assert!(ui.on_key(Some(&src), UiKey::Highways));
+        let off = ui.cards_text();
+        assert_eq!(off.len(), 3);
+        assert_eq!(
+            off[..2],
+            ["Tolls on · T to change", "Highways off · H to change"]
+        );
+        assert!(off[2].starts_with(&format!("1 {ALL_TYPES}\n")));
+        assert_eq!(ui.lines().len(), 1);
+
+        // No source: the saved highways-on result is shown.
+        assert!(ui.on_key(None, UiKey::Highways));
+        assert_eq!(ui.cards_text(), on);
+    }
+
+    #[test]
+    fn each_toggle_combination_keeps_its_result() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        click(&mut ui, &src, at(2300.0, 5.0));
+        let both_on = ui.cards_text();
+        ui.on_key(Some(&src), UiKey::Tolls);
+        let tolls_off = ui.cards_text();
+        ui.on_key(Some(&src), UiKey::Highways);
+        let both_off = ui.cards_text();
+        assert_ne!(tolls_off, both_off, "the highway line differs");
+        // Back through the saved results without a source.
+        ui.on_key(None, UiKey::Highways);
+        assert_eq!(ui.cards_text(), tolls_off);
+        ui.on_key(None, UiKey::Tolls);
+        assert_eq!(ui.cards_text(), both_on);
+    }
+
+    #[test]
+    fn no_route_without_highways() {
+        let bytes = motorway_only_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        click(&mut ui, &src, at(500.0, 5.0));
+        assert_eq!(ui.cards_text().len(), 3);
+
+        ui.on_key(Some(&src), UiKey::Highways);
+        assert_eq!(
+            ui.cards_text(),
+            [
+                "Tolls on · T to change",
+                "Highways off · H to change",
+                "No route without highways"
+            ]
+        );
+        ui.on_key(Some(&src), UiKey::Tolls);
+        assert_eq!(ui.cards_text()[2], "No route without tolls or highways");
+        assert!(ui.lines().is_empty());
+    }
+
+    #[test]
+    fn no_route_with_toggles_on() {
+        // Two roads with no link between them.
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(600.0, 0.0));
+        let c = t.node_at(at(0.0, 2000.0));
+        let d = t.node_at(at(600.0, 2000.0));
+        t.way(a, b);
+        t.way(c, d);
+        let bytes = t.build();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        click(&mut ui, &src, at(100.0, 2005.0));
+        assert_eq!(ui.cards_text()[2], "No route found");
     }
 }
