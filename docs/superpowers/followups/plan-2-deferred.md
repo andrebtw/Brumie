@@ -56,13 +56,9 @@ says when it starts to matter. Delete an entry when it is fixed.
 - **`route_choices` runs on the UI thread.** Now about 1 s for a 200 km
   route on Puy-de-Dôme and about 35 ms in town (was up to 2.4 s). Move it
   off-thread before the phone app.
-- `RouteUi::start` is written but never read (`Stage::HasStart` holds it).
 - stderr says "6 searches" even when snapping failed early.
 - `cards()` is rebuilt and its strings formatted on every redraw (about 8
   cards); cache on state change.
-- The toll-hidden explanation is the first line dropped in short windows;
-  reserve room for message lines.
-- The toll on/off state is not shown unless a card is hidden.
 - A corrupt routing section shows "no routing data"; `on_right_click`
   return value unused; a route under 30 s shows "0 min".
 

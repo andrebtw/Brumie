@@ -103,11 +103,10 @@ fn route_snapped(
 }
 
 /// Routes of all six types for the toll setting (No tolls always forbids
-/// tolls). Types that give the same edge
-/// sequence share one card; cards come in the order their first type has in
-/// [`RouteType::ALL`], and so do the types on a card. A type that finds no
-/// route is left out; the error (the first type's) only comes back when every
-/// type fails.
+/// tolls). Types that give the same edge sequence share one card; cards come
+/// in the order their first type has in [`RouteType::ALL`], and so do the
+/// types on a card. A type that finds no route is left out; the error (the
+/// first type's) only comes back when every type fails.
 pub fn route_choices(
     src: &dyn RoutingSource,
     origin: LonLat,
@@ -138,21 +137,6 @@ pub fn route_choices(
     } else {
         Ok(cards)
     }
-}
-
-/// The cards to show. With tolls off, cards whose route uses a toll road are
-/// hidden; the count of hidden cards lets the screen say why.
-pub fn visible_cards(cards: &[RouteCard], tolls_allowed: bool) -> (Vec<&RouteCard>, usize) {
-    let mut shown = Vec::with_capacity(cards.len());
-    let mut hidden = 0;
-    for c in cards {
-        if !tolls_allowed && c.route.uses_tolls {
-            hidden += 1;
-        } else {
-            shown.push(c);
-        }
-    }
-    (shown, hidden)
 }
 
 /// Builds the [`Route`] of `path`.

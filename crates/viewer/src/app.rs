@@ -6,6 +6,7 @@
 use crate::overlay::{Overlay, attribution_text, status_line};
 use crate::pack_source::LoadedPack;
 use crate::routing_ui::{RouteUi, UiKey};
+use brumie_core::routing::RoutingSource;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
 use brumie_render_wgpu::MapRenderer;
@@ -304,10 +305,12 @@ impl ApplicationHandler for App {
                     if c.eq_ignore_ascii_case("n") {
                         self.is_night = !self.is_night;
                         self.request_redraw();
-                    } else if let Some(key) = ui_key(c)
-                        && self.route_ui.on_key(key)
-                    {
-                        self.routes_changed();
+                    } else if let Some(key) = ui_key(c) {
+                        let section = self.pack.routing();
+                        let src = section.as_ref().map(|s| s as &dyn RoutingSource);
+                        if self.route_ui.on_key(src, key) {
+                            self.routes_changed();
+                        }
                     }
                 }
             }
