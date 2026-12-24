@@ -3,7 +3,7 @@
 
 use brumie_core::geo::LonLat;
 use brumie_core::routing::{
-    ManeuverKind, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
+    ManeuverKind, RouteError, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
 };
 use brumie_packer::osm::graph::{MIN_COMPONENT_EDGES, build};
 use brumie_packer::osm::{OsmData, OsmNode, OsmRestriction, OsmWay, RestrictionKind};
@@ -178,5 +178,8 @@ fn a_small_island_is_not_routable() {
         route_type: RouteType::Fastest,
         tolls_allowed: true,
     };
-    assert!(route(&section, &req, &mut SearchScratch::new()).is_err());
+    // The origin is on the island's road (well within 500 m of it): had the
+    // island been kept, snapping would have found it.
+    let err = route(&section, &req, &mut SearchScratch::new()).unwrap_err();
+    assert!(matches!(err, RouteError::NoRoadNearOrigin), "{err:?}");
 }

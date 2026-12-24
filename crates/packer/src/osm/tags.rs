@@ -21,6 +21,7 @@ pub fn is_way_key(k: &str) -> bool {
             | "area"
             | "access"
             | "motor_vehicle"
+            | "vehicle"
             | "motorcar"
             | "service"
             | "oneway"
@@ -60,12 +61,17 @@ pub fn road_class(highway: &str) -> Option<(RoadClass, bool)> {
     Some((class, link))
 }
 
-/// May cars use this way? The most specific access key wins.
+/// May cars use this way? The most specific access key present wins
+/// (`motorcar`, `motor_vehicle`, `vehicle`, `access`). Values that exclude
+/// cars: no, private, agricultural, forestry, delivery, permit, emergency.
 pub fn car_access(tags: &[(String, String)]) -> bool {
-    let v = get(tags, "motorcar")
-        .or_else(|| get(tags, "motor_vehicle"))
-        .or_else(|| get(tags, "access"));
-    !matches!(v, Some("no" | "private"))
+    let v = ["motorcar", "motor_vehicle", "vehicle", "access"]
+        .iter()
+        .find_map(|k| get(tags, k));
+    !matches!(
+        v,
+        Some("no" | "private" | "agricultural" | "forestry" | "delivery" | "permit" | "emergency")
+    )
 }
 
 /// Parses a `maxspeed` value to km/h; 0 means unknown.
@@ -328,6 +334,41 @@ mod tests {
             ]))
             .is_some()
         );
+    }
+
+    #[test]
+    fn access_key_precedence_and_values() {
+        let ok = |extra: &[(&str, &str)]| {
+            let mut a = vec![("highway", "residential")];
+            a.extend_from_slice(extra);
+            parse_way(&t(&a)).is_some()
+        };
+        assert!(!ok(&[("vehicle", "no")]));
+        assert!(!ok(&[("access", "no"), ("motor_vehicle", "agricultural")]));
+        assert!(ok(&[("access", "no"), ("motorcar", "yes")]));
+        assert!(!ok(&[("access", "yes"), ("motorcar", "private")]));
+        assert!(ok(&[("vehicle", "no"), ("motorcar", "destination")]));
+        assert!(ok(&[("vehicle", "no"), ("motor_vehicle", "yes")]));
+        for v in [
+            "no",
+            "private",
+            "agricultural",
+            "forestry",
+            "delivery",
+            "permit",
+            "emergency",
+        ] {
+            assert!(!ok(&[("access", v)]), "{v}");
+        }
+        for v in [
+            "yes",
+            "destination",
+            "customers",
+            "designated",
+            "permissive",
+        ] {
+            assert!(ok(&[("access", v)]), "{v}");
+        }
     }
 
     #[test]
