@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-core"
+version = "0.0.0"
+description = "Portable navigation core for Brumie (no_std + alloc)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+write = []
+test-util = []
+
+[dependencies]
+libm = "0.2"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+# Lets `cargo test -p brumie-core` run the pack tests, which need the writer.
+# Dev-only: the normal dependency set above is unchanged.
+[dev-dependencies]
+brumie-core = { path = ".", features = ["write"] }

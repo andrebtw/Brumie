@@ -1,0 +1,4 @@
+[toolchain]
+channel = "1.99"
+targets = ["riscv32imafc-unknown-none-elf"]
+components = ["clippy", "rustfmt"]

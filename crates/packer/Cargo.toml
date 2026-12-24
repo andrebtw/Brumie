@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-packer"
+version = "0.0.0"
+description = "Builds and signs Brumie map packs"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "brumie-packer"
+path = "src/main.rs"
+
+[dependencies]
+brumie-core = { path = "../core", features = ["write"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[dev-dependencies]
+brumie-core = { path = "../core", features = ["write", "test-util"] }
