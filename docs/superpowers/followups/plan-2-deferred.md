@@ -64,6 +64,11 @@ says when it starts to matter. Delete an entry when it is fixed.
 - With tolls off, the No tolls search repeats Fastest's (same costing once
   tolls are forbidden); skipping it saves about 1/6 of the first T. Worth
   it when `route_choices` moves off-thread.
+- Near-identical routes get separate cards: the viewer showed Eco and
+  Shortest both at 18 min · 17.8 km (and earlier Fastest and Simplest both
+  at 19 min · 29.9 km), with one line drawn over the other. Cards only merge
+  on an identical edge sequence; consider merging on high edge overlap or
+  equal rounded time and distance.
 - `app.rs` reopens the routing section on every key, digits included
   (cheap: tile directory scan only).
 
