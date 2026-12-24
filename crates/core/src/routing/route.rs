@@ -206,7 +206,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
                 let out = edges.get(step.street_edge).unwrap_or(&edges[k + 1]);
                 let node_index = index(r.shape.len().saturating_sub(1));
                 let mut m = maneuver(kind, node_index, &out.info, step.roundabout_exit);
-                m.lanes = lanes_for(&e.info, kind);
+                m.lanes = lanes_for(&e.info, kind, step.turn);
                 r.maneuvers.push(m);
                 at_m.push(r.length_m);
             }
@@ -311,7 +311,7 @@ fn sub_shape(info: &EdgeInfo, from: f64, to: f64) -> Vec<LonLat> {
 mod tests {
     use super::*;
     use crate::routing::testgraph::{TestGraph, offset};
-    use crate::routing::{LaneDir, ManeuverKind, Oneway, RoadClass, RoutingSection};
+    use crate::routing::{LaneDir, Maneuver, ManeuverKind, Oneway, RoadClass, RoutingSection};
 
     fn at(east_m: f64, north_m: f64) -> LonLat {
         offset(
@@ -508,6 +508,83 @@ mod tests {
                 ManeuverKind::Arrive
             ]
         );
+    }
+
+    /// A fork at B: the route goes from A (west) to the branch ending at
+    /// `taken`, the other branch ends at `other`. Lanes on A-B as given.
+    fn fork(taken: LonLat, other: LonLat, lanes: Vec<u16>) -> Route {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(200.0, 0.0));
+        let c = t.node_at(taken);
+        let d = t.node_at(other);
+        let ab = t.way(a, b);
+        t.edge_mut(ab).lanes[0] = lanes;
+        t.way(b, c);
+        t.way(b, d);
+        let dest = LonLat {
+            lon: (taken.lon + at(200.0, 0.0).lon) / 2.0,
+            lat: (taken.lat + at(200.0, 0.0).lat) / 2.0,
+        };
+        run(&t.build(), at(50.0, 5.0), dest)
+    }
+
+    fn active(m: &Maneuver) -> Vec<bool> {
+        m.lanes.iter().map(|l| l.active).collect()
+    }
+
+    #[test]
+    fn keep_on_straight_branch_marks_through_lanes() {
+        // Straight on (bearing 90); the other branch leaves at about 110.
+        let r = fork(
+            at(600.0, 0.0),
+            at(600.0, -150.0),
+            vec![
+                LaneDir::THROUGH,
+                LaneDir::THROUGH,
+                LaneDir::THROUGH | LaneDir::SLIGHT_RIGHT,
+            ],
+        );
+        assert_eq!(r.maneuvers[1].kind, ManeuverKind::KeepLeft);
+        assert_eq!(active(&r.maneuvers[1]), [true, true, true]);
+    }
+
+    #[test]
+    fn keep_left_on_slight_branch() {
+        // Taken branch at bearing 50 (slight left), the other at 75.
+        let taken = at(200.0 + 306.4, 257.1);
+        let other = at(200.0 + 386.4, 103.5);
+        let r = fork(taken, other, vec![LaneDir::SLIGHT_LEFT, LaneDir::THROUGH]);
+        assert_eq!(r.maneuvers[1].kind, ManeuverKind::KeepLeft);
+        assert_eq!(active(&r.maneuvers[1]), [true, false]);
+        // No slight-left lane: the through lanes serve the Keep.
+        let r = fork(taken, other, vec![LaneDir::THROUGH, LaneDir::THROUGH]);
+        assert_eq!(r.maneuvers[1].kind, ManeuverKind::KeepLeft);
+        assert_eq!(active(&r.maneuvers[1]), [true, true]);
+    }
+
+    #[test]
+    fn motorway_past_shallow_exit_gives_no_keep() {
+        // Ruling R10: the A 10 continues; the link within 30 degrees is passed.
+        let mut t = TestGraph::new();
+        let m0 = t.node_at(at(0.0, 0.0));
+        let m1 = t.node_at(at(1000.0, 0.0));
+        let m2 = t.node_at(at(2000.0, 0.0));
+        let x = t.node_at(at(1300.0, -100.0));
+        let y = t.node_at(at(1600.0, -100.0));
+        for (a, b) in [(m0, m1), (m1, m2)] {
+            let e = t.way_class(a, b, RoadClass::Motorway);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).speed_kmh = [130, 130];
+            t.edge_mut(e).road_ref = String::from("A 10");
+        }
+        let link = t.way_class(m1, x, RoadClass::Motorway);
+        t.edge_mut(link).link = true;
+        t.edge_mut(link).oneway = Oneway::Forward;
+        t.way(x, y);
+        let r = run(&t.build(), at(500.0, 5.0), at(1500.0, 5.0));
+        assert_eq!(r.edges.len(), 2);
+        assert_eq!(kinds(&r), [ManeuverKind::Depart, ManeuverKind::Arrive]);
     }
 
     #[test]

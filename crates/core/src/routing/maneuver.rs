@@ -29,7 +29,13 @@
 //! 5. From a link onto a non-link motorway or trunk: `Merge`.
 //! 6. Another allowed option within 30 degrees of the edge taken:
 //!    `KeepRight` / `KeepLeft`, by the side of the edge taken relative to the
-//!    nearest such option.
+//!    nearest such option. **Ruling R10:** no Keep when the edge taken
+//!    continues the incoming road (it is not a link and shares a non-empty
+//!    name or ref with the incoming edge) and every other option within 30
+//!    degrees is a link: passing a shallow exit is not a fork, so the later
+//!    rules apply (usually nothing, or `Continue`). Two non-link options
+//!    within 30 degrees are a real fork and still give Keep; taking the link
+//!    is already an Exit (rule 4).
 //! 7. A non-straight turn: the matching kind, if the node has another allowed
 //!    option.
 //! 8. Straight on: `Continue` only when the name or ref changes and the node
@@ -179,7 +185,8 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
 
     // Other allowed options, with their first bearing when known.
     let car = Costing::new(RouteType::Fastest, true);
-    let mut others: Vec<Option<f32>> = Vec::with_capacity(outs.len());
+    // (first bearing when known, is a link)
+    let mut others: Vec<(Option<f32>, bool)> = Vec::with_capacity(outs.len());
     for (k, &o) in outs.iter().enumerate() {
         if o == b.id || Some(o) == uturn_edge || (k < 64 && a.rec.restrictions >> k & 1 == 1) {
             continue;
@@ -188,7 +195,7 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
             continue;
         };
         if car.allowed(&rec) {
-            others.push(g.edge_info(o).and_then(|i| first_bearing(&i)));
+            others.push((g.edge_info(o).and_then(|i| first_bearing(&i)), rec.link));
         }
     }
 
@@ -196,11 +203,10 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
         let reference = match in_bearing {
             Some(ib) => others
                 .iter()
-                .flatten()
-                .copied()
+                .filter_map(|o| o.0)
                 .min_by(|x, y| delta(ib, *x).abs().total_cmp(&delta(ib, *y).abs()))
                 .or(Some(ib)),
-            None => others.iter().flatten().copied().next(),
+            None => others.iter().find_map(|o| o.0),
         };
         let right = match (reference, out_bearing) {
             (Some(r), Some(o)) => delta(r, o) >= 0.0,
@@ -216,15 +222,7 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
         && matches!(b.rec.class, RoadClass::Motorway | RoadClass::Trunk)
     {
         Some(ManeuverKind::Merge)
-    } else if let Some(fork) = out_bearing.and_then(|ob| {
-        others
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|x| delta(ob, *x).abs() <= KEEP_ANGLE_DEG)
-            .min_by(|x, y| delta(ob, *x).abs().total_cmp(&delta(ob, *y).abs()))
-            .map(|x| delta(x, ob) >= 0.0)
-    }) {
+    } else if let Some(fork) = keep_side(a, b, out_bearing, &others) {
         Some(if fork {
             ManeuverKind::KeepRight
         } else {
@@ -241,6 +239,30 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
         (renamed && others.len() >= 2).then_some(ManeuverKind::Continue)
     };
     Some(step)
+}
+
+/// Rule 6: whether the edge taken is the right branch of a fork (`None`: no
+/// fork, including the R10 case of a road that continues past links).
+fn keep_side(
+    a: &PathEdge,
+    b: &PathEdge,
+    out_bearing: Option<f32>,
+    others: &[(Option<f32>, bool)],
+) -> Option<bool> {
+    let ob = out_bearing?;
+    let near = |x: &&(Option<f32>, bool)| x.0.is_some_and(|x| delta(ob, x).abs() <= KEEP_ANGLE_DEG);
+    let same = |x: &str, y: &str| !x.is_empty() && x == y;
+    let continues =
+        !b.rec.link && (same(a.info.name, b.info.name) || same(a.info.road_ref, b.info.road_ref));
+    if continues && others.iter().filter(near).all(|o| o.1) {
+        return None;
+    }
+    others
+        .iter()
+        .filter(near)
+        .filter_map(|o| o.0)
+        .min_by(|x, y| delta(ob, *x).abs().total_cmp(&delta(ob, *y).abs()))
+        .map(|x| delta(x, ob) >= 0.0)
 }
 
 /// Exits passed from roundabout path edge `first` on, the one taken
@@ -275,8 +297,10 @@ fn roundabout_exit(g: &mut Graph, edges: &[PathEdge], first: usize) -> (u8, usiz
 }
 
 /// Lane bits that serve `kind`, and wider bits to fall back on when no lane
-/// has the first ones. `None` for maneuvers without lane guidance.
-fn lane_masks(kind: ManeuverKind) -> Option<(u16, u16)> {
+/// has the first ones. `None` for maneuvers without lane guidance. `turn` is
+/// the turn of the edge taken: a Keep onto a branch in the straight band also
+/// serves the through lanes.
+fn lane_masks(kind: ManeuverKind, turn: Turn) -> Option<(u16, u16)> {
     const LEFTS: u16 = LaneDir::LEFT | LaneDir::SLIGHT_LEFT | LaneDir::SHARP_LEFT;
     const RIGHTS: u16 = LaneDir::RIGHT | LaneDir::SLIGHT_RIGHT | LaneDir::SHARP_RIGHT;
     const AHEAD: u16 = LaneDir::THROUGH | LaneDir::MERGE_LEFT | LaneDir::MERGE_RIGHT;
@@ -291,18 +315,30 @@ fn lane_masks(kind: ManeuverKind) -> Option<(u16, u16)> {
         K::Right => (LaneDir::RIGHT, RIGHTS),
         K::SharpRight => (LaneDir::SHARP_RIGHT, RIGHTS),
         K::UTurn => (LaneDir::REVERSE, LaneDir::REVERSE),
-        K::ExitLeft | K::KeepLeft => (LaneDir::SLIGHT_LEFT, LEFTS),
-        K::ExitRight | K::KeepRight => (LaneDir::SLIGHT_RIGHT, RIGHTS),
+        K::ExitLeft => (LaneDir::SLIGHT_LEFT, LEFTS),
+        K::ExitRight => (LaneDir::SLIGHT_RIGHT, RIGHTS),
+        K::KeepLeft if turn == Turn::Straight => (
+            LaneDir::THROUGH | LaneDir::SLIGHT_LEFT,
+            LEFTS | LaneDir::THROUGH,
+        ),
+        K::KeepRight if turn == Turn::Straight => (
+            LaneDir::THROUGH | LaneDir::SLIGHT_RIGHT,
+            RIGHTS | LaneDir::THROUGH,
+        ),
+        K::KeepLeft => (LaneDir::SLIGHT_LEFT, LEFTS | LaneDir::THROUGH),
+        K::KeepRight => (LaneDir::SLIGHT_RIGHT, RIGHTS | LaneDir::THROUGH),
     })
 }
 
 /// The incoming edge's lanes for `kind`. A lane is active when its bits
 /// include the maneuver's direction: the exact direction first (e.g. `RIGHT`
 /// for `Right`, `SLIGHT_RIGHT` for `KeepRight`), else any direction on that
-/// side (`THROUGH` or a merge for `Continue` and `Merge`). Empty for `Depart`,
-/// `Arrive` and `Roundabout`, or when the road has no lane data.
-pub(super) fn lanes_for(incoming: &EdgeInfo, kind: ManeuverKind) -> Vec<Lane> {
-    let Some((exact, wide)) = lane_masks(kind) else {
+/// side (`THROUGH` or a merge for `Continue` and `Merge`). A Keep counts
+/// `THROUGH` too: always when the edge taken is in the straight band (`turn`
+/// is `Straight`), else only in the fallback. Empty for `Depart`, `Arrive`
+/// and `Roundabout`, or when the road has no lane data.
+pub(super) fn lanes_for(incoming: &EdgeInfo, kind: ManeuverKind, turn: Turn) -> Vec<Lane> {
+    let Some((exact, wide)) = lane_masks(kind, turn) else {
         return Vec::new();
     };
     let bits: Vec<u16> = incoming.lanes().collect();
