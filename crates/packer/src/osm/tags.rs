@@ -61,17 +61,54 @@ pub fn road_class(highway: &str) -> Option<(RoadClass, bool)> {
     Some((class, link))
 }
 
+/// Node keys the packer reads (signals and barriers).
+pub fn is_node_key(k: &str) -> bool {
+    matches!(
+        k,
+        "highway" | "barrier" | "access" | "motor_vehicle" | "vehicle" | "motorcar"
+    )
+}
+
+/// The value of the most specific car access key present (`motorcar`,
+/// `motor_vehicle`, `vehicle`, `access`).
+fn car_access_value(tags: &[(String, String)]) -> Option<&str> {
+    ["motorcar", "motor_vehicle", "vehicle", "access"]
+        .iter()
+        .find_map(|k| get(tags, k))
+}
+
+/// Access values that exclude cars.
+fn excludes_cars(v: &str) -> bool {
+    matches!(
+        v,
+        "no" | "private" | "agricultural" | "forestry" | "delivery" | "permit" | "emergency"
+    )
+}
+
 /// May cars use this way? The most specific access key present wins
 /// (`motorcar`, `motor_vehicle`, `vehicle`, `access`). Values that exclude
 /// cars: no, private, agricultural, forestry, delivery, permit, emergency.
 pub fn car_access(tags: &[(String, String)]) -> bool {
-    let v = ["motorcar", "motor_vehicle", "vehicle", "access"]
-        .iter()
-        .find_map(|k| get(tags, k));
-    !matches!(
-        v,
-        Some("no" | "private" | "agricultural" | "forestry" | "delivery" | "permit" | "emergency")
-    )
+    !car_access_value(tags).is_some_and(excludes_cars)
+}
+
+/// Does this node stop cars? Only `barrier` nodes can. A car access tag on
+/// the node decides when present (same keys and values as [`car_access`]), so
+/// a gate with `access=private` stops cars and a bollard with
+/// `motor_vehicle=yes` does not. Without one, bollards, blocks, chains,
+/// cycle barriers and jersey barriers stop cars; gates and other barriers
+/// don't.
+pub fn barrier_blocks(tags: &[(String, String)]) -> bool {
+    let Some(barrier) = get(tags, "barrier") else {
+        return false;
+    };
+    match car_access_value(tags) {
+        Some(v) => excludes_cars(v),
+        None => matches!(
+            barrier,
+            "bollard" | "block" | "chain" | "cycle_barrier" | "jersey_barrier"
+        ),
+    }
 }
 
 /// Parses a `maxspeed` value to km/h; 0 means unknown.
@@ -215,8 +252,11 @@ fn clip(s: &str) -> String {
 /// `None` when the way is not routable for cars.
 pub fn parse_way(tags: &Tags) -> Option<WayTags> {
     let (class, link) = road_class(get(tags, "highway")?)?;
+    // `oneway=reversible` changes direction during the day: no fixed
+    // direction is safe, so cars never route on it.
     if get(tags, "area") == Some("yes")
         || get(tags, "service") == Some("emergency_access")
+        || get(tags, "oneway") == Some("reversible")
         || !car_access(tags)
     {
         return None;
@@ -372,6 +412,39 @@ mod tests {
     }
 
     #[test]
+    fn barriers() {
+        let blocks = |p: &[(&str, &str)]| barrier_blocks(&t(p));
+        for b in [
+            "bollard",
+            "block",
+            "chain",
+            "cycle_barrier",
+            "jersey_barrier",
+        ] {
+            assert!(blocks(&[("barrier", b)]), "{b}");
+        }
+        assert!(!blocks(&[("barrier", "gate")]));
+        assert!(!blocks(&[("barrier", "lift_gate")]));
+        assert!(blocks(&[("barrier", "gate"), ("access", "private")]));
+        assert!(blocks(&[("barrier", "lift_gate"), ("motor_vehicle", "no")]));
+        assert!(!blocks(&[("barrier", "bollard"), ("motor_vehicle", "yes")]));
+        // The most specific key wins, as for ways.
+        assert!(!blocks(&[
+            ("barrier", "gate"),
+            ("access", "private"),
+            ("motorcar", "yes")
+        ]));
+        assert!(blocks(&[
+            ("barrier", "bollard"),
+            ("access", "yes"),
+            ("motor_vehicle", "no")
+        ]));
+        // Access tags without a barrier don't cut.
+        assert!(!blocks(&[("access", "no")]));
+        assert!(!blocks(&[("highway", "traffic_signals")]));
+    }
+
+    #[test]
     fn excluded_ways() {
         for p in [
             vec![("highway", "footway")],
@@ -379,6 +452,8 @@ mod tests {
             vec![("highway", "residential"), ("area", "yes")],
             vec![("highway", "service"), ("service", "emergency_access")],
             vec![("highway", "residential_link")],
+            vec![("highway", "primary"), ("oneway", "reversible")],
+            vec![("highway", "motorway"), ("oneway", "reversible")],
             vec![],
         ] {
             assert!(parse_way(&t(&p)).is_none(), "{p:?}");

@@ -2,7 +2,9 @@
 //! Splits OSM ways into graph edges and hands them to core's `GraphBuilder`.
 //!
 //! Graph nodes are way ends, nodes shared by two routable ways and nodes a way
-//! passes twice. Everything else becomes edge shape. Tile layout, levels,
+//! passes twice. Everything else becomes edge shape. A node that stops cars
+//! (see [`tags::barrier_blocks`]) cuts every way through it: each edge
+//! ending there gets its own dead-end node, so no route passes the barrier. Tile layout, levels,
 //! node copies and restriction bits are `GraphBuilder`'s job.
 
 use std::collections::{HashMap, HashSet};
@@ -138,6 +140,13 @@ pub(crate) fn extract(
         .flat_map(|r| [r.from_way, r.to_way])
         .collect();
 
+    let blocked: HashSet<i64> = data
+        .nodes
+        .iter()
+        .filter(|n| tags::barrier_blocks(&n.tags))
+        .map(|n| n.id)
+        .collect();
+
     let mut nodes: Vec<BuildNode> = Vec::new();
     let mut node_of: HashMap<i64, usize> = HashMap::new();
     let mut edges: Vec<BuildEdge> = Vec::new();
@@ -149,21 +158,28 @@ pub(crate) fn extract(
         let mut segs = Vec::new();
         let mut start = 0;
         for i in 1..=last {
-            if i == last || uses[&refs[i]] >= 2 {
+            if i == last || uses[&refs[i]] >= 2 || blocked.contains(&refs[i]) {
                 split_segment(refs, start, i, &mut segs);
                 start = i;
             }
         }
+        // A barrier is always a segment end; every edge ending there gets a
+        // node of its own.
         let mut graph_node = |id: i64| -> usize {
+            let n = &data.nodes[by_id[&id]];
+            let new = BuildNode {
+                pos: LonLat {
+                    lon: n.lon,
+                    lat: n.lat,
+                },
+                traffic_signals: tags::get(&n.tags, "highway") == Some("traffic_signals"),
+            };
+            if blocked.contains(&id) {
+                nodes.push(new);
+                return nodes.len() - 1;
+            }
             *node_of.entry(id).or_insert_with(|| {
-                let n = &data.nodes[by_id[&id]];
-                nodes.push(BuildNode {
-                    pos: LonLat {
-                        lon: n.lon,
-                        lat: n.lat,
-                    },
-                    traffic_signals: tags::get(&n.tags, "highway") == Some("traffic_signals"),
-                });
+                nodes.push(new);
                 nodes.len() - 1
             })
         };
@@ -512,6 +528,65 @@ mod tests {
         let (g, s) = extract(&d, MIN_COMPONENT_EDGES).unwrap();
         assert!(g.edges.is_empty() && g.restrictions.is_empty());
         assert_eq!((s.dropped_restrictions, s.dropped_components), (0, 1));
+    }
+
+    /// Way 1-2-3 with `t` on node 2: the edges, and whether node 2 cuts it.
+    fn through_node(t: &[(&str, &str)]) -> (GraphBuilder, bool) {
+        let mut d = OsmData {
+            nodes: vec![node(1, 0, 0), node(2, 1, 0), node(3, 2, 0)],
+            ways: vec![way(10, &[1, 2, 3], &[])],
+            restrictions: vec![],
+        };
+        d.nodes[1].tags = tags(t);
+        let (g, _) = extract(&d, 0).unwrap();
+        let cut = match g.edges.len() {
+            1 => false,
+            2 => {
+                let (a, b) = (&g.edges[0], &g.edges[1]);
+                // Two dead ends at the barrier: no node in common.
+                assert!(a.from != b.from && a.from != b.to && a.to != b.from && a.to != b.to);
+                assert_eq!(g.nodes.len(), 4);
+                true
+            }
+            n => panic!("{n} edges"),
+        };
+        (g, cut)
+    }
+
+    #[test]
+    fn bollard_cuts_the_way() {
+        assert!(through_node(&[("barrier", "bollard")]).1);
+        for b in ["block", "chain", "cycle_barrier", "jersey_barrier"] {
+            assert!(through_node(&[("barrier", b)]).1, "{b}");
+        }
+    }
+
+    #[test]
+    fn private_gate_cuts_the_way() {
+        assert!(through_node(&[("barrier", "gate"), ("access", "private")]).1);
+        assert!(through_node(&[("barrier", "lift_gate"), ("access", "no")]).1);
+    }
+
+    #[test]
+    fn gate_without_access_tag_does_not_cut() {
+        assert!(!through_node(&[("barrier", "gate")]).1);
+        assert!(!through_node(&[("barrier", "lift_gate")]).1);
+    }
+
+    #[test]
+    fn bollard_open_to_motor_vehicles_does_not_cut() {
+        assert!(!through_node(&[("barrier", "bollard"), ("motor_vehicle", "yes")]).1);
+    }
+
+    #[test]
+    fn bollard_at_a_crossing_cuts_every_way() {
+        let mut d = cross();
+        d.nodes[1].tags = tags(&[("barrier", "bollard")]);
+        let (g, _) = extract(&d, 0).unwrap();
+        assert_eq!(g.edges.len(), 4);
+        // Each edge has its own end at the bollard: 4 outer ends + 4 copies.
+        assert_eq!(g.nodes.len(), 8);
+        g.build().unwrap();
     }
 
     #[test]

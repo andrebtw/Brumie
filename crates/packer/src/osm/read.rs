@@ -25,7 +25,7 @@ fn osm_node<'a>(
         id,
         lon,
         lat,
-        tags: keep(t, |k| k == "highway"),
+        tags: keep(t, tags::is_node_key),
     }
 }
 

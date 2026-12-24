@@ -183,3 +183,23 @@ fn a_small_island_is_not_routable() {
     let err = route(&section, &req, &mut SearchScratch::new()).unwrap_err();
     assert!(matches!(err, RouteError::NoRoadNearOrigin), "{err:?}");
 }
+
+#[test]
+fn a_bollard_closes_the_road() {
+    // A bollard on Rue Basse at column 3: the route east along it must leave
+    // it before the bollard and come back after.
+    let mut d = grid();
+    let b = d.nodes.iter_mut().find(|n| n.id == id(0, 3)).unwrap();
+    b.tags = tags(&[("barrier", "bollard")]);
+    let (bytes, _) = build(&d).unwrap();
+    let m = streets(&bytes, pos(0, 0), pos(0, 7));
+    assert!(m.iter().any(|(_, s)| s != "Rue Basse"), "{m:?}");
+
+    // The same node open to motor vehicles changes nothing.
+    let mut d = grid();
+    let b = d.nodes.iter_mut().find(|n| n.id == id(0, 3)).unwrap();
+    b.tags = tags(&[("barrier", "bollard"), ("motor_vehicle", "yes")]);
+    let (bytes, _) = build(&d).unwrap();
+    let m = streets(&bytes, pos(0, 0), pos(0, 7));
+    assert!(m.iter().all(|(_, s)| s == "Rue Basse"), "{m:?}");
+}

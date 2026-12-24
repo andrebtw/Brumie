@@ -58,7 +58,7 @@ pub struct OsmNode {
     pub id: i64,
     pub lon: f64,
     pub lat: f64,
-    /// Only `highway` is kept for nodes.
+    /// Only the keys of [`tags::is_node_key`] are kept for nodes.
     pub tags: Tags,
 }
 
