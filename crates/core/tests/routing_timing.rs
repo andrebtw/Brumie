@@ -9,7 +9,8 @@ use std::time::Instant;
 use brumie_core::geo::LonLat;
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::routing::{
-    RouteRequest, RouteType, RoutingSection, SearchScratch, route, route_choices,
+    Graph, RoadClass, RouteError, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
+    route_choices, snap, snap_origin,
 };
 
 fn root(rel: &str) -> PathBuf {
@@ -56,6 +57,17 @@ fn puy_de_dome_corner_to_corner() {
     }
     let (o, d) = chosen.expect("no candidate pair routes");
 
+    // Snapping both ends with a fresh graph, as `route` does. The search time
+    // printed per type is the route time minus this.
+    let runs = 5;
+    let start = Instant::now();
+    for _ in 0..runs {
+        let mut g = Graph::new(&section);
+        assert!(snap_origin(&mut g, o).is_some() && snap(&mut g, d).is_some());
+    }
+    let snap_time = start.elapsed() / runs;
+    println!("snap (both ends): {snap_time:?}");
+
     for t in RouteType::ALL {
         let req = RouteRequest {
             origin: o,
@@ -65,9 +77,10 @@ fn puy_de_dome_corner_to_corner() {
         };
         let start = Instant::now();
         let r = route(&section, &req, &mut scratch).expect("route");
+        let total = start.elapsed();
         println!(
-            "{t:?}: {:?}, {:.1} km, {:.0} min",
-            start.elapsed(),
+            "{t:?}: {total:?} (search {:?}), {:.1} km, {:.0} min",
+            total.saturating_sub(snap_time),
             r.length_m / 1000.0,
             r.duration_s / 60.0
         );
@@ -79,4 +92,128 @@ fn puy_de_dome_corner_to_corner() {
         start.elapsed(),
         cards.len()
     );
+
+    // A short city route (Jaude to the station in Clermont-Ferrand), where
+    // snapping is most of the time.
+    let (o, d) = (
+        LonLat {
+            lon: 3.0822,
+            lat: 45.7772,
+        },
+        LonLat {
+            lon: 3.1003,
+            lat: 45.7787,
+        },
+    );
+    let req = RouteRequest {
+        origin: o,
+        destination: d,
+        route_type: RouteType::Fastest,
+        tolls_allowed: true,
+    };
+    let start = Instant::now();
+    let r = route(&section, &req, &mut scratch).expect("city route");
+    let total = start.elapsed();
+    let start = Instant::now();
+    let mut g = Graph::new(&section);
+    assert!(snap_origin(&mut g, o).is_some() && snap(&mut g, d).is_some());
+    let city_snap = start.elapsed();
+    println!(
+        "city Fastest: {total:?} (snap {city_snap:?}), {:.1} km",
+        r.length_m / 1000.0
+    );
+    let start = Instant::now();
+    let cards = route_choices(&section, o, d, &mut scratch).expect("city choices");
+    println!(
+        "city route_choices: {:?}, {} cards",
+        start.elapsed(),
+        cards.len()
+    );
+
+    // Destinations on a 15x15 grid over central Clermont, from Jaude: counts
+    // and times only.
+    let (mut ok, mut no_route, mut other) = (0, 0, 0);
+    let mut slowest = std::time::Duration::ZERO;
+    let start = Instant::now();
+    for i in 0..15 {
+        for j in 0..15 {
+            let dest = LonLat {
+                lon: 3.05 + 0.07 * f64::from(i) / 14.0,
+                lat: 45.76 + 0.04 * f64::from(j) / 14.0,
+            };
+            let req = RouteRequest {
+                origin: o,
+                destination: dest,
+                route_type: RouteType::Fastest,
+                tolls_allowed: true,
+            };
+            let t = Instant::now();
+            match route(&section, &req, &mut scratch) {
+                Ok(_) => ok += 1,
+                Err(RouteError::NoRoute) => no_route += 1,
+                Err(_) => other += 1,
+            }
+            slowest = slowest.max(t.elapsed());
+        }
+    }
+    println!(
+        "city grid: {ok} ok, {no_route} no route, {other} other errors, total {:?}, slowest {slowest:?}",
+        start.elapsed()
+    );
+
+    // Destinations snapped onto a motorway (within 15 m), from Jaude.
+    let mut found = 0;
+    'scan: for i in 0..40 {
+        for j in 0..40 {
+            let dest = LonLat {
+                lon: 2.95 + 0.01 * f64::from(i),
+                lat: 45.60 + 0.01 * f64::from(j),
+            };
+            let mut g = Graph::new(&section);
+            let Some(sn) = snap(&mut g, dest) else {
+                continue;
+            };
+            let on_motorway = g
+                .edge(sn.candidates[0].edge)
+                .is_some_and(|r| r.class == RoadClass::Motorway && !r.link);
+            if !on_motorway || sn.distance_m > 15.0 {
+                continue;
+            }
+            found += 1;
+            for t in [
+                RouteType::NoHighways,
+                RouteType::NoTolls,
+                RouteType::Fastest,
+            ] {
+                let req = RouteRequest {
+                    origin: o,
+                    destination: dest,
+                    route_type: t,
+                    tolls_allowed: true,
+                };
+                let start = Instant::now();
+                let r = route(&section, &req, &mut scratch);
+                let last_class = r
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.edges.last().copied())
+                    .and_then(|e| g.edge(e))
+                    .map(|e| e.class);
+                println!(
+                    "motorway dest #{found} {t:?}: {:?} in {:?}, arrives on {last_class:?}",
+                    r.as_ref().map(|_| ()).map_err(|e| *e),
+                    start.elapsed()
+                );
+            }
+            let start = Instant::now();
+            let cards = route_choices(&section, o, dest, &mut scratch).map(|c| c.len());
+            println!(
+                "motorway dest #{found} route_choices: {cards:?} cards in {:?}",
+                start.elapsed()
+            );
+            if found == 3 {
+                break 'scan;
+            }
+        }
+    }
 }

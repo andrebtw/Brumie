@@ -291,6 +291,45 @@ impl<'a> EdgeInfo<'a> {
     }
 }
 
+struct InfoHead<'a> {
+    name: &'a str,
+    road_ref: &'a str,
+    lanes_fwd: &'a [u8],
+    lanes_bwd: &'a [u8],
+    shape_count: u16,
+    /// Offset of the first shape point in the info block.
+    shape_start: usize,
+    reversed: bool,
+}
+
+/// An edge's shape as stored, read once from start to end: see
+/// [`TileView::edge_shape`].
+#[derive(Clone, Copy, Debug)]
+pub struct StoredShape<'a> {
+    data: &'a [u8],
+    /// Points the entry claims to hold.
+    pub count: u16,
+    /// The edge runs against the stored order.
+    pub reversed: bool,
+}
+
+impl<'a> StoredShape<'a> {
+    /// The stored points in stored order. Stops early at a malformed point
+    /// or one out of range: the shape is valid only if all
+    /// [`count`](Self::count) points come out.
+    pub fn points(&self) -> impl Iterator<Item = LonLat> + use<'a> {
+        ShapeIter {
+            data: self.data,
+            pos: 0,
+            end: self.data.len(),
+            remaining: self.count,
+            cur: (0, 0),
+            started: false,
+            reversed: false,
+        }
+    }
+}
+
 struct ShapeIter<'a> {
     data: &'a [u8],
     pos: usize,
@@ -317,7 +356,8 @@ impl ShapeIter<'_> {
             self.cur = (self.cur.0 + dlon, self.cur.1 + dlat);
         }
         self.started = true;
-        Some(())
+        // `edge_info` checks every point already; `StoredShape` relies on this.
+        (self.cur.0.abs() <= LON_LIMIT_E7 && self.cur.1.abs() <= LAT_LIMIT_E7).then_some(())
     }
 }
 
@@ -533,6 +573,49 @@ impl<'a> TileView<'a> {
 
     /// Names, shape and lanes of edge `i`; `None` if the info entry is malformed.
     pub fn edge_info(&self, i: u32) -> Option<EdgeInfo<'a>> {
+        let h = self.info_head(i)?;
+        let d = self.info;
+        let mut p = h.shape_start;
+        let (mut lon, mut lat) = (0i64, 0i64);
+        for _ in 0..h.shape_count {
+            let (dlon, q) = read_varint(d, p)?;
+            let (dlat, q) = read_varint(d, q)?;
+            p = q;
+            lon += dlon;
+            lat += dlat;
+            if lon.abs() > LON_LIMIT_E7 || lat.abs() > LAT_LIMIT_E7 {
+                return None;
+            }
+        }
+        Some(EdgeInfo {
+            name: h.name,
+            road_ref: h.road_ref,
+            lanes_fwd: h.lanes_fwd,
+            lanes_bwd: h.lanes_bwd,
+            shape: &d[h.shape_start..p],
+            shape_count: h.shape_count,
+            last: (lon, lat),
+            reversed: h.reversed,
+        })
+    }
+
+    /// The shape of edge `i` in stored order (the way's direction, reversed
+    /// against the edge when [`StoredShape::reversed`]), without decoding it.
+    /// `None` when the info entry's names or lanes are malformed. The shape
+    /// itself is checked while it is read: [`edge_info`](Self::edge_info)
+    /// returns `Some` exactly when this is `Some` and its points yield
+    /// [`StoredShape::count`] points.
+    pub fn edge_shape(&self, i: u32) -> Option<StoredShape<'a>> {
+        let h = self.info_head(i)?;
+        Some(StoredShape {
+            data: self.info.get(h.shape_start..)?,
+            count: h.shape_count,
+            reversed: h.reversed,
+        })
+    }
+
+    /// Everything in edge `i`'s info entry before the shape points.
+    fn info_head(&self, i: u32) -> Option<InfoHead<'a>> {
         let b = self.edge_bytes(i)?;
         let off = u32_at(b, 16)? as usize;
         let reversed = b[28] & FLAG_REVERSED != 0;
@@ -564,27 +647,13 @@ impl<'a> TileView<'a> {
         if usize::from(shape_count) > MAX_SHAPE {
             return None;
         }
-        p += 2;
-        let shape_start = p;
-        let (mut lon, mut lat) = (0i64, 0i64);
-        for _ in 0..shape_count {
-            let (dlon, q) = read_varint(d, p)?;
-            let (dlat, q) = read_varint(d, q)?;
-            p = q;
-            lon += dlon;
-            lat += dlat;
-            if lon.abs() > LON_LIMIT_E7 || lat.abs() > LAT_LIMIT_E7 {
-                return None;
-            }
-        }
-        Some(EdgeInfo {
+        Some(InfoHead {
             name,
             road_ref,
             lanes_fwd,
             lanes_bwd,
-            shape: &d[shape_start..p],
             shape_count,
-            last: (lon, lat),
+            shape_start: p + 2,
             reversed,
         })
     }
@@ -995,7 +1064,32 @@ mod tests {
             if let Some(info) = t.edge_info(e) {
                 let _ = (info.shape().count(), info.lanes().count());
             }
+            shape_agrees(t, e);
         }
+    }
+
+    /// `edge_shape` is valid exactly when `edge_info` is, with the same points.
+    fn shape_agrees(t: &TileView, e: u32) {
+        let stored = t.edge_shape(e).and_then(|s| {
+            let mut pts: Vec<LonLat> = s.points().collect();
+            if s.reversed {
+                pts.reverse();
+            }
+            (pts.len() == usize::from(s.count)).then_some(pts)
+        });
+        let info = t.edge_info(e).map(|i| i.shape().collect::<Vec<_>>());
+        assert_eq!(stored, info, "edge {e}");
+    }
+
+    #[test]
+    fn stored_shape_matches_edge_info() {
+        let bytes = sample();
+        let t = TileView::parse(&bytes).unwrap();
+        for e in 0..t.edge_count() {
+            assert!(t.edge_shape(e).is_some());
+            shape_agrees(&t, e);
+        }
+        assert!(t.edge_shape(t.edge_count()).is_none());
     }
 
     #[test]

@@ -21,9 +21,20 @@ fn walk(t: &TileView) {
             let _ = info.shape().count();
             let _ = info.lanes().count();
         }
+        // The single-pass shape reader agrees with edge_info.
+        let stored = t.edge_shape(e).and_then(|s| {
+            let mut pts: Vec<_> = s.points().collect();
+            if s.reversed {
+                pts.reverse();
+            }
+            (pts.len() == usize::from(s.count)).then_some(pts)
+        });
+        let info = t.edge_info(e).map(|i| i.shape().collect::<Vec<_>>());
+        assert!(stored == info, "edge_shape disagrees with edge_info");
     }
     // Out-of-range indices.
     let _ = (t.node(u32::MAX), t.node_edges(u32::MAX), t.edge(u32::MAX), t.edge_info(u32::MAX));
+    let _ = t.edge_shape(u32::MAX).map(|s| s.points().count());
     let _ = t.transitions(u32::MAX).count();
 }
 
