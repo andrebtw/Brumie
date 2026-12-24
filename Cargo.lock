@@ -225,6 +225,7 @@ dependencies = [
 name = "brumie-core"
 version = "0.0.0"
 dependencies = [
+ "brumie-core",
  "ed25519-dalek",
  "libm",
  "miniz_oxide 0.8.9",
