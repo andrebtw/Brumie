@@ -37,3 +37,10 @@ path = "fuzz_targets/pack.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_resigned"
+path = "fuzz_targets/pack_resigned.rs"
+test = false
+doc = false
+bench = false
