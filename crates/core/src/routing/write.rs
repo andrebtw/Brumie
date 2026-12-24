@@ -70,14 +70,24 @@ impl TileBuilder {
     }
 
     /// Stores an info entry and returns its offset for [`Self::add_edge`].
-    /// The shape and lanes are for the forward direction.
-    pub fn add_info(&mut self, name: &str, road_ref: &str, shape: &[LonLat], lanes: &[u16]) -> u32 {
+    /// The shape and `lanes_fwd` are for the forward direction; `lanes_bwd`
+    /// belongs to the edge marked `reversed`.
+    pub fn add_info(
+        &mut self,
+        name: &str,
+        road_ref: &str,
+        shape: &[LonLat],
+        lanes_fwd: &[u16],
+        lanes_bwd: &[u16],
+    ) -> u32 {
         assert!(
             name.len() <= MAX_TEXT && road_ref.len() <= MAX_TEXT,
             "text too long"
         );
         assert!(
-            shape.len() <= MAX_SHAPE && lanes.len() <= MAX_LANES,
+            shape.len() <= MAX_SHAPE
+                && lanes_fwd.len() <= MAX_LANES
+                && lanes_bwd.len() <= MAX_LANES,
             "too many points or lanes"
         );
         let off = self.info.len();
@@ -85,9 +95,11 @@ impl TileBuilder {
         self.info.extend_from_slice(name.as_bytes());
         self.info.push(road_ref.len() as u8);
         self.info.extend_from_slice(road_ref.as_bytes());
-        self.info.push(lanes.len() as u8);
-        for l in lanes {
-            self.info.extend_from_slice(&l.to_le_bytes());
+        for lanes in [lanes_fwd, lanes_bwd] {
+            self.info.push(lanes.len() as u8);
+            for l in lanes {
+                self.info.extend_from_slice(&l.to_le_bytes());
+            }
         }
         self.info
             .extend_from_slice(&(shape.len() as u16).to_le_bytes());

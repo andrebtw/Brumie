@@ -49,14 +49,21 @@
 //!
 //! ```text
 //! u8 name_len, name (UTF-8), u8 ref_len, ref (UTF-8),
-//! u8 lane_count (<= 16), lane_count x u16 lane direction bits,
+//! u8 fwd_lane_count (<= 16), fwd_lane_count x u16 lane direction bits,
+//! u8 bwd_lane_count (<= 16), bwd_lane_count x u16 lane direction bits,
 //! u16 shape_count (<= 4096), then shape_count x (zigzag varint d_lon_e7,
 //! zigzag varint d_lat_e7), each delta from the previous point (first from 0).
 //! ```
 //!
 //! Varints are LEB128, at most 5 bytes. The shape is stored in the direction of
-//! the edge without the reversed flag. Lanes are likewise stored for that
-//! direction only: a reversed edge reports no lanes.
+//! the edge without the reversed flag. Two lane lists are stored: forward (for
+//! the edge without the flag) and backward (for the edge with it). Each edge
+//! reports the list that matches its own reversed bit.
+//!
+//! GraphId (u64): bits 0..3 level (0..=2), 3..25 tile, 25..57 index in tile,
+//! 57..64 reserved and zero. A stored id with a reserved bit set or a level
+//! above 2 is invalid: `edge()` returns `None` for an edge with such an `end`,
+//! and `transitions()` skips such a record.
 use core::fmt;
 use core::ops::Range;
 
@@ -115,7 +122,7 @@ impl fmt::Display for TileError {
     }
 }
 
-/// Identifies a node: level (3 bits), tile (22 bits), index in tile (39 bits).
+/// Identifies a node: level (3 bits), tile (22 bits), index in tile (32 bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphId {
     pub level: u8,
@@ -124,21 +131,25 @@ pub struct GraphId {
 }
 
 impl GraphId {
-    /// Packs into bits 0..3 level, 3..25 tile, 25..64 index.
+    /// Packs into bits 0..3 level, 3..25 tile, 25..57 index; 57..64 stay zero.
     pub fn to_u64(self) -> u64 {
         u64::from(self.level & 7)
             | (u64::from(self.tile) & 0x3F_FFFF) << 3
             | u64::from(self.index) << 25
     }
 
-    pub fn from_u64(v: u64) -> Self {
-        GraphId {
-            level: (v & 7) as u8,
-            tile: ((v >> 3) & 0x3F_FFFF) as u32,
-            // 39 bits wide; the in-tile index never exceeds 1 << 21, so the
-            // upper bits are zero in valid data and dropped otherwise.
-            index: (v >> 25) as u32,
+    /// Inverse of [`Self::to_u64`]; `None` if a reserved bit is set or the
+    /// level is above 2.
+    pub fn from_u64(v: u64) -> Option<Self> {
+        let level = (v & 7) as u8;
+        if v >> 57 != 0 || level > 2 {
+            return None;
         }
+        Some(GraphId {
+            level,
+            tile: ((v >> 3) & 0x3F_FFFF) as u32,
+            index: (v >> 25) as u32,
+        })
     }
 }
 
@@ -243,7 +254,8 @@ pub struct EdgeRec {
 pub struct EdgeInfo<'a> {
     pub name: &'a str,
     pub road_ref: &'a str,
-    lanes: &'a [u8],
+    lanes_fwd: &'a [u8],
+    lanes_bwd: &'a [u8],
     shape: &'a [u8],
     shape_count: u16,
     last: (i64, i64),
@@ -264,9 +276,13 @@ impl<'a> EdgeInfo<'a> {
         }
     }
 
-    /// Lane direction bits, one per lane (empty on a reversed edge).
+    /// Lane direction bits, one per lane, for this edge's own direction.
     pub fn lanes(&self) -> impl Iterator<Item = u16> + use<'a> {
-        let lanes: &'a [u8] = if self.reversed { &[] } else { self.lanes };
+        let lanes: &'a [u8] = if self.reversed {
+            self.lanes_bwd
+        } else {
+            self.lanes_fwd
+        };
         lanes
             .as_chunks::<2>()
             .0
@@ -502,7 +518,7 @@ impl<'a> TileView<'a> {
         };
         let flags = b[28];
         Some(EdgeRec {
-            end: GraphId::from_u64(u64_at(b, 0)?),
+            end: GraphId::from_u64(u64_at(b, 0)?)?,
             opposing,
             length_m,
             speed_kmh: b[25].clamp(5, 130),
@@ -533,12 +549,17 @@ impl<'a> TileView<'a> {
         };
         let name = text(&mut p)?;
         let road_ref = text(&mut p)?;
-        let lane_count = usize::from(*d.get(p)?);
-        if lane_count > MAX_LANES {
-            return None;
-        }
-        let lanes = d.get(p + 1..p + 1 + 2 * lane_count)?;
-        p += 1 + 2 * lane_count;
+        let lane_list = |p: &mut usize| -> Option<&'a [u8]> {
+            let n = usize::from(*d.get(*p)?);
+            if n > MAX_LANES {
+                return None;
+            }
+            let l = d.get(*p + 1..*p + 1 + 2 * n)?;
+            *p += 1 + 2 * n;
+            Some(l)
+        };
+        let lanes_fwd = lane_list(&mut p)?;
+        let lanes_bwd = lane_list(&mut p)?;
         let shape_count = u16_at(d, p)?;
         if usize::from(shape_count) > MAX_SHAPE {
             return None;
@@ -559,7 +580,8 @@ impl<'a> TileView<'a> {
         Some(EdgeInfo {
             name,
             road_ref,
-            lanes,
+            lanes_fwd,
+            lanes_bwd,
             shape: &d[shape_start..p],
             shape_count,
             last: (lon, lat),
@@ -577,7 +599,7 @@ impl<'a> TileView<'a> {
         });
         let data = self.transitions;
         range.unwrap_or(0..0).filter_map(move |k| {
-            u64_at(data, (k as usize).checked_mul(TRANSITION_SIZE)?).map(GraphId::from_u64)
+            GraphId::from_u64(u64_at(data, (k as usize).checked_mul(TRANSITION_SIZE)?)?)
         })
     }
 }
@@ -701,34 +723,61 @@ mod tests {
         ]
     }
 
-    /// 3 nodes, 4 edges: 0->1 (named, lanes), 1->0 (opposing, reversed),
-    /// 1->2 (oneway toll motorway), 2->0 (roundabout).
-    fn sample() -> Vec<u8> {
-        let mut b = TileBuilder::new();
-        let a = b.add_info("Rue Blatin", "D 2009", &shape(), &lanes());
-        let c = b.add_info("", "", &[ll(3.1, 45.8), ll(3.2, 45.9)], &[]);
-        b.add_node(NodeRec {
-            pos: ll(3.0863, 45.7772),
-            traffic_signals: true,
-        });
+    fn lanes_back() -> [u16; 2] {
+        [LaneDir::LEFT | LaneDir::THROUGH, LaneDir::RIGHT]
+    }
+
+    fn exp_nodes() -> [NodeRec; 3] {
+        [
+            NodeRec {
+                pos: ll(3.0863, 45.7772),
+                traffic_signals: true,
+            },
+            NodeRec {
+                pos: ll(3.0890, 45.7780),
+                traffic_signals: false,
+            },
+            NodeRec {
+                pos: ll(3.2, 45.9),
+                traffic_signals: false,
+            },
+        ]
+    }
+
+    fn exp_edges() -> [EdgeRec; 4] {
         let mut e0 = edge(1, RoadClass::Residential);
         e0.opposing = Some(0);
         e0.speed_limit_kmh = 30;
         e0.restrictions = 0b101;
-        b.add_edge(e0, a, false);
-        b.add_node(NodeRec {
-            pos: ll(3.0890, 45.7780),
-            traffic_signals: false,
-        });
         let mut e1 = edge(0, RoadClass::Residential);
         e1.opposing = Some(0);
-        b.add_edge(e1, a, true);
+        e1.length_m = 124.25;
+        e1.speed_kmh = 30;
         let mut e2 = edge(2, RoadClass::Motorway);
         e2.toll = true;
         e2.speed_kmh = 130;
         e2.speed_limit_kmh = 130;
+        e2.length_m = 5000.0;
         e2.link = true;
-        b.add_edge(e2, c, false);
+        let mut e3 = edge(0, RoadClass::Tertiary);
+        e3.roundabout = true;
+        e3.restrictions = u64::MAX;
+        e3.length_m = 77.0;
+        [e0, e1, e2, e3]
+    }
+
+    /// 3 nodes, 4 edges: 0->1 (named, lanes), 1->0 (opposing, reversed),
+    /// 1->2 (oneway toll motorway), 2->0 (roundabout).
+    fn sample() -> Vec<u8> {
+        let mut b = TileBuilder::new();
+        let a = b.add_info("Rue Blatin", "D 2009", &shape(), &lanes(), &lanes_back());
+        let c = b.add_info("", "", &[ll(3.1, 45.8), ll(3.2, 45.9)], &[], &[]);
+        let (n, e) = (exp_nodes(), exp_edges());
+        b.add_node(n[0]);
+        b.add_edge(e[0], a, false);
+        b.add_node(n[1]);
+        b.add_edge(e[1], a, true);
+        b.add_edge(e[2], c, false);
         b.add_transition(GraphId {
             level: 0,
             tile: 3,
@@ -739,14 +788,8 @@ mod tests {
             tile: 4,
             index: 2,
         });
-        b.add_node(NodeRec {
-            pos: ll(3.2, 45.9),
-            traffic_signals: false,
-        });
-        let mut e3 = edge(0, RoadClass::Tertiary);
-        e3.roundabout = true;
-        e3.restrictions = u64::MAX;
-        b.add_edge(e3, c, false);
+        b.add_node(n[2]);
+        b.add_edge(e[3], c, false);
         b.finish()
     }
 
@@ -756,26 +799,22 @@ mod tests {
             GraphId {
                 level: 2,
                 tile: 1_036_799,
-                index: 0,
+                index: u32::MAX,
             },
             GraphId {
                 level: 0,
                 tile: 0,
                 index: 0,
             },
-            GraphId {
-                level: 7,
-                tile: 0x3F_FFFF,
-                index: u32::MAX,
-            },
         ] {
-            assert_eq!(GraphId::from_u64(id.to_u64()), id);
+            assert_eq!(GraphId::from_u64(id.to_u64()), Some(id));
         }
-        // The brief's maximum index (1 << 39) - 1 occupies bits 25..64.
-        let v = (2u64) | (1_036_799u64 << 3) | (((1u64 << 39) - 1) << 25);
-        assert_eq!(GraphId::from_u64(v).level, 2);
-        assert_eq!(GraphId::from_u64(v).tile, 1_036_799);
-        assert_eq!(GraphId::from_u64(0).to_u64(), 0);
+        assert_eq!(GraphId::from_u64(0).map(GraphId::to_u64), Some(0));
+        // Reserved bits set, or level above 2: invalid.
+        assert_eq!(GraphId::from_u64(1 << 57), None);
+        assert_eq!(GraphId::from_u64(u64::MAX), None);
+        assert_eq!(GraphId::from_u64(3), None);
+        assert_eq!(GraphId::from_u64(7 | (5 << 3)), None);
     }
 
     #[test]
@@ -805,33 +844,20 @@ mod tests {
         let t = TileView::parse(&bytes).unwrap();
         assert_eq!((t.node_count(), t.edge_count()), (3, 4));
 
-        let n0 = t.node(0).unwrap();
-        assert!(close(n0.pos, ll(3.0863, 45.7772)) && n0.traffic_signals);
-        assert!(!t.node(1).unwrap().traffic_signals);
+        for (i, want) in exp_nodes().iter().enumerate() {
+            let got = t.node(i as u32).unwrap();
+            assert!(close(got.pos, want.pos), "node {i} position differs");
+            assert_eq!(got.traffic_signals, want.traffic_signals);
+        }
         assert!(t.node(3).is_none());
         assert_eq!(t.node_edges(0), Some(0..1));
         assert_eq!(t.node_edges(1), Some(1..3));
         assert_eq!(t.node_edges(2), Some(3..4));
         assert_eq!(t.node_edges(3), None);
 
-        let e0 = t.edge(0).unwrap();
-        assert_eq!(e0.end, gid(1));
-        assert_eq!(e0.opposing, Some(0));
-        assert_eq!(e0.length_m, 123.5);
-        assert_eq!((e0.speed_kmh, e0.speed_limit_kmh), (50, 30));
-        assert_eq!(e0.class, RoadClass::Residential);
-        assert!(!e0.link && !e0.toll && !e0.roundabout);
-        assert_eq!(e0.restrictions, 0b101);
-
-        let e2 = t.edge(2).unwrap();
-        assert!(e2.toll && e2.link && !e2.roundabout);
-        assert_eq!(e2.opposing, None);
-        assert_eq!(e2.class, RoadClass::Motorway);
-        assert_eq!(e2.speed_kmh, 130);
-
-        let e3 = t.edge(3).unwrap();
-        assert!(e3.roundabout && !e3.toll);
-        assert_eq!(e3.restrictions, u64::MAX);
+        for (i, want) in exp_edges().into_iter().enumerate() {
+            assert_eq!(t.edge(i as u32), Some(want), "edge {i}");
+        }
         assert!(t.edge(4).is_none());
 
         let info = t.edge_info(0).unwrap();
@@ -844,14 +870,7 @@ mod tests {
             got.iter().zip(&want).all(|(a, b)| close(*a, *b)),
             "shape differs"
         );
-        assert_eq!(
-            info.lanes().collect::<Vec<_>>(),
-            vec![
-                LaneDir::LEFT,
-                LaneDir::THROUGH,
-                LaneDir::THROUGH | LaneDir::RIGHT
-            ]
-        );
+        assert_eq!(info.lanes().collect::<Vec<_>>(), lanes().to_vec());
 
         let plain = t.edge_info(2).unwrap();
         assert_eq!((plain.name, plain.road_ref), ("", ""));
@@ -877,9 +896,37 @@ mod tests {
     }
 
     #[test]
+    fn opposing_edges_have_their_own_lanes() {
+        let bytes = sample();
+        let t = TileView::parse(&bytes).unwrap();
+        let fwd: Vec<u16> = t.edge_info(0).unwrap().lanes().collect();
+        let back: Vec<u16> = t.edge_info(1).unwrap().lanes().collect();
+        assert_eq!(fwd, lanes().to_vec());
+        assert_eq!(back, lanes_back().to_vec());
+    }
+
+    #[test]
+    fn bad_graph_ids_are_rejected() {
+        let mut bytes = sample();
+        let edge0 = TILE_HEADER + 3 * NODE_SIZE;
+        // Edge 0 end: reserved bit set. Edge 1 end: level 3.
+        bytes[edge0 + 7] = 0x02;
+        bytes[edge0 + EDGE_SIZE] = 3;
+        // Node 1's first transition: level 5.
+        let trans = TILE_HEADER + 3 * NODE_SIZE + 4 * EDGE_SIZE;
+        bytes[trans] = 5;
+        let t = TileView::parse(&bytes).unwrap();
+        assert!(t.edge(0).is_none() && t.edge(1).is_none());
+        assert!(t.edge(2).is_some());
+        let tr: Vec<GraphId> = t.transitions(1).collect();
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].level, 1);
+    }
+
+    #[test]
     fn reader_clamps_speed() {
         let mut b = TileBuilder::new();
-        let i = b.add_info("", "", &[], &[]);
+        let i = b.add_info("", "", &[], &[], &[]);
         b.add_node(NodeRec {
             pos: ll(1.0, 1.0),
             traffic_signals: false,
@@ -905,8 +952,6 @@ mod tests {
         assert_eq!(fwd.len(), 4);
         back.reverse();
         assert!(fwd == back, "reversed shape is not the mirror image");
-        // Lanes are stored for the forward direction only.
-        assert_eq!(t.edge_info(1).unwrap().lanes().count(), 0);
         assert_eq!(t.edge_info(1).unwrap().name, "Rue Blatin");
     }
 
@@ -1071,7 +1116,7 @@ mod tests {
             .map(|i| ll(-179.9 + f64::from(i) * 0.087, 89.0 - f64::from(i) * 0.04))
             .collect();
         let mut b = TileBuilder::new();
-        let i = b.add_info("", "", &pts, &[]);
+        let i = b.add_info("", "", &pts, &[], &[]);
         b.add_node(NodeRec {
             pos: ll(0.0, 0.0),
             traffic_signals: false,
