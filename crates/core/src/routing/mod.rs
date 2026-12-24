@@ -23,10 +23,20 @@
 //! The reader never trusts the bytes: every count is limited and every index is
 //! bounds-checked, so a malformed tile yields an error or `None`, never a panic.
 
+#[cfg(feature = "write")]
+mod graph_builder;
+mod snap;
+mod source;
+#[cfg(feature = "test-util")]
+pub mod testgraph;
 mod tile;
 #[cfg(feature = "write")]
 mod write;
 
+#[cfg(feature = "write")]
+pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
+pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap};
+pub use source::{Graph, ROUTING_TILE_CACHE, RoutingSource};
 pub use tile::*;
 #[cfg(feature = "write")]
 pub use write::{TileBuilder, write_section};

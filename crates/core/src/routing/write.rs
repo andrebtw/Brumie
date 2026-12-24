@@ -147,6 +147,15 @@ impl TileBuilder {
         self.transitions.push(to);
     }
 
+    /// Size the finished tile will have, in bytes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        TILE_HEADER
+            + self.nodes.len() * NODE_SIZE
+            + self.edges.len() * EDGE_SIZE
+            + self.transitions.len() * TRANSITION_SIZE
+            + self.info.len()
+    }
+
     pub fn finish(self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(TILE_MAGIC);
