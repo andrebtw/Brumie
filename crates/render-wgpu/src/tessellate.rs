@@ -256,10 +256,15 @@ const OVERLAY_VERTICES_PER_POINT: usize = 16;
 /// Extra vertices per visible run (its two round caps).
 const OVERLAY_VERTICES_PER_RUN: usize = 64;
 
-/// Most vertices lyon may emit for the overlay lines of one frame. A run has
-/// at least two points, so there are at most `MAX_OVERLAY_POINTS / 2` runs.
-pub const OVERLAY_VERTEX_BUDGET: usize = MAX_OVERLAY_POINTS * OVERLAY_VERTICES_PER_POINT
-    + MAX_OVERLAY_POINTS / 2 * OVERLAY_VERTICES_PER_RUN;
+/// Most visible runs (separately stroked pieces of lines) across all overlay
+/// lines in one frame.
+pub const MAX_OVERLAY_RUNS: usize = 1024;
+
+/// Most vertices lyon may emit for the overlay lines of one frame
+/// (about 1.1 million, 13 MiB of vertices). The overlay GPU buffers never
+/// grow past what this implies.
+pub const OVERLAY_VERTEX_BUDGET: usize =
+    MAX_OVERLAY_POINTS * OVERLAY_VERTICES_PER_POINT + MAX_OVERLAY_RUNS * OVERLAY_VERTICES_PER_RUN;
 
 /// Overlay points closer than this to the previous kept point are dropped.
 const OVERLAY_MIN_STEP_PX: f64 = 1.0;
@@ -310,8 +315,20 @@ fn clip_segment(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> 
 /// by half the line width plus a margin. Returns the visible runs, each with
 /// at least two points. Points closer than 1 px to the previous kept point
 /// and non-finite points are dropped before clipping.
-fn overlay_runs(line: &OverlayLine, camera: &Camera) -> Vec<Vec<[f32; 2]>> {
-    let width = f64::from(line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX));
+///
+/// Stops as soon as `left_points` or `left_runs` is used up, and subtracts
+/// what it keeps from both, so the scratch it holds is bounded by them.
+fn overlay_runs(
+    line: &OverlayLine,
+    camera: &Camera,
+    left_points: &mut usize,
+    left_runs: &mut usize,
+) -> Vec<Vec<[f32; 2]>> {
+    let mut runs = Vec::new();
+    if !(line.width_px.is_finite() && line.width_px > 0.0) {
+        return runs;
+    }
+    let width = f64::from(line.width_px.min(OVERLAY_MAX_WIDTH_PX));
     let m = width / 2.0 + OVERLAY_CLIP_MARGIN_PX;
     let rect = [
         -m,
@@ -319,15 +336,27 @@ fn overlay_runs(line: &OverlayLine, camera: &Camera) -> Vec<Vec<[f32; 2]>> {
         f64::from(camera.width) + m,
         f64::from(camera.height) + m,
     ];
-    let mut runs = Vec::new();
     let mut cur: Vec<[f32; 2]> = Vec::new();
-    let flush = |cur: &mut Vec<[f32; 2]>, runs: &mut Vec<Vec<[f32; 2]>>| {
-        if cur.len() >= 2 {
-            runs.push(core::mem::take(cur));
-        } else {
-            cur.clear();
+    // Ends `cur` as a run; returns true once no more can be kept.
+    let flush = |cur: &mut Vec<[f32; 2]>,
+                 runs: &mut Vec<Vec<[f32; 2]>>,
+                 left_points: &mut usize,
+                 left_runs: &mut usize|
+     -> bool {
+        if *left_runs > 0 {
+            cur.truncate(*left_points);
+            if cur.len() >= 2 {
+                *left_points -= cur.len();
+                *left_runs -= 1;
+                runs.push(core::mem::take(cur));
+            }
         }
+        cur.clear();
+        *left_runs == 0 || *left_points < 2
     };
+    if *left_runs == 0 || *left_points < 2 {
+        return runs;
+    }
     let mut prev: Option<[f64; 2]> = None;
     for &w in &line.points {
         let [x, y] = camera.world_to_screen(w);
@@ -340,45 +369,49 @@ fn overlay_runs(line: &OverlayLine, camera: &Camera) -> Vec<Vec<[f32; 2]>> {
             if dx * dx + dy * dy < OVERLAY_MIN_STEP_PX * OVERLAY_MIN_STEP_PX {
                 continue;
             }
+            let mut full = false;
             match clip_segment(a, q, rect) {
                 Some((t0, t1)) => {
                     let at = |t: f64| [(a[0] + dx * t) as f32, (a[1] + dy * t) as f32];
                     if t0 > 0.0 || cur.is_empty() {
-                        flush(&mut cur, &mut runs);
+                        full = flush(&mut cur, &mut runs, left_points, left_runs);
                         cur.push(at(t0));
                     }
                     cur.push(at(t1));
-                    if t1 < 1.0 {
-                        flush(&mut cur, &mut runs);
+                    if t1 < 1.0 && !full {
+                        full = flush(&mut cur, &mut runs, left_points, left_runs);
                     }
                 }
-                None => flush(&mut cur, &mut runs),
+                None => full = flush(&mut cur, &mut runs, left_points, left_runs),
+            }
+            // `cur` alone may already exceed what is left.
+            if full || cur.len() > *left_points {
+                if cur.len() > *left_points {
+                    flush(&mut cur, &mut runs, left_points, left_runs);
+                }
+                return runs;
             }
         }
         prev = Some(q);
     }
-    flush(&mut cur, &mut runs);
+    flush(&mut cur, &mut runs, left_points, left_runs);
     runs
 }
 
-/// Clipped runs of every line, with the point cap handed out from the last
-/// line backwards, so the last line (the selected route) keeps its geometry
-/// and earlier lines are cut first. Only visible (clipped) points count.
+/// Clipped runs of every line, with the point and run caps handed out from
+/// the last line backwards, so the last line (the selected route) keeps its
+/// geometry and earlier lines are cut first. Only visible (clipped) points
+/// count. Lines with a NaN, non-positive or infinite width are skipped
+/// without using any of the caps.
 fn overlay_screen_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<Vec<[f32; 2]>>> {
-    let mut out: Vec<Vec<Vec<[f32; 2]>>> = lines.iter().map(|l| overlay_runs(l, camera)).collect();
-    let mut left = MAX_OVERLAY_POINTS;
-    for runs in out.iter_mut().rev() {
-        let mut kept = Vec::with_capacity(runs.len());
-        for mut run in core::mem::take(runs) {
-            run.truncate(left);
-            if run.len() < 2 {
-                break;
-            }
-            left -= run.len();
-            kept.push(run);
-        }
-        *runs = kept;
-    }
+    let mut left_points = MAX_OVERLAY_POINTS;
+    let mut left_runs = MAX_OVERLAY_RUNS;
+    let mut out: Vec<Vec<Vec<[f32; 2]>>> = lines
+        .iter()
+        .rev()
+        .map(|l| overlay_runs(l, camera, &mut left_points, &mut left_runs))
+        .collect();
+    out.reverse();
     out
 }
 
@@ -984,7 +1017,7 @@ mod tests {
         let mut nan = line(&[[10.0, 10.0], [50.0, 10.0]]);
         nan.points[0].x = f64::NAN;
         let lines = [
-            // 0.5 px (dropped) and 1.5 px (kept) from the previous point.
+            // 0.5 px (dropped) and 2.0 px (kept) from the previous point.
             line(&[[10.0, 10.0], [10.5, 10.0], [12.0, 10.0], [50.0, 10.0]]),
             line(&[[10.0, 10.0], [10.4, 10.0]]),
             nan,
@@ -1035,6 +1068,41 @@ mod tests {
         );
         let s = overlay_screen_points(&[l], &camera);
         assert_eq!(s[0].len(), 2);
+    }
+
+    /// A line that leaves and re-enters the viewport `n` times: `n` runs.
+    fn many_runs(camera: &Camera, n: usize) -> OverlayLine {
+        let mut pts = Vec::new();
+        for _ in 0..n {
+            pts.extend([[10.0, 10.0], [100.0, 10.0], [100.0, -500.0], [10.0, -500.0]]);
+        }
+        line_px(camera, &pts, 4.0)
+    }
+
+    #[test]
+    fn overlay_runs_are_capped_and_later_lines_kept() {
+        let camera = cam256();
+        let lines = vec![many_runs(&camera, 3000), zigzag(&camera, 5, 8.0)];
+        let s = overlay_screen_points(&lines, &camera);
+        assert_eq!(s[1].len(), 1);
+        assert_eq!(s[1][0].len(), 5);
+        assert_eq!(s[0].len(), MAX_OVERLAY_RUNS - 1);
+        let mesh = tessellate_overlay(&lines, &camera);
+        assert!(mesh.vertices.len() <= OVERLAY_VERTEX_BUDGET);
+        let last_only = tessellate_overlay(&lines[1..], &camera);
+        let tail = &mesh.vertices[mesh.vertices.len() - last_only.vertices.len()..];
+        assert_eq!(tail, &last_only.vertices[..]);
+    }
+
+    #[test]
+    fn overlay_bad_width_lines_use_no_cap() {
+        let camera = cam256();
+        let mut lines = vec![zigzag(&camera, 10, 8.0)];
+        for w in [f32::NAN, 0.0, -3.0, f32::INFINITY] {
+            lines.push(zigzag(&camera, MAX_OVERLAY_POINTS, w));
+        }
+        let s = overlay_screen_points(&lines, &camera);
+        assert_eq!(count(&s), [10, 0, 0, 0, 0]);
     }
 
     #[test]

@@ -7,8 +7,8 @@ pub mod tessellate;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
 pub use tessellate::{
-    DrawRange, MAX_OVERLAY_POINTS, MESH_EXTENT, OverlayLine, TILE_VERTEX_BUDGET, TILE_WORK_BUDGET,
-    TileMesh, Vertex, tessellate_overlay, tessellate_tile,
+    DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine, TILE_VERTEX_BUDGET,
+    TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
 use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
@@ -76,7 +76,9 @@ struct GpuTile {
 }
 
 /// Reused GPU buffers of the overlay mesh. They only grow, and never past
-/// what [`tessellate::OVERLAY_VERTEX_BUDGET`] allows.
+/// what [`tessellate::OVERLAY_VERTEX_BUDGET`] (about 1.1 M vertices, 13 MiB
+/// of vertices and a few times that of indices, each rounded up to a power of
+/// two) allows.
 struct OverlayBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
