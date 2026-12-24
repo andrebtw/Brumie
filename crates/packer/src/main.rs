@@ -3,12 +3,14 @@
 
 mod planetiler;
 
+use brumie_packer::osm::{self, Bounds};
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brumie_core::pack::{Pack, PackInfo, PublicKey, SectionKind, write_pack};
 use brumie_core::pmtiles::{Compression, PmTiles};
@@ -36,6 +38,16 @@ enum Cmd {
     },
     /// Wrap a PMTiles file into a signed pack.
     Wrap(WrapArgs),
+    /// Build a Routing section (routing tiles) from an OSM extract.
+    Routing {
+        #[arg(long)]
+        pbf: PathBuf,
+        /// minlon,minlat,maxlon,maxlat
+        #[arg(long, allow_hyphen_values = true)]
+        bounds: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Run Planetiler on an OSM extract, then wrap the result.
     Build {
         #[arg(long)]
@@ -91,6 +103,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Keygen { out, name } => keygen(&out, &name),
         Cmd::Wrap(a) => wrap(&a.pmtiles, &a.common),
+        Cmd::Routing { pbf, bounds, out } => routing(&pbf, &bounds, &out),
         Cmd::Build {
             pbf,
             bounds,
@@ -145,23 +158,32 @@ fn keygen(dir: &Path, name: &str) -> Result<(), String> {
 
 /// Checks `minlon,minlat,maxlon,maxlat`. Errors never echo the value.
 fn validate_bounds(s: &str) -> Result<(), String> {
-    let bad = || "invalid --bounds: expected minlon,minlat,maxlon,maxlat".to_string();
-    let v: Vec<f64> = s
-        .split(',')
-        .map(|p| p.trim().parse::<f64>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| bad())?;
-    let [x0, y0, x1, y1] = v[..] else {
-        return Err(bad());
-    };
-    let ok = v.iter().all(|n| n.is_finite())
-        && (-180.0..=180.0).contains(&x0)
-        && (-180.0..=180.0).contains(&x1)
-        && (-90.0..=90.0).contains(&y0)
-        && (-90.0..=90.0).contains(&y1)
-        && x0 < x1
-        && y0 < y1;
-    if ok { Ok(()) } else { Err(bad()) }
+    Bounds::parse(s).map(|_| ())
+}
+
+/// Reads the PBF and writes a Routing section. Prints counts and durations
+/// only, never coordinates.
+fn routing(pbf: &Path, bounds: &str, out: &Path) -> Result<(), String> {
+    let bounds = Bounds::parse(bounds)?;
+    let started = Instant::now();
+    let data = osm::read::load(pbf, bounds)?;
+    println!(
+        "read {} ways, {} nodes, {} restrictions in {:.1} s",
+        data.ways.len(),
+        data.nodes.len(),
+        data.restrictions.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let (section, stats) = osm::graph::build(&data)?;
+    println!(
+        "built graph: {stats} in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    drop(data);
+    fs::write(out, &section).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("wrote {} ({} bytes)", out.display(), section.len());
+    Ok(())
 }
 
 fn read_secret(path: &Path) -> Result<SigningKey, String> {
