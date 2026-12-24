@@ -2,7 +2,9 @@
 //! Snapping a position onto the routing graph.
 //!
 //! The graph holds car-accessible edges only (the packer filters), so every
-//! edge found is a valid candidate; a oneway has no opposing edge.
+//! edge found is a valid candidate; a oneway has no opposing edge. Among the
+//! nearest edges, one that leads into a trap is passed over.
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::source::Graph;
@@ -29,6 +31,11 @@ pub struct SnapResult {
     pub distance_m: f32,
 }
 
+/// How many of the nearest edges `snap` keeps to choose from.
+const NEAREST_KEPT: usize = 16;
+/// An edge leads out when this many nodes can be reached after it.
+const MIN_REACH_NODES: usize = 50;
+
 struct Best {
     edge: GraphId,
     start: GraphId,
@@ -40,14 +47,39 @@ struct Best {
 
 /// Snaps `p` to the nearest edge within [`SNAP_RADIUS_M`].
 ///
+/// True when at least [`MIN_REACH_NODES`] nodes can be reached from `start`
+/// (turn restrictions ignored). Bounded: stops at that count.
+fn leads_out(g: &mut Graph, start: GraphId) -> bool {
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut stack = alloc::vec![start];
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n.to_u64()) {
+            continue;
+        }
+        if seen.len() >= MIN_REACH_NODES {
+            return true;
+        }
+        stack.extend(g.transitions(n));
+        for e in g.outgoing(n) {
+            if let Some(r) = g.edge(e) {
+                stack.push(r.end);
+            }
+        }
+    }
+    false
+}
+
 /// Scans the tile containing `p` at each level, plus its 8 neighbours. Distances use an equirectangular projection around `p`.
 pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
     let k = libm::cos(p.lat.to_radians());
-    let mut best: Option<Best> = None;
+    let mut near: Vec<Best> = Vec::with_capacity(NEAREST_KEPT + 1);
     for level in 0..3u8 {
-        scan_neighbourhood(g, level, p, k, &mut best);
+        scan_neighbourhood(g, level, p, k, &mut near);
     }
-    let b = best?;
+    // Prefer the nearest edge that does not lead into a trap (a one-way
+    // service road into a car park, say). Without one, the nearest edge.
+    let pick = near.iter().position(|b| leads_out(g, b.end)).unwrap_or(0);
+    let b = near.into_iter().nth(pick)?;
     let mut candidates = Vec::with_capacity(2);
     candidates.push(PathLocation {
         edge: b.edge,
@@ -70,7 +102,7 @@ pub fn snap(g: &mut Graph, p: LonLat) -> Option<SnapResult> {
 
 /// Scans the tile containing `p` at `level` and its 8 neighbours. An edge lives
 /// in its start node's tile, so edges next to a tile line can be in either tile.
-fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Option<Best>) {
+fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Vec<Best>) {
     let deg = LEVEL_TILE_DEG[usize::from(level)];
     let cols = libm::round(360.0 / deg) as i64;
     let rows = libm::round(180.0 / deg) as i64;
@@ -86,7 +118,7 @@ fn scan_neighbourhood(g: &mut Graph, level: u8, p: LonLat, k: f64, best: &mut Op
     }
 }
 
-fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut Option<Best>) {
+fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut Vec<Best>) {
     let Some(view) = g.view(level, tile) else {
         return;
     };
@@ -129,29 +161,36 @@ fn scan_tile(g: &mut Graph, level: u8, tile: u32, p: LonLat, k: f64, best: &mut 
                 }
                 prev = Some(cur);
             }
-            if d_min > f64::from(SNAP_RADIUS_M) || best.as_ref().is_some_and(|b| b.dist <= d_min) {
+            if d_min > f64::from(SNAP_RADIUS_M)
+                || (best.len() >= NEAREST_KEPT && best.last().is_some_and(|b| b.dist <= d_min))
+            {
                 continue;
             }
-            *best = Some(Best {
-                edge: GraphId {
-                    level,
-                    tile,
-                    index: ei,
+            let at = best.partition_point(|b| b.dist <= d_min);
+            best.insert(
+                at,
+                Best {
+                    edge: GraphId {
+                        level,
+                        tile,
+                        index: ei,
+                    },
+                    start: GraphId {
+                        level,
+                        tile,
+                        index: ni,
+                    },
+                    end: rec.end,
+                    opposing: rec.opposing,
+                    fraction: if cum > 1e-9 {
+                        (along_min / cum).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    dist: d_min,
                 },
-                start: GraphId {
-                    level,
-                    tile,
-                    index: ni,
-                },
-                end: rec.end,
-                opposing: rec.opposing,
-                fraction: if cum > 1e-9 {
-                    (along_min / cum).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-                dist: d_min,
-            });
+            );
+            best.truncate(NEAREST_KEPT);
         }
     }
 }
@@ -328,6 +367,44 @@ mod tests {
             assert!((r.distance_m - 40.0).abs() < 1.0, "distance off");
             assert_eq!(r.candidates[0].edge.level, class.level());
         }
+    }
+
+    #[test]
+    fn snap_skips_a_trap_when_a_real_road_is_near() {
+        let a = origin();
+        let mut t = TestGraph::new();
+        // A long street of 60 edges, 40 m south of the probe.
+        let mut prev = t.node_at(offset(a, -300.0, -40.0));
+        for i in 1..=60 {
+            let n = t.node_at(offset(a, -300.0 + 10.0 * f64::from(i), -40.0));
+            t.way(prev, n);
+            prev = n;
+        }
+        // A one-way stub 5 m north of the probe: it ends in a dead end.
+        let s0 = t.node_at(offset(a, -20.0, 5.0));
+        let s1 = t.node_at(offset(a, 20.0, 5.0));
+        let stub = t.way(s0, s1);
+        t.edge_mut(stub).oneway = Oneway::Forward;
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let r = snap(&mut g, a).unwrap();
+        assert!((r.distance_m - 40.0).abs() < 1.0, "took the trap");
+    }
+
+    #[test]
+    fn snap_keeps_the_nearest_when_everything_is_small() {
+        let a = origin();
+        let mut t = TestGraph::new();
+        let s0 = t.node_at(offset(a, -20.0, 5.0));
+        let s1 = t.node_at(offset(a, 20.0, 5.0));
+        let stub = t.way(s0, s1);
+        t.edge_mut(stub).oneway = Oneway::Forward;
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let r = snap(&mut g, a).unwrap();
+        assert!((r.distance_m - 5.0).abs() < 0.5);
     }
 
     #[test]

@@ -260,7 +260,7 @@ fn build_rejects_bad_bounds_without_echo() {
 fn committed_fixture_verifies_with_dev_key() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
     let bytes = std::fs::read(root.join("clermont.brumiepack")).unwrap();
-    assert!(bytes.len() < 2_000_000);
+    assert!(bytes.len() < 4_000_000);
     let key: [u8; 32] = std::fs::read(root.join("dev.pub"))
         .unwrap()
         .try_into()
@@ -270,4 +270,84 @@ fn committed_fixture_verifies_with_dev_key() {
     assert_eq!(pack.manifest().pack_id, "clermont");
     assert_eq!(pack.manifest().attribution, "© OpenStreetMap contributors");
     assert!(pack.section(SectionKind::MapTiles).is_some());
+    assert!(pack.section(SectionKind::Routing).is_some());
+}
+
+/// Keys and a small PMTiles file for the `wrap --routing` tests.
+fn routing_inputs(dir: &Path) -> (PathBuf, [u8; 32], PathBuf) {
+    let keys = dir.join("keys");
+    assert!(
+        packer(&["keygen", "--out", s(&keys), "--name", "t"])
+            .status
+            .success()
+    );
+    let pubkey: [u8; 32] = std::fs::read(keys.join("t.pub"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let tiles = vec![(TileId { z: 0, x: 0, y: 0 }, b"tile-bytes".to_vec())];
+    let pm_path = dir.join("in.pmtiles");
+    std::fs::write(&pm_path, write_pmtiles(&tiles, Compression::Gzip)).unwrap();
+    (keys.join("t.secret"), pubkey, pm_path)
+}
+
+fn wrap_with_routing(dir: &Path, secret: &Path, pm: &Path, routing: &Path) -> Output {
+    packer(&[
+        "wrap",
+        "--pmtiles",
+        s(pm),
+        "--routing",
+        s(routing),
+        "--pack-id",
+        "test",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(secret),
+        "--key-id",
+        "0",
+        "--out",
+        s(&dir.join("o.brumiepack")),
+    ])
+}
+
+#[test]
+fn wrap_routing_puts_section_in_pack() {
+    use brumie_core::routing::testgraph::TestGraph;
+    let dir = temp_dir("routing");
+    let (secret, pubkey, pm) = routing_inputs(&dir);
+    let mut t = TestGraph::new();
+    let a = t.node(2.1, 48.1);
+    let b = t.node(2.102, 48.1);
+    t.way(a, b);
+    let section = t.build();
+    let routing = dir.join("routing.bin");
+    std::fs::write(&routing, &section).unwrap();
+
+    let out = wrap_with_routing(&dir, &secret, &pm, &routing);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(dir.join("o.brumiepack")).unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(pubkey))]).expect("open");
+    pack.verify_sections().expect("verify");
+    assert!(pack.section(SectionKind::MapTiles).is_some());
+    assert_eq!(pack.section(SectionKind::Routing).unwrap(), &section[..]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrap_rejects_non_routing_section() {
+    let dir = temp_dir("badrouting");
+    let (secret, _, pm) = routing_inputs(&dir);
+    let routing = dir.join("routing.bin");
+    std::fs::write(&routing, b"this is not a routing section").unwrap();
+    let out = wrap_with_routing(&dir, &secret, &pm, &routing);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a routing section"), "{err}");
+    assert!(!dir.join("o.brumiepack").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

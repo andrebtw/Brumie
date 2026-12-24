@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brumie_core::pack::{Pack, PackInfo, PublicKey, SectionKind, write_pack};
 use brumie_core::pmtiles::{Compression, PmTiles};
+use brumie_core::routing::RoutingSection;
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
@@ -48,7 +49,8 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Run Planetiler on an OSM extract, then wrap the result.
+    /// Build the Routing section and run Planetiler on an OSM extract (same
+    /// bounds), then wrap both into a signed pack.
     Build {
         #[arg(long)]
         pbf: PathBuf,
@@ -85,6 +87,9 @@ struct WrapCommon {
 struct WrapArgs {
     #[arg(long)]
     pmtiles: PathBuf,
+    /// Optional Routing section (output of the `routing` subcommand).
+    #[arg(long)]
+    routing: Option<PathBuf>,
     #[command(flatten)]
     common: WrapCommon,
 }
@@ -102,7 +107,15 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Keygen { out, name } => keygen(&out, &name),
-        Cmd::Wrap(a) => wrap(&a.pmtiles, &a.common),
+        Cmd::Wrap(a) => {
+            let routing = match &a.routing {
+                Some(p) => {
+                    Some(fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
+                }
+                None => None,
+            };
+            wrap(&a.pmtiles, routing.as_deref(), &a.common)
+        }
         Cmd::Routing { pbf, bounds, out } => routing(&pbf, &bounds, &out),
         Cmd::Build {
             pbf,
@@ -121,6 +134,13 @@ fn run(cli: Cli) -> Result<(), String> {
             if !parent.is_dir() {
                 return Err("the --out directory does not exist".into());
             }
+            let started = Instant::now();
+            let section = build_routing(&pbf, &bounds)?;
+            println!(
+                "routing step: {} bytes in {:.1} s",
+                section.len(),
+                started.elapsed().as_secs_f64()
+            );
             let tmp = w.out.with_extension("tmp.pmtiles");
             let job = planetiler::Job {
                 jar: &planetiler,
@@ -129,7 +149,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 output: &tmp,
                 maxzoom,
             };
-            let built = planetiler::run(&job).and_then(|()| wrap(&tmp, &w));
+            let built = planetiler::run(&job).and_then(|()| wrap(&tmp, Some(&section), &w));
             let _ = fs::remove_file(&tmp);
             built
         }
@@ -164,6 +184,15 @@ fn validate_bounds(s: &str) -> Result<(), String> {
 /// Reads the PBF and writes a Routing section. Prints counts and durations
 /// only, never coordinates.
 fn routing(pbf: &Path, bounds: &str, out: &Path) -> Result<(), String> {
+    let section = build_routing(pbf, bounds)?;
+    fs::write(out, &section).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("wrote {} ({} bytes)", out.display(), section.len());
+    Ok(())
+}
+
+/// Reads the PBF within `bounds` and builds the Routing section in memory.
+/// The OSM data is dropped before returning.
+fn build_routing(pbf: &Path, bounds: &str) -> Result<Vec<u8>, String> {
     let bounds = Bounds::parse(bounds)?;
     let started = Instant::now();
     let data = osm::read::load(pbf, bounds)?;
@@ -181,9 +210,7 @@ fn routing(pbf: &Path, bounds: &str, out: &Path) -> Result<(), String> {
         started.elapsed().as_secs_f64()
     );
     drop(data);
-    fs::write(out, &section).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
-    println!("wrote {} ({} bytes)", out.display(), section.len());
-    Ok(())
+    Ok(section)
 }
 
 fn read_secret(path: &Path) -> Result<SigningKey, String> {
@@ -225,7 +252,7 @@ fn today_yyyymmdd() -> Result<u32, String> {
     Ok(y as u32 * 10_000 + m * 100 + d)
 }
 
-fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
+fn wrap(pmtiles: &Path, routing: Option<&[u8]>, c: &WrapCommon) -> Result<(), String> {
     let osm_date = parse_osm_date(&c.osm_date)?;
     let data = fs::read(pmtiles).map_err(|e| format!("cannot read {}: {e}", pmtiles.display()))?;
     let pm = PmTiles::open(&data).map_err(|e| format!("not a PMTiles file ({e:?})"))?;
@@ -239,6 +266,10 @@ fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
         ));
     }
 
+    if let Some(r) = routing {
+        RoutingSection::open(r).map_err(|e| format!("not a routing section ({e:?})"))?;
+    }
+
     let key = read_secret(&c.key)?;
 
     let info = PackInfo {
@@ -248,7 +279,11 @@ fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
         ban_date: 0,
         attribution: ATTRIBUTION.to_string(),
     };
-    let pack = write_pack(&info, &[(SectionKind::MapTiles, &data)], c.key_id, &key);
+    let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, &data)];
+    if let Some(r) = routing {
+        sections.push((SectionKind::Routing, r));
+    }
+    let pack = write_pack(&info, &sections, c.key_id, &key);
     fs::write(&c.out, &pack).map_err(|e| format!("cannot write {}: {e}", c.out.display()))?;
 
     // Self-check: re-read the file and verify it with the matching public key.
