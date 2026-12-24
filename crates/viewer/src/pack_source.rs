@@ -5,6 +5,7 @@ use brumie_core::geo::{TileId, WorldPoint, project};
 use brumie_core::keys::TRUSTED_KEYS;
 use brumie_core::pack::{Manifest, Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
+use brumie_core::routing::RoutingSection;
 use brumie_render_wgpu::TileSource;
 use memmap2::Mmap;
 use std::fs::File;
@@ -16,6 +17,7 @@ use std::path::Path;
 pub struct LoadedPack {
     mmap: Mmap,
     tiles: Range<usize>,
+    routing: Option<Range<usize>>,
     manifest: Manifest,
     official: bool,
     center: WorldPoint,
@@ -36,6 +38,13 @@ impl LoadedPack {
     /// Start position from the PMTiles header: world point and zoom.
     pub fn start_view(&self) -> (WorldPoint, f64) {
         (self.center, f64::from(self.center_zoom))
+    }
+
+    /// The routing graph, if the pack has one and it opens. Re-opened per
+    /// call from the memory map, like the tiles.
+    pub fn routing(&self) -> Option<RoutingSection<'_>> {
+        let range = self.routing.clone()?;
+        RoutingSection::open(self.mmap.get(range)?).ok()
     }
 
     fn pmtiles(&self) -> Option<PmTiles<'_>> {
@@ -72,7 +81,7 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
     // checked below before any content is used.
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map pack: {e}"))?;
 
-    let (manifest, official, tiles, header) = {
+    let (manifest, official, tiles, routing, header) = {
         let (pack, official) = match Pack::open(&mmap, TRUSTED_KEYS) {
             Ok(p) => (p, true),
             Err(first) => {
@@ -89,8 +98,13 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
         let section = pack
             .section(SectionKind::MapTiles)
             .ok_or_else(|| "pack has no map section".to_string())?;
-        let start = (section.as_ptr() as usize).saturating_sub(mmap.as_ptr() as usize);
+        let base = mmap.as_ptr() as usize;
+        let start = (section.as_ptr() as usize).saturating_sub(base);
         let tiles = start..start + section.len();
+        let routing = pack.section(SectionKind::Routing).map(|r| {
+            let start = (r.as_ptr() as usize).saturating_sub(base);
+            start..start + r.len()
+        });
         let pm = PmTiles::open(section).map_err(|e| format!("map section is invalid: {e}"))?;
         let h = pm.header();
         (
@@ -98,12 +112,14 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
             // Key id 0 is the development key and is never official.
             official && pack.key_id() != 0,
             tiles,
+            routing,
             (h.center, h.center_zoom, h.min_zoom, h.max_zoom),
         )
     };
     Ok(LoadedPack {
         mmap,
         tiles,
+        routing,
         manifest,
         official,
         center: project(header.0),
@@ -133,6 +149,12 @@ mod tests {
         assert!(lo <= hi);
         assert!(!p.is_official());
         assert_eq!(p.manifest().pack_id, "clermont");
+    }
+
+    #[test]
+    fn fixture_has_routing() {
+        let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
+        assert!(p.routing().is_some());
     }
 
     #[test]

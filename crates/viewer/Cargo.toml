@@ -20,3 +20,6 @@ memmap2 = "0.9"
 pollster = "0.4"
 wgpu = "31"
 winit = "0.30"
+
+[dev-dependencies]
+brumie-core = { path = "../core", features = ["write", "test-util"] }

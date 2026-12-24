@@ -5,6 +5,7 @@
 
 use crate::overlay::{Overlay, attribution_text, status_line};
 use crate::pack_source::LoadedPack;
+use crate::routing_ui::{RouteUi, UiKey};
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
 use brumie_render_wgpu::MapRenderer;
@@ -41,6 +42,7 @@ pub struct App {
     is_night: bool,
     cursor: Option<PhysicalPosition<f64>>,
     dragging: bool,
+    route_ui: RouteUi,
     gfx: Option<Gfx>,
     error: Option<String>,
 }
@@ -63,6 +65,7 @@ impl App {
             is_night: false,
             cursor: None,
             dragging: false,
+            route_ui: RouteUi::new(),
             gfx: None,
             error: None,
         }
@@ -186,9 +189,31 @@ impl App {
             self.is_night,
             &self.status,
             &self.attribution,
+            &self.route_ui.cards(),
         );
         g.window.pre_present_notify();
         g.queue.present(frame);
+    }
+
+    /// Sends the route lines to the renderer and redraws.
+    fn routes_changed(&mut self) {
+        if let Some(g) = self.gfx.as_mut() {
+            g.map.set_overlay_lines(self.route_ui.lines());
+            g.window.request_redraw();
+        }
+    }
+
+    fn right_click(&mut self) {
+        // The click position stays in this function; it is never printed.
+        let Some(c) = self.cursor else { return };
+        let at = self.camera.screen_to_world([c.x as f32, c.y as f32]);
+        match self.pack.routing() {
+            Some(section) => {
+                self.route_ui.on_right_click(&section, at);
+            }
+            None => self.route_ui.no_routing(),
+        }
+        self.routes_changed();
     }
 
     fn request_redraw(&self) {
@@ -196,6 +221,15 @@ impl App {
             g.window.request_redraw();
         }
     }
+}
+
+/// The route screen's key for a typed character, if it has one.
+fn ui_key(c: &str) -> Option<UiKey> {
+    if c.eq_ignore_ascii_case("t") {
+        return Some(UiKey::Tolls);
+    }
+    let d = c.parse::<u8>().ok()?;
+    (1..=6).contains(&d).then_some(UiKey::Digit(d))
 }
 
 impl ApplicationHandler for App {
@@ -229,6 +263,11 @@ impl ApplicationHandler for App {
             } => {
                 self.dragging = state == ElementState::Pressed;
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => self.right_click(),
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 self.dragging = false;
@@ -261,11 +300,15 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
-                if let Key::Character(c) = &event.logical_key
-                    && c.eq_ignore_ascii_case("n")
-                {
-                    self.is_night = !self.is_night;
-                    self.request_redraw();
+                if let Key::Character(c) = &event.logical_key {
+                    if c.eq_ignore_ascii_case("n") {
+                        self.is_night = !self.is_night;
+                        self.request_redraw();
+                    } else if let Some(key) = ui_key(c)
+                        && self.route_ui.on_key(key)
+                    {
+                        self.routes_changed();
+                    }
                 }
             }
             _ => {}

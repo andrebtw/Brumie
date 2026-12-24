@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Text overlay: pack status (top-left) and attribution (bottom-right).
+//! Text overlay: pack status (top-left), attribution (bottom-right) and the
+//! route cards (top-right, drawn first so the two labels stay on top).
 //!
 //! Text is shaped and rasterized on the CPU with cosmic-text (system fonts)
 //! into a small RGBA bitmap per label, then drawn as a textured quad. The
 //! bitmap is rebuilt only when its text, theme or scale changes.
 
+use crate::routing_ui::CardView;
 use brumie_core::pack::Manifest;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 use wgpu::util::DeviceExt;
@@ -59,7 +61,16 @@ impl TextRaster {
         }
     }
 
-    pub fn rasterize(&mut self, text: &str, size_px: f32, fg: [u8; 3], plate: [u8; 4]) -> Bitmap {
+    /// With a `swatch`, a color bar fills the left edge and the text moves
+    /// right of it.
+    pub fn rasterize(
+        &mut self,
+        text: &str,
+        size_px: f32,
+        fg: [u8; 3],
+        plate: [u8; 4],
+        swatch: Option<[u8; 3]>,
+    ) -> Bitmap {
         let mut buf = Buffer::new_empty(Metrics::new(size_px, size_px * 1.3));
         buf.set_size(None, None);
         buf.set_text(
@@ -75,13 +86,29 @@ impl TextRaster {
             text_h += run.line_height;
         }
         let pad = (size_px * 0.4).ceil();
-        let width = (text_w + 2.0 * pad).ceil().max(1.0) as u32;
+        // Bar width plus a gap, when there is a swatch.
+        let bar = if swatch.is_some() {
+            (size_px * 0.5).ceil()
+        } else {
+            0.0
+        };
+        let indent = if swatch.is_some() { bar + pad } else { 0.0 };
+        let width = (text_w + 2.0 * pad + indent).ceil().max(1.0) as u32;
         let height = (text_h + 2.0 * pad).ceil().max(1.0) as u32;
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for _ in 0..width * height {
             rgba.extend_from_slice(&plate);
         }
+        if let Some(c) = swatch {
+            for py in 0..height {
+                for px in 0..(bar as u32).min(width) {
+                    let i = (py as usize * width as usize + px as usize) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 0xFF]);
+                }
+            }
+        }
         let (padi, w, h) = (pad as i32, width as i32, height as i32);
+        let padx = padi + indent as i32;
         buf.draw(
             &mut self.fonts,
             &mut self.swash,
@@ -92,7 +119,7 @@ impl TextRaster {
                     return;
                 }
                 for py in (y + padi).max(0)..(y + padi + gh as i32).min(h) {
-                    for px in (x + padi).max(0)..(x + padi + gw as i32).min(w) {
+                    for px in (x + padx).max(0)..(x + padx + gw as i32).min(w) {
                         let i = (py as usize * width as usize + px as usize) * 4;
                         let dst = &mut rgba[i..i + 4];
                         let da = u32::from(dst[3]);
@@ -155,8 +182,11 @@ fn place_label(anchor: Anchor, surface: (u32, u32), label: (u32, u32), scale: f3
     [x, y, w, h]
 }
 
+/// Text, night, scale bits, swatch color, selected.
+type LabelKey = (String, bool, u32, Option<[u8; 3]>, bool);
+
 struct Label {
-    key: (String, bool, u32),
+    key: LabelKey,
     size: (u32, u32),
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -170,6 +200,7 @@ pub struct Overlay {
     texture_format: wgpu::TextureFormat,
     status: Option<Label>,
     attribution: Option<Label>,
+    cards: Vec<Option<Label>>,
 }
 
 impl Overlay {
@@ -262,6 +293,7 @@ impl Overlay {
             texture_format,
             status: None,
             attribution: None,
+            cards: Vec::new(),
         }
     }
 
@@ -269,15 +301,22 @@ impl Overlay {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        key: (String, bool, u32),
+        key: LabelKey,
         scale: f32,
     ) -> Label {
+        // A selected card is opaque; the others let the map show through.
+        let alpha = if key.4 { 0xFF } else { 0xD0 };
         let (fg, plate) = if key.1 {
-            ([0xE6, 0xE8, 0xEB], [0x11, 0x14, 0x18, 0xD0])
+            ([0xE6, 0xE8, 0xEB], [0x11, 0x14, 0x18, alpha])
         } else {
-            ([0x11, 0x14, 0x18], [0xFF, 0xFF, 0xFF, 0xD0])
+            ([0x11, 0x14, 0x18], [0xFF, 0xFF, 0xFF, alpha])
         };
-        let bmp = self.raster.rasterize(&key.0, 13.0 * scale, fg, plate);
+        let text = if key.4 {
+            format!("> {}", key.0)
+        } else {
+            key.0.clone()
+        };
+        let bmp = self.raster.rasterize(&text, 13.0 * scale, fg, plate, key.3);
         let texture = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -331,7 +370,66 @@ impl Overlay {
         }
     }
 
-    /// Draws both labels over `view`, which is `size` physical pixels.
+    /// Builds and positions the card labels (stacked down from the top-right
+    /// corner) and returns how many fit above the attribution; the rest are
+    /// skipped, so the status and the attribution are never covered.
+    fn place_cards(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        scale: f32,
+        night: bool,
+        cards: &[CardView],
+    ) -> usize {
+        let scale_bits = scale.to_bits();
+        self.cards.resize_with(cards.len(), || None);
+        let attr_h = self.attribution.as_ref().map_or(0.0, |l| l.size.1 as f32);
+        let sc = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let margin = (8.0 * sc).min(size.0.min(size.1) as f32 / 4.0);
+        let gap = 4.0 * sc;
+        let (sw, sh) = (size.0 as f32, size.1 as f32);
+        // Lowest y a card may reach: always above the attribution.
+        let floor = sh - margin - attr_h - gap;
+        let mut y = margin;
+        let mut shown = 0;
+        for (i, card) in cards.iter().enumerate() {
+            let key = (
+                card.text.clone(),
+                night,
+                scale_bits,
+                card.swatch,
+                card.selected,
+            );
+            if self.cards[i].as_ref().is_none_or(|l| l.key != key) {
+                self.cards[i] = Some(self.make_label(device, queue, key, scale));
+            }
+            let label = self.cards[i].as_ref().expect("label was just built");
+            // A card wider than the window is scaled down to fit.
+            let fit = ((sw - 2.0 * margin) / label.size.0.max(1) as f32).min(1.0);
+            let (w, h) = (label.size.0 as f32 * fit, label.size.1 as f32 * fit);
+            if y + h > floor {
+                break;
+            }
+            let x0 = sw - margin - w;
+            let to_ndc = |x: f32, y: f32| [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0];
+            let (a, b) = (to_ndc(x0, y), to_ndc(x0 + w, y + h));
+            let mut bytes = [0u8; 16];
+            for (k, v) in [a[0], a[1], b[0], b[1]].iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            queue.write_buffer(&label.uniform, 0, &bytes);
+            y += h + gap;
+            shown += 1;
+        }
+        shown
+    }
+
+    /// Draws the labels over `view`, which is `size` physical pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -343,6 +441,7 @@ impl Overlay {
         night: bool,
         status: &str,
         attribution: &str,
+        cards: &[CardView],
     ) {
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -352,7 +451,7 @@ impl Overlay {
             (Anchor::TopLeft, status),
             (Anchor::BottomRight, attribution),
         ] {
-            let key = (text.to_string(), night, scale_bits);
+            let key = (text.to_string(), night, scale_bits, None, false);
             let slot = if anchor == Anchor::TopLeft {
                 &self.status
             } else {
@@ -383,6 +482,7 @@ impl Overlay {
             }
             queue.write_buffer(&label.uniform, 0, &bytes);
         }
+        let shown = self.place_cards(device, queue, size, scale, night, cards);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("brumie overlay"),
         });
@@ -404,6 +504,10 @@ impl Overlay {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
+            for label in self.cards.iter().take(shown).flatten() {
+                pass.set_bind_group(0, &label.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
             for label in [&self.status, &self.attribution].into_iter().flatten() {
                 pass.set_bind_group(0, &label.bind_group, &[]);
                 pass.draw(0..4, 0..1);
@@ -517,6 +621,7 @@ mod tests {
             13.0,
             [0, 0, 0],
             [255, 255, 255, 200],
+            None,
         );
         assert!(b.width > 60 && b.height > 10);
         assert_eq!(b.rgba.len(), (b.width * b.height * 4) as usize);

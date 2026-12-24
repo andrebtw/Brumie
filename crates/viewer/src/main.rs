@@ -6,6 +6,7 @@ mod adapter;
 mod app;
 mod overlay;
 mod pack_source;
+mod routing_ui;
 
 use clap::Parser;
 use std::path::PathBuf;
