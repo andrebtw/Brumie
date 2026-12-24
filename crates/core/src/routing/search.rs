@@ -1060,4 +1060,226 @@ mod tests {
             Err(RouteError::NoRoadNearDestination)
         );
     }
+
+    // ---- Corrupt data: patched tiles must never make the search panic. ----
+
+    /// S -> A (oneway), then a short way A - X - B and a long way
+    /// A - L1 - L2 - B, then B -> T (oneway).
+    fn two_ways() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let s = t.node_at(at(0.0, -300.0));
+        let a = t.node_at(at(0.0, 0.0));
+        let x = t.node_at(at(200.0, 200.0));
+        let b = t.node_at(at(0.0, 400.0));
+        let e = t.node_at(at(0.0, 700.0));
+        let l1 = t.node_at(at(-800.0, 0.0));
+        let l2 = t.node_at(at(-800.0, 400.0));
+        let sa = t.way(s, a);
+        t.edge_mut(sa).oneway = Oneway::Forward;
+        t.way(a, x);
+        t.way(x, b);
+        let bt = t.way(b, e);
+        t.edge_mut(bt).oneway = Oneway::Forward;
+        t.way(a, l1);
+        t.way(l1, l2);
+        t.way(l2, b);
+        t.build()
+    }
+
+    fn u32_le(b: &[u8], o: usize) -> usize {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize
+    }
+
+    /// Byte offsets in the section of an edge record and of its info entry.
+    fn offsets(bytes: &[u8], id: GraphId) -> (usize, usize) {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let tile = sec.tile(id.level, id.tile).unwrap();
+        let t = tile.as_ptr() as usize - bytes.as_ptr() as usize;
+        let (nodes, edges, trans) = (
+            u32_le(bytes, t + 8),
+            u32_le(bytes, t + 12),
+            u32_le(bytes, t + 16),
+        );
+        let edge = t + 32 + nodes * 20 + id.index as usize * 32;
+        let info = t + 32 + nodes * 20 + edges * 32 + trans * 8 + u32_le(bytes, edge + 16);
+        (edge, info)
+    }
+
+    /// Offset of the u16 shape count in the info entry at `info`.
+    fn shape_count_at(bytes: &[u8], info: usize) -> usize {
+        let mut p = info;
+        p += 1 + usize::from(bytes[p]); // name
+        p += 1 + usize::from(bytes[p]); // ref
+        p += 1 + 2 * usize::from(bytes[p]); // forward lanes
+        p += 1 + 2 * usize::from(bytes[p]); // backward lanes
+        p
+    }
+
+    struct Ids {
+        sa: GraphId,
+        ax: GraphId,
+        origin: PathLocation,
+        dest: PathLocation,
+    }
+
+    fn ids(bytes: &[u8]) -> Ids {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        Ids {
+            sa: directed(&mut g, at(0.0, -300.0), at(0.0, 0.0)),
+            ax: directed(&mut g, at(0.0, 0.0), at(200.0, 200.0)),
+            origin: loc(&mut g, at(0.0, -300.0), at(0.0, 0.0), 0.5),
+            dest: loc(&mut g, at(0.0, 400.0), at(0.0, 700.0), 0.5),
+        }
+    }
+
+    fn route_on(bytes: &[u8], ids: &Ids) -> Result<Path, RouteError> {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let mut s = SearchScratch::new();
+        find_path(&mut g, &[ids.origin], &[ids.dest], &fastest(), &mut s)
+    }
+
+    /// Patches `bytes` with `f(bytes, edge offset, info offset)` for `edge`.
+    fn patched(edge: GraphId, f: impl Fn(&mut [u8], usize, usize)) -> Vec<u8> {
+        let mut bytes = two_ways();
+        let (e, i) = offsets(&bytes, edge);
+        f(&mut bytes, e, i);
+        bytes
+    }
+
+    #[test]
+    fn corrupt_control_uses_short_way() {
+        let bytes = two_ways();
+        let ids = ids(&bytes);
+        let p = route_on(&bytes, &ids).unwrap();
+        assert_eq!(p.edges.len(), 4);
+        assert!(p.edges.contains(&ids.ax));
+    }
+
+    #[test]
+    fn corrupt_length_nan_edge_is_avoided() {
+        let ids = ids(&two_ways());
+        let bytes = patched(ids.ax, |b, e, _| {
+            b[e + 20..e + 24].copy_from_slice(&f32::NAN.to_le_bytes())
+        });
+        let p = route_on(&bytes, &ids).unwrap();
+        assert!(!p.edges.contains(&ids.ax));
+        assert_eq!(p.edges.len(), 5, "long way");
+    }
+
+    #[test]
+    fn corrupt_length_zero_is_harmless() {
+        let ids = ids(&two_ways());
+        let bytes = patched(ids.ax, |b, e, _| {
+            b[e + 20..e + 24].copy_from_slice(&0f32.to_le_bytes())
+        });
+        let p = route_on(&bytes, &ids).unwrap();
+        assert!(p.edges.contains(&ids.ax), "a free edge is still usable");
+        // A zero-length origin edge: seed cost 0, still routes.
+        let bytes = patched(ids.sa, |b, e, _| {
+            b[e + 20..e + 24].copy_from_slice(&0f32.to_le_bytes())
+        });
+        assert!(route_on(&bytes, &ids).is_ok());
+    }
+
+    #[test]
+    fn corrupt_opposing_out_of_range() {
+        let ids = ids(&two_ways());
+        // Below 64 the reader accepts it, but it points past the outgoing list.
+        let bytes = patched(ids.ax, |b, e, _| b[e + 24] = 63);
+        let p = route_on(&bytes, &ids).unwrap();
+        assert!(p.edges.contains(&ids.ax));
+        // At 64 and above (but not 0xFF) the reader rejects the edge.
+        let bytes = patched(ids.ax, |b, e, _| b[e + 24] = 200);
+        let p = route_on(&bytes, &ids).unwrap();
+        assert!(!p.edges.contains(&ids.ax));
+        // The origin edge pointing its opposing at a real, unrelated edge.
+        let bytes = patched(ids.sa, |b, e, _| b[e + 24] = 0);
+        assert!(route_on(&bytes, &ids).is_ok());
+    }
+
+    #[test]
+    fn corrupt_restrictions_all_set() {
+        let ids = ids(&two_ways());
+        // Every move out of the origin edge is forbidden: nothing reachable.
+        let bytes = patched(ids.sa, |b, e, _| {
+            b[e + 8..e + 16].copy_from_slice(&u64::MAX.to_le_bytes())
+        });
+        assert_eq!(route_on(&bytes, &ids), Err(RouteError::NoRoute));
+        // On A -> X: X is a through node; every move out of it is forbidden.
+        let bytes = patched(ids.ax, |b, e, _| {
+            b[e + 8..e + 16].copy_from_slice(&u64::MAX.to_le_bytes())
+        });
+        let p = route_on(&bytes, &ids).unwrap();
+        assert!(!p.edges.contains(&ids.ax));
+    }
+
+    #[test]
+    fn corrupt_short_shape() {
+        let ids = ids(&two_ways());
+        for count in [0u16, 1] {
+            // A -> X has no first segment: it cannot be entered.
+            let bytes = patched(ids.ax, |b, _, i| {
+                let p = shape_count_at(b, i);
+                b[p..p + 2].copy_from_slice(&count.to_le_bytes());
+            });
+            let p = route_on(&bytes, &ids).unwrap();
+            assert!(!p.edges.contains(&ids.ax));
+            // The origin edge has no last segment: it cannot be left.
+            let bytes = patched(ids.sa, |b, _, i| {
+                let p = shape_count_at(b, i);
+                b[p..p + 2].copy_from_slice(&count.to_le_bytes());
+            });
+            assert_eq!(route_on(&bytes, &ids), Err(RouteError::NoRoute));
+        }
+    }
+
+    #[test]
+    fn corrupt_random_bytes_never_panic() {
+        let clean = two_ways();
+        let ids = ids(&clean);
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let fractions = [0.0, 0.5, 1.0, -3.0, 7.0, f32::NAN, f32::INFINITY];
+        let (mut searched, mut found, mut failed) = (0, 0, 0);
+        for round in 0..3000 {
+            let mut bytes = clean.clone();
+            for _ in 0..1 + next() % 8 {
+                let at = next() % bytes.len();
+                bytes[at] = next() as u8;
+            }
+            let Ok(sec) = RoutingSection::open(&bytes) else {
+                continue;
+            };
+            let mut g = Graph::new(&sec);
+            let mut o = ids.origin;
+            let mut d = ids.dest;
+            if round % 4 == 0 {
+                o.fraction = fractions[next() % fractions.len()];
+                d.fraction = fractions[next() % fractions.len()];
+            }
+            let mut s = SearchScratch::new();
+            for t in [RouteType::Fastest, RouteType::Shortest, RouteType::Simplest] {
+                let c = Costing::new(t, true);
+                searched += 1;
+                match find_path(&mut g, &[o, ids.origin], &[d], &c, &mut s) {
+                    Ok(p) => {
+                        found += 1;
+                        assert!(!p.edges.is_empty());
+                        assert!((0.0..=1.0).contains(&p.start_fraction));
+                        assert!((0.0..=1.0).contains(&p.end_fraction));
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        // The loop must reach the search often, with both outcomes.
+        assert!(searched > 6000 && found > 0 && failed > 0);
+    }
 }
