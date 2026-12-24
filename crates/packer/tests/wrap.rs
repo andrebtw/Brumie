@@ -120,6 +120,51 @@ fn wrap_rejects_non_pmtiles() {
 }
 
 #[test]
+fn wrap_rejects_tile_compression_core_cannot_decode() {
+    let dir = temp_dir("tilecomp");
+    let keys = dir.join("keys");
+    assert!(
+        packer(&["keygen", "--out", s(&keys), "--name", "t"])
+            .status
+            .success()
+    );
+    let tiles = vec![(TileId { z: 0, x: 0, y: 0 }, b"tile-bytes".to_vec())];
+    let pm = write_pmtiles(&tiles, Compression::Gzip);
+    // Byte 98 of the PMTiles v3 header is the tile compression: 3 Brotli, 4 Zstd,
+    // 0 unknown. The directories stay gzip, so the file still opens.
+    for (code, name) in [(3u8, "Brotli"), (4, "Zstd"), (0, "Unknown")] {
+        let mut bad = pm.clone();
+        bad[98] = code;
+        let pm_path = dir.join(format!("{name}.pmtiles"));
+        std::fs::write(&pm_path, &bad).unwrap();
+        let out_path = dir.join(format!("{name}.brumiepack"));
+        let out = packer(&[
+            "wrap",
+            "--pmtiles",
+            s(&pm_path),
+            "--pack-id",
+            "x",
+            "--osm-date",
+            "20261201",
+            "--key",
+            s(&keys.join("t.secret")),
+            "--key-id",
+            "0",
+            "--out",
+            s(&out_path),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name} accepted");
+        assert!(
+            stderr.contains("unsupported tile compression") && stderr.contains(name),
+            "stderr: {stderr}"
+        );
+        assert!(!out_path.exists(), "{name}: pack written");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wrap_rejects_bad_osm_date() {
     let dir = temp_dir("date");
     let out = packer(&[

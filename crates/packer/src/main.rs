@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brumie_core::pack::{Pack, PackInfo, PublicKey, SectionKind, write_pack};
-use brumie_core::pmtiles::PmTiles;
+use brumie_core::pmtiles::{Compression, PmTiles};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
@@ -206,7 +206,16 @@ fn today_yyyymmdd() -> Result<u32, String> {
 fn wrap(pmtiles: &Path, c: &WrapCommon) -> Result<(), String> {
     let osm_date = parse_osm_date(&c.osm_date)?;
     let data = fs::read(pmtiles).map_err(|e| format!("cannot read {}: {e}", pmtiles.display()))?;
-    PmTiles::open(&data).map_err(|e| format!("not a PMTiles file ({e:?})"))?;
+    let pm = PmTiles::open(&data).map_err(|e| format!("not a PMTiles file ({e:?})"))?;
+    // Core decodes only uncompressed or gzip tiles. Anything else would sign
+    // fine and then render as a blank map.
+    let tc = pm.header().tile_compression;
+    if !matches!(tc, Compression::None | Compression::Gzip) {
+        return Err(format!(
+            "unsupported tile compression {tc:?}: Brumie reads only uncompressed or gzip tiles \
+             (rebuild the PMTiles with gzip tile compression)"
+        ));
+    }
 
     let key = read_secret(&c.key)?;
 
