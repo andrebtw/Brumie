@@ -76,6 +76,11 @@ says when it starts to matter. Delete an entry when it is fixed.
   feedback; the penalty also costs about 10–20 ms more search on long
   routes.
 - `leads_out` runs once per route type in `route_choices` (bounded, cheap).
+- When the nearest origin road is allowed but is a trap (fewer than 50
+  reachable nodes), `snap_origin` may still pick a start up to 500 m away:
+  the trap skip has no distance window (R16 only windowed forbidden roads).
+- The Direct arrival push in `search()` has no `is_finite()` guard, unlike
+  Arrive (harmless: entries order with `total_cmp`).
 - Heap cap (4 × labels) can trigger `SearchLimit` before the label cap.
 - A destination fraction just below the origin fraction on the same edge
   forces a full detour (no epsilon).
@@ -156,3 +161,46 @@ says when it starts to matter. Delete an entry when it is fixed.
 
 - Task 1 and Task 6 commit trailers say Sonnet 5.5 (kept, no history
   rewrite). Task 1 has no captured RED run.
+
+## Rulings made during execution
+
+Decisions taken on the user's behalf while running the plan, with the cost
+if each turns out wrong.
+
+- R1: turn-restriction bits index a node's outgoing edges across all its
+  level copies, in ascending level order. Cost: restriction tests would fail.
+- R2: the Eco heuristic uses 7.234 L/100 km (below the true minimum) so it
+  stays admissible. Cost: negligible.
+- R3: the hierarchy-fallback test uses ends at least 12 km apart; the plan's
+  8 km setup never triggered the retry. Cost: one test shape.
+- R4: `SearchScratch::with_cap` is test-only. Cost: none.
+- R5: packer tests that route use at least 50 edges, so the network isn't
+  dropped as a small component. Cost: none.
+- R6: `GraphId` keeps a u32 index with reserved bits; level > 2 reads as
+  none. Cost: an id format change before freeze.
+- R7: snapping scans a 3×3 tile neighbourhood at every level. Cost: extra
+  work, now mostly removed by the length prefilter.
+- R8: a 30° turn counts as SlightRight (the plan's table contradicted its
+  rule). Cost: none.
+- R9: a route type never uses a forbidden edge, even at the origin.
+  Cost: those cards fail when starting on a forbidden road (see R16).
+- R10: no Keep while staying on the same road past an exit ramp.
+  Cost: a missing keep at an odd fork.
+- R11: car access key precedence motorcar > motor_vehicle > vehicle >
+  access; no, private, agricultural, forestry, delivery, permit and
+  emergency exclude cars. Cost: some delivery-only streets not routable.
+- R12: `MAX_OVERLAY_RUNS = 1024`, so the overlay worst case is about
+  1.11M vertices (about 13 MB). Cost: a line re-entering the screen
+  thousands of times loses some far runs.
+- R13: the Île-de-France tile-size check is deferred to the format-v1 gate.
+  Cost: the tile layout changes before release.
+- R14: destinations, and origins when an allowed road is alongside, use
+  several candidates with forbidden ones filtered out. Cost: a slightly
+  different end point near motorways.
+- R15: destination candidates carry an arrival-only snap penalty, so a route
+  ends on the house's own street unless a farther road saves real time.
+  Fixed on the branch at the user's request. Cost: the factor (70) needs
+  tuning.
+- R16: an origin on a forbidden road may only switch to an allowed road
+  within 40 m, otherwise NoRoute. Fixed on the branch at the user's
+  request. Cost: none known.
