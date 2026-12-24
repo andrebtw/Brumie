@@ -7,7 +7,8 @@ pub mod tessellate;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
 pub use tessellate::{
-    DrawRange, MESH_EXTENT, TILE_VERTEX_BUDGET, TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_tile,
+    DrawRange, MAX_OVERLAY_POINTS, MESH_EXTENT, OverlayLine, TILE_VERTEX_BUDGET, TILE_WORK_BUDGET,
+    TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
 use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
@@ -74,6 +75,15 @@ struct GpuTile {
     index_count: u32,
 }
 
+/// Reused GPU buffers of the overlay mesh. They only grow, and never past
+/// what [`tessellate::OVERLAY_VERTEX_BUDGET`] allows.
+struct OverlayBuffers {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    vertex_cap: u64,
+    index_cap: u64,
+}
+
 struct Msaa {
     view: wgpu::TextureView,
     size: (u32, u32),
@@ -89,6 +99,8 @@ pub struct MapRenderer {
     msaa: Option<Msaa>,
     cache: TileCache<Option<GpuTile>>,
     style: StyleGeneration,
+    overlay_lines: Vec<OverlayLine>,
+    overlay: Option<OverlayBuffers>,
 }
 
 /// Counts style changes so cached tiles of an old style are never reused.
@@ -123,7 +135,8 @@ impl MapRenderer {
         let uniform_stride = uniform_size.div_ceil(align) * align;
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("brumie tile uniforms"),
-            size: uniform_stride * MAX_VISIBLE_TILES as u64,
+            // One slot per visible tile, plus one for the overlay.
+            size: uniform_stride * (MAX_VISIBLE_TILES as u64 + 1),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -200,7 +213,92 @@ impl MapRenderer {
             msaa: None,
             cache: TileCache::new(),
             style: StyleGeneration::default(),
+            overlay_lines: Vec::new(),
+            overlay: None,
         }
+    }
+
+    /// Sets the lines drawn above the map, in order (the last one is on top).
+    /// They are re-tessellated in screen space on every frame.
+    pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
+        self.overlay_lines = lines;
+    }
+
+    /// Tessellates the overlay for `camera` and uploads it. Returns the
+    /// index count to draw (0 for nothing).
+    fn prepare_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        srgb: bool,
+    ) -> u32 {
+        if self.overlay_lines.is_empty() {
+            return 0;
+        }
+        let mesh = tessellate_overlay(&self.overlay_lines, camera);
+        let Ok(index_count) = u32::try_from(mesh.indices.len()) else {
+            return 0;
+        };
+        if index_count == 0
+            || !fits_in_buffers(
+                mesh.vertices.len(),
+                mesh.indices.len(),
+                device.limits().max_buffer_size,
+            )
+        {
+            return 0;
+        }
+        let vbytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
+        let ibytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let (vneed, ineed) = (vbytes.len() as u64, ibytes.len() as u64);
+        if self
+            .overlay
+            .as_ref()
+            .is_none_or(|o| o.vertex_cap < vneed || o.index_cap < ineed)
+        {
+            let vertex_cap = vneed.next_power_of_two().max(1 << 12);
+            let index_cap = ineed.next_power_of_two().max(1 << 12);
+            let make = |label, size, usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            self.overlay = Some(OverlayBuffers {
+                vertices: make(
+                    "brumie overlay vertices",
+                    vertex_cap,
+                    wgpu::BufferUsages::VERTEX,
+                ),
+                indices: make(
+                    "brumie overlay indices",
+                    index_cap,
+                    wgpu::BufferUsages::INDEX,
+                ),
+                vertex_cap,
+                index_cap,
+            });
+        }
+        let o = self.overlay.as_ref().expect("created above");
+        queue.write_buffer(&o.vertices, 0, vbytes);
+        queue.write_buffer(&o.indices, 0, ibytes);
+        // Screen pixels (origin top left) to clip space.
+        let (fw, fh) = (camera.width as f32, camera.height as f32);
+        let u = TileUniform {
+            scale: [2.0 / fw, -2.0 / fh],
+            offset: [-1.0, 1.0],
+            srgb_target: if srgb { 1.0 } else { 0.0 },
+            _pad: [0.0; 3],
+        };
+        queue.write_buffer(
+            &self.uniforms,
+            self.uniform_stride * MAX_VISIBLE_TILES as u64,
+            bytemuck::bytes_of(&u),
+        );
+        index_count
     }
 
     /// (Re)creates the multisampled color target when the size changes.
@@ -353,6 +451,7 @@ impl MapRenderer {
             queue.write_buffer(&self.uniforms, 0, &self.staging);
         }
 
+        let overlay_indices = self.prepare_overlay(device, queue, camera, srgb);
         let clear = clear_color(style.background, srgb);
         self.ensure_msaa(device, (w, h));
         let msaa = &self.msaa.as_ref().expect("created above").view;
@@ -383,6 +482,16 @@ impl MapRenderer {
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..tile.index_count, 0, 0..1);
+            }
+            if overlay_indices > 0
+                && let Some(o) = &self.overlay
+            {
+                pass.set_scissor_rect(0, 0, w, h);
+                let offset = (self.uniform_stride * MAX_VISIBLE_TILES as u64) as u32;
+                pass.set_bind_group(0, &self.bind_group, &[offset]);
+                pass.set_vertex_buffer(0, o.vertices.slice(..));
+                pass.set_index_buffer(o.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..overlay_indices, 0, 0..1);
             }
             // The GL backend resolves MSAA with a framebuffer blit at the end
             // of the pass, and the blit is clipped by the scissor still set:
@@ -464,6 +573,16 @@ pub fn render_to_rgba(camera: &Camera, style: &Style, source: &dyn TileSource) -
     render_to_rgba_on(HeadlessBackend::Vulkan, camera, style, source)
 }
 
+/// [`render_to_rgba`] with overlay lines drawn above the map.
+pub fn render_to_rgba_with_overlay(
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    lines: Vec<OverlayLine>,
+) -> Option<Vec<u8>> {
+    render_headless(HeadlessBackend::Vulkan, camera, style, source, lines)
+}
+
 /// [`render_to_rgba`] on a chosen backend. The target starts zeroed
 /// (transparent black), so pixels the frame never wrote have alpha 0.
 pub fn render_to_rgba_on(
@@ -471,6 +590,16 @@ pub fn render_to_rgba_on(
     camera: &Camera,
     style: &Style,
     source: &dyn TileSource,
+) -> Option<Vec<u8>> {
+    render_headless(backend, camera, style, source, Vec::new())
+}
+
+fn render_headless(
+    backend: HeadlessBackend,
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    lines: Vec<OverlayLine>,
 ) -> Option<Vec<u8>> {
     let cell = match backend {
         HeadlessBackend::Vulkan => &HEADLESS_VULKAN,
@@ -500,6 +629,7 @@ pub fn render_to_rgba_on(
     });
     let view = texture.create_view(&Default::default());
     let mut renderer = MapRenderer::new(device, format);
+    renderer.set_overlay_lines(lines);
     let cam = Camera {
         width: w,
         height: h,

@@ -7,9 +7,13 @@ use brumie_core::mvt::{
 };
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
+use brumie_core::style::Rgba;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
-use brumie_render_wgpu::{HeadlessBackend, TileSource, render_to_rgba, render_to_rgba_on};
+use brumie_render_wgpu::{
+    HeadlessBackend, OverlayLine, TileSource, render_to_rgba, render_to_rgba_on,
+    render_to_rgba_with_overlay,
+};
 use std::path::{Path, PathBuf};
 
 const SYNTH_TILE: TileId = TileId {
@@ -132,7 +136,17 @@ fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
 /// Renders and compares against `tests/ref/<name>`: every channel within 2,
 /// except at most 0.1 % of pixels.
 fn check(name: &str, camera: &Camera, style: &Style, source: &dyn TileSource) {
-    let Some(img) = render_to_rgba(camera, style, source) else {
+    check_with(name, camera, style, source, Vec::new());
+}
+
+fn check_with(
+    name: &str,
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    lines: Vec<OverlayLine>,
+) {
+    let Some(img) = render_to_rgba_with_overlay(camera, style, source, lines) else {
         eprintln!("SKIPPED {name}: no wgpu adapter (Vulkan fallback/lavapipe) available");
         return;
     };
@@ -177,6 +191,38 @@ fn reference_night() {
         &Synthetic::camera(),
         &Style::night(),
         &Synthetic::new(),
+    );
+}
+
+#[test]
+fn route_lines() {
+    // Two lines crossing the synthetic tile: Fastest purple 5 px (rising)
+    // and Eco green 8 px (falling, drawn last, so on top).
+    let cam = Synthetic::camera();
+    let o = tile_origin(SYNTH_TILE);
+    let s = tile_size(SYNTH_TILE.z);
+    let at = |fx: f64, fy: f64| WorldPoint {
+        x: o.x + s * fx,
+        y: o.y + s * fy,
+    };
+    let lines = vec![
+        OverlayLine {
+            points: vec![at(0.1, 0.9), at(0.4, 0.5), at(0.6, 0.6), at(0.9, 0.15)],
+            color: Rgba([0x8B, 0x5C, 0xF6, 0xFF]),
+            width_px: 5.0,
+        },
+        OverlayLine {
+            points: vec![at(0.1, 0.15), at(0.5, 0.45), at(0.9, 0.85)],
+            color: Rgba([0x1F, 0xA4, 0x63, 0xFF]),
+            width_px: 8.0,
+        },
+    ];
+    check_with(
+        "route_lines.png",
+        &cam,
+        &Style::day(),
+        &Synthetic::new(),
+        lines,
     );
 }
 

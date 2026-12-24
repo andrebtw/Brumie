@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Turns decoded MVT tiles into triangle meshes with lyon.
 
+use brumie_core::geo::WorldPoint;
 use brumie_core::mvt::{Feature, Geometry, Layer, Tile, decode_geometry};
-use brumie_core::style::{Paint, Style};
+use brumie_core::style::{Paint, Rgba, Style};
+use brumie_core::view::Camera;
 use core::ops::Range;
 use lyon_tessellation::geom::point;
 use lyon_tessellation::path::Path;
@@ -242,6 +244,123 @@ fn tessellate_budgeted(
         vertices: buf.vertices,
         indices: buf.indices,
         draws,
+    }
+}
+
+/// Most points kept across all overlay lines in one frame.
+pub const MAX_OVERLAY_POINTS: usize = 65_536;
+
+/// Most vertices lyon may emit for the overlay lines of one frame: 16 per
+/// point leaves room for round joins of the widest lines.
+pub const OVERLAY_VERTEX_BUDGET: usize = MAX_OVERLAY_POINTS * 16;
+
+/// Overlay points closer than this to the previous kept point are dropped.
+const OVERLAY_MIN_STEP_PX: f32 = 1.0;
+
+/// Screen coordinates are clamped to this magnitude, so far off-screen
+/// points cannot overflow the tessellator.
+const OVERLAY_COORD_LIMIT: f32 = 1.0e5;
+
+/// Widest overlay line, in pixels.
+const OVERLAY_MAX_WIDTH_PX: f32 = 256.0;
+
+/// A polyline drawn above the map (for example a route), in world
+/// coordinates. Tessellated in screen space every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayLine {
+    pub points: Vec<WorldPoint>,
+    pub color: Rgba,
+    pub width_px: f32,
+}
+
+/// Projects each line to screen pixels, dropping points closer than 1 px to
+/// the previous kept point and non-finite points, and stopping once
+/// [`MAX_OVERLAY_POINTS`] points are kept in total. Lines with fewer than two
+/// kept points are empty.
+fn overlay_screen_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<[f32; 2]>> {
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut pts: Vec<[f32; 2]> = Vec::new();
+        for &w in &line.points {
+            if total >= MAX_OVERLAY_POINTS {
+                break;
+            }
+            let [x, y] = camera.world_to_screen(w);
+            if !(x.is_finite() && y.is_finite()) {
+                continue;
+            }
+            let q = [
+                x.clamp(-OVERLAY_COORD_LIMIT, OVERLAY_COORD_LIMIT),
+                y.clamp(-OVERLAY_COORD_LIMIT, OVERLAY_COORD_LIMIT),
+            ];
+            if let Some(last) = pts.last() {
+                let (dx, dy) = (q[0] - last[0], q[1] - last[1]);
+                if dx * dx + dy * dy < OVERLAY_MIN_STEP_PX * OVERLAY_MIN_STEP_PX {
+                    continue;
+                }
+            }
+            pts.push(q);
+            total += 1;
+        }
+        if pts.len() < 2 {
+            pts.clear();
+        }
+        out.push(pts);
+    }
+    out
+}
+
+/// Tessellates overlay lines into one mesh in screen pixels (origin top
+/// left), in the order given, with round joins and caps. At most
+/// [`MAX_OVERLAY_POINTS`] points and [`OVERLAY_VERTEX_BUDGET`] vertices are
+/// used; `draws` is empty.
+pub fn tessellate_overlay(lines: &[OverlayLine], camera: &Camera) -> TileMesh {
+    let screen = overlay_screen_points(lines, camera);
+    let mut buf: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+    let mut budget = Budget {
+        vertices: OVERLAY_VERTEX_BUDGET,
+        work: u64::MAX,
+    };
+    let mut stroke = StrokeTessellator::new();
+    for (line, pts) in lines.iter().zip(&screen) {
+        if pts.is_empty() || budget.spent() {
+            continue;
+        }
+        let width = line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX);
+        if !(width.is_finite() && width > 0.0) {
+            continue;
+        }
+        let mut b = Path::builder();
+        add_polyline(&mut b, pts, false);
+        let path = b.build();
+        let opts = StrokeOptions::tolerance(TOLERANCE_PX)
+            .with_line_width(width)
+            .with_line_join(LineJoin::Round)
+            .with_line_cap(LineCap::Round);
+        let (v0, i0) = (buf.vertices.len(), buf.indices.len());
+        let c = line.color.0;
+        let ok = catch_unwind(AssertUnwindSafe(|| {
+            let mut out = Budgeted {
+                inner: BuffersBuilder::new(&mut buf, |v: StrokeVertex| vertex(v.position(), c)),
+                budget: &mut budget,
+                cost: 1,
+            };
+            stroke.tessellate_path(&path, &opts, &mut out).is_ok()
+        }))
+        .unwrap_or_else(|_| {
+            stroke = StrokeTessellator::new();
+            false
+        });
+        if !ok {
+            buf.vertices.truncate(v0);
+            buf.indices.truncate(i0);
+        }
+    }
+    TileMesh {
+        vertices: buf.vertices,
+        indices: buf.indices,
+        draws: Vec::new(),
     }
 }
 
@@ -734,5 +853,66 @@ mod tests {
             "{}",
             half_width(&over)
         );
+    }
+
+    #[test]
+    fn overlay_points_capped() {
+        use brumie_core::view::Camera;
+        let camera = Camera {
+            center: WorldPoint { x: 0.5, y: 0.5 },
+            zoom: 12.0,
+            width: 256,
+            height: 256,
+        };
+        // 200 000 points 2 px apart in a zigzag: none is dropped as too close.
+        let step =
+            2.0 * (camera.screen_to_world([1.0, 0.0]).x - camera.screen_to_world([0.0, 0.0]).x);
+        let points: Vec<WorldPoint> = (0..200_000)
+            .map(|i| WorldPoint {
+                x: 0.5 + f64::from(i % 2) * step,
+                y: 0.5 + f64::from(i) * step,
+            })
+            .collect();
+        let lines = vec![OverlayLine {
+            points,
+            color: Rgba([139, 92, 246, 255]),
+            width_px: 8.0,
+        }];
+        let kept: usize = overlay_screen_points(&lines, &camera)
+            .iter()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(kept, MAX_OVERLAY_POINTS);
+        let mesh = tessellate_overlay(&lines, &camera);
+        assert!(!mesh.indices.is_empty());
+        assert!(mesh.vertices.len() <= OVERLAY_VERTEX_BUDGET);
+    }
+
+    #[test]
+    fn overlay_drops_close_points_and_degenerate_lines() {
+        let camera = Camera {
+            center: WorldPoint { x: 0.5, y: 0.5 },
+            zoom: 12.0,
+            width: 256,
+            height: 256,
+        };
+        let px = (camera.screen_to_world([1.0, 0.0]).x - camera.screen_to_world([0.0, 0.0]).x);
+        let p = |x: f64| WorldPoint {
+            x: 0.5 + x * px,
+            y: 0.5,
+        };
+        let line = |points| OverlayLine {
+            points,
+            color: Rgba([0, 0, 0, 255]),
+            width_px: 4.0,
+        };
+        let lines = [
+            line(vec![p(0.0), p(0.4), p(0.9), p(1.0), p(5.0)]),
+            line(vec![p(0.0), p(0.5)]),
+            line(vec![p(f64::NAN), p(1.0)]),
+        ];
+        let s = overlay_screen_points(&lines, &camera);
+        assert_eq!(s[0].len(), 3);
+        assert!(s[1].is_empty() && s[2].is_empty());
     }
 }
