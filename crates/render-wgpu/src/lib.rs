@@ -6,7 +6,9 @@ pub mod cache;
 pub mod tessellate;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
-pub use tessellate::{DrawRange, MESH_EXTENT, TileMesh, Vertex, tessellate_tile};
+pub use tessellate::{
+    DrawRange, MESH_EXTENT, TILE_VERTEX_BUDGET, TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_tile,
+};
 
 use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
 use brumie_core::mvt;
@@ -45,6 +47,15 @@ fn style_zoom(zoom: f64) -> u8 {
     } else {
         zoom.clamp(0.0, MAX_CAMERA_ZOOM).floor() as u8
     }
+}
+
+/// Whether a mesh's vertex and index buffers each fit in `max_buffer_size`
+/// bytes.
+fn fits_in_buffers(vertices: usize, indices: usize, max_buffer_size: u64) -> bool {
+    let bytes = |n: usize, size: usize| (n as u64).checked_mul(size as u64);
+    let v = bytes(vertices, core::mem::size_of::<Vertex>());
+    let i = bytes(indices, core::mem::size_of::<u32>());
+    matches!((v, i), (Some(v), Some(i)) if v <= max_buffer_size && i <= max_buffer_size)
 }
 
 #[repr(C)]
@@ -232,6 +243,17 @@ impl MapRenderer {
         if mesh.indices.is_empty() {
             return None;
         }
+        // The tessellation budget keeps meshes far below these limits, but an
+        // over-limit buffer would raise a wgpu validation error, which panics
+        // by default: skip the tile instead.
+        let index_count = u32::try_from(mesh.indices.len()).ok()?;
+        if !fits_in_buffers(
+            mesh.vertices.len(),
+            mesh.indices.len(),
+            device.limits().max_buffer_size,
+        ) {
+            return None;
+        }
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("brumie tile vertices"),
             contents: bytemuck::cast_slice(&mesh.vertices),
@@ -245,7 +267,7 @@ impl MapRenderer {
         Some(GpuTile {
             vertices,
             indices,
-            index_count: mesh.indices.len() as u32,
+            index_count,
         })
     }
 
@@ -541,6 +563,22 @@ mod tests {
         assert_eq!(g.update(&Style::night()), 1);
         assert_eq!(g.update(&Style::night()), 1);
         assert_eq!(g.update(&day), 2);
+    }
+
+    #[test]
+    fn buffers_over_the_device_limit_are_refused() {
+        let max = 256 << 20;
+        let v = core::mem::size_of::<Vertex>();
+        assert!(fits_in_buffers(max as usize / v, max as usize / 4, max));
+        assert!(!fits_in_buffers(max as usize / v + 1, 6, max));
+        assert!(!fits_in_buffers(3, max as usize / 4 + 1, max));
+        assert!(!fits_in_buffers(usize::MAX, 6, u64::MAX));
+        // A full vertex budget fits wgpu's default limit with room to spare.
+        assert!(fits_in_buffers(
+            tessellate::TILE_VERTEX_BUDGET,
+            6 * tessellate::TILE_VERTEX_BUDGET,
+            max
+        ));
     }
 
     #[test]
