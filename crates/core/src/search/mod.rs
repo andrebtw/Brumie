@@ -21,7 +21,16 @@
 //! * Category ids ([`Category::id`]) are stored in packs and never change.
 
 mod category;
+mod format;
 mod text;
+#[cfg(feature = "write")]
+mod write;
 
 pub use category::{CATEGORIES, Category, category, is_category_word};
+pub use format::{
+    DictIter, Entry, EntryKind, HouseNumber, HouseNumbers, Postings, PostingsIter, SearchError,
+    SearchIndex, format_house, parse_suffix,
+};
 pub use text::{MAX_TOKEN_BYTES, expand, fold_into, is_stop_word, tokenize};
+#[cfg(feature = "write")]
+pub use write::{BuildEntry, IndexBuilder};
