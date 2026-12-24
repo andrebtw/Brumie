@@ -9,8 +9,8 @@ use std::time::Instant;
 use brumie_core::geo::LonLat;
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::routing::{
-    Graph, RoadClass, RouteError, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
-    route_choices, snap, snap_origin,
+    Graph, RoadClass, RouteError, RouteOptions, RouteRequest, RouteType, RoutingSection,
+    SearchScratch, route, route_choices, snap, snap_origin,
 };
 
 fn root(rel: &str) -> PathBuf {
@@ -46,7 +46,7 @@ fn puy_de_dome_corner_to_corner() {
                 origin: LonLat { lon: n.0, lat: n.1 },
                 destination: LonLat { lon: s.0, lat: s.1 },
                 route_type: RouteType::Fastest,
-                tolls_allowed: true,
+                options: RouteOptions::ALLOW_ALL,
             };
             if route(&section, &req, &mut scratch).is_ok() {
                 println!("candidate pair nw#{i} se#{j} routes");
@@ -73,7 +73,7 @@ fn puy_de_dome_corner_to_corner() {
             origin: o,
             destination: d,
             route_type: t,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         let start = Instant::now();
         let r = route(&section, &req, &mut scratch).expect("route");
@@ -86,7 +86,8 @@ fn puy_de_dome_corner_to_corner() {
         );
     }
     let start = Instant::now();
-    let cards = route_choices(&section, o, d, true, &mut scratch).expect("route choices");
+    let cards = route_choices(&section, o, d, RouteOptions::ALLOW_ALL, &mut scratch)
+        .expect("route choices");
     println!(
         "route_choices: {:?}, {} cards",
         start.elapsed(),
@@ -109,7 +110,7 @@ fn puy_de_dome_corner_to_corner() {
         origin: o,
         destination: d,
         route_type: RouteType::Fastest,
-        tolls_allowed: true,
+        options: RouteOptions::ALLOW_ALL,
     };
     let start = Instant::now();
     let r = route(&section, &req, &mut scratch).expect("city route");
@@ -123,7 +124,8 @@ fn puy_de_dome_corner_to_corner() {
         r.length_m / 1000.0
     );
     let start = Instant::now();
-    let cards = route_choices(&section, o, d, true, &mut scratch).expect("city choices");
+    let cards =
+        route_choices(&section, o, d, RouteOptions::ALLOW_ALL, &mut scratch).expect("city choices");
     println!(
         "city route_choices: {:?}, {} cards",
         start.elapsed(),
@@ -145,7 +147,7 @@ fn puy_de_dome_corner_to_corner() {
                 origin: o,
                 destination: dest,
                 route_type: RouteType::Fastest,
-                tolls_allowed: true,
+                options: RouteOptions::ALLOW_ALL,
             };
             let t = Instant::now();
             match route(&section, &req, &mut scratch) {
@@ -189,7 +191,7 @@ fn puy_de_dome_corner_to_corner() {
                     origin: o,
                     destination: dest,
                     route_type: t,
-                    tolls_allowed: true,
+                    options: RouteOptions::ALLOW_ALL,
                 };
                 let start = Instant::now();
                 let r = route(&section, &req, &mut scratch);
@@ -206,7 +208,8 @@ fn puy_de_dome_corner_to_corner() {
                 );
             }
             let start = Instant::now();
-            let cards = route_choices(&section, o, dest, true, &mut scratch).map(|c| c.len());
+            let cards = route_choices(&section, o, dest, RouteOptions::ALLOW_ALL, &mut scratch)
+                .map(|c| c.len());
             println!(
                 "motorway dest #{found} route_choices: {cards:?} cards in {:?}",
                 start.elapsed()

@@ -3,7 +3,8 @@
 
 use brumie_core::geo::LonLat;
 use brumie_core::routing::{
-    ManeuverKind, RouteError, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
+    ManeuverKind, RouteError, RouteOptions, RouteRequest, RouteType, RoutingSection, SearchScratch,
+    route,
 };
 use brumie_packer::osm::graph::{MIN_COMPONENT_EDGES, build};
 use brumie_packer::osm::{OsmData, OsmNode, OsmRestriction, OsmWay, RestrictionKind};
@@ -93,7 +94,7 @@ fn streets(bytes: &[u8], from: LonLat, to: LonLat) -> Vec<(ManeuverKind, String)
         origin: from,
         destination: to,
         route_type: RouteType::Fastest,
-        tolls_allowed: true,
+        options: RouteOptions::ALLOW_ALL,
     };
     let r = route(&section, &req, &mut SearchScratch::new()).expect("route found");
     r.maneuvers
@@ -176,7 +177,7 @@ fn a_small_island_is_not_routable() {
         },
         destination: pos(7, 7),
         route_type: RouteType::Fastest,
-        tolls_allowed: true,
+        options: RouteOptions::ALLOW_ALL,
     };
     // The origin is on the island's road (well within 500 m of it): had the
     // island been kept, snapping would have found it.

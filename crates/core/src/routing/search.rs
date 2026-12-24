@@ -594,6 +594,7 @@ fn segments<'a>(info: &EdgeInfo<'a>) -> impl Iterator<Item = (LonLat, LonLat)> +
 mod tests {
     use super::*;
     use crate::geo::LonLat;
+    use crate::routing::RouteOptions;
     use crate::routing::testgraph::{TestGraph, offset};
     use crate::routing::{
         Costing, Graph, GraphId, Oneway, PathLocation, RoadClass, RouteType, RoutingSection,
@@ -646,7 +647,7 @@ mod tests {
     }
 
     fn fastest() -> Costing {
-        Costing::new(RouteType::Fastest, true)
+        Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL)
     }
 
     #[test]
@@ -690,7 +691,7 @@ mod tests {
         );
         assert!(!s.retried());
 
-        let shortest = Costing::new(RouteType::Shortest, true);
+        let shortest = Costing::new(RouteType::Shortest, RouteOptions::ALLOW_ALL);
         let p = find_path(&mut g, &origin, &dest, &shortest, &mut s).unwrap();
         // North to row 1, four blocks east, south to the end: 920 m.
         assert_eq!(p.edges.len(), 6);
@@ -919,7 +920,7 @@ mod tests {
 
     #[test]
     fn no_tolls_avoids_toll_bridge() {
-        let no_tolls = Costing::new(RouteType::NoTolls, true);
+        let no_tolls = Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL);
         assert_eq!(toll_route(&toll_bridge(true), &fastest()), Ok((3, true)));
         assert_eq!(toll_route(&toll_bridge(true), &no_tolls), Ok((5, false)));
         assert_eq!(
@@ -1291,7 +1292,7 @@ mod tests {
             }
             let mut s = SearchScratch::new();
             for t in [RouteType::Fastest, RouteType::Shortest, RouteType::Simplest] {
-                let c = Costing::new(t, true);
+                let c = Costing::new(t, RouteOptions::ALLOW_ALL);
                 searched += 1;
                 match find_path(&mut g, &[o, ids.origin], &[d], &c, &mut s) {
                     Ok(p) => {

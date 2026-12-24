@@ -141,20 +141,43 @@ pub fn fuel_penalty_l(turn: Turn, signals: bool) -> f32 {
     if signals { t + SIGNAL_PENALTY_L } else { t }
 }
 
+/// The route choice screen's toggles, applied to every route type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteOptions {
+    /// The toll toggle. `NoTolls` forbids tolls whatever it says.
+    pub tolls_allowed: bool,
+    /// The highway toggle: motorways and their links. `NoHighways` forbids
+    /// them whatever it says.
+    pub highways_allowed: bool,
+}
+
+impl RouteOptions {
+    pub const ALLOW_ALL: RouteOptions = RouteOptions {
+        tolls_allowed: true,
+        highways_allowed: true,
+    };
+}
+
+impl Default for RouteOptions {
+    fn default() -> Self {
+        Self::ALLOW_ALL
+    }
+}
+
 /// Edge filter and cost function for one route type.
 #[derive(Clone, Copy, Debug)]
 pub struct Costing {
     route_type: RouteType,
     tolls_allowed: bool,
+    highways_allowed: bool,
 }
 
 impl Costing {
-    /// `tolls_allowed` is the toll toggle. `NoTolls` forbids tolls whatever it
-    /// says.
-    pub fn new(t: RouteType, tolls_allowed: bool) -> Self {
+    pub fn new(t: RouteType, options: RouteOptions) -> Self {
         Costing {
             route_type: t,
-            tolls_allowed: tolls_allowed && t != RouteType::NoTolls,
+            tolls_allowed: options.tolls_allowed && t != RouteType::NoTolls,
+            highways_allowed: options.highways_allowed && t != RouteType::NoHighways,
         }
     }
 
@@ -167,7 +190,7 @@ impl Costing {
         if e.toll && !self.tolls_allowed {
             return false;
         }
-        !(self.route_type == RouteType::NoHighways && e.class == RoadClass::Motorway)
+        self.highways_allowed || e.class != RoadClass::Motorway
     }
 
     /// Cost of driving the edge. Unit depends on the route type.
@@ -245,13 +268,13 @@ mod tests {
 
     #[test]
     fn snap_penalty_scale() {
-        let fastest = Costing::new(RouteType::Fastest, true);
+        let fastest = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
         // About 2 s per metre: 30 m is about a minute.
         assert!((fastest.snap_penalty(30.0) - 58.15).abs() < 0.1);
-        let shortest = Costing::new(RouteType::Shortest, true);
+        let shortest = Costing::new(RouteType::Shortest, RouteOptions::ALLOW_ALL);
         assert_eq!(shortest.snap_penalty(30.0), 2100.0);
         for t in RouteType::ALL {
-            let c = Costing::new(t, true);
+            let c = Costing::new(t, RouteOptions::ALLOW_ALL);
             assert!(c.snap_penalty(10.0) > 0.0, "{t:?}");
             for bad in [0.0, -5.0, f32::NAN, f32::INFINITY] {
                 assert_eq!(c.snap_penalty(bad), 0.0, "{t:?} {bad}");
@@ -294,8 +317,16 @@ mod tests {
     #[test]
     fn heuristic_is_admissible() {
         for t in RouteType::ALL {
-            for tolls in [false, true] {
-                let c = Costing::new(t, tolls);
+            for (tolls_allowed, highways_allowed) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let c = Costing::new(
+                    t,
+                    RouteOptions {
+                        tolls_allowed,
+                        highways_allowed,
+                    },
+                );
                 for class in CLASSES {
                     for speed in 5..=130u8 {
                         for len in [1.0f32, 37.5, 1000.0, 25_000.0] {
@@ -324,7 +355,7 @@ mod tests {
             Turn::UTurn,
         ];
         for t in RouteType::ALL {
-            let c = Costing::new(t, true);
+            let c = Costing::new(t, RouteOptions::ALLOW_ALL);
             for turn in turns {
                 for signals in [false, true] {
                     for round in [false, true] {
@@ -335,27 +366,52 @@ mod tests {
         }
     }
 
+    const TOLLS_OFF: RouteOptions = RouteOptions {
+        tolls_allowed: false,
+        highways_allowed: true,
+    };
+
     #[test]
     fn no_tolls_forbids_toll_edges() {
         let mut e = edge(RoadClass::Motorway, 130, 100.0);
         e.toll = true;
-        assert!(!Costing::new(RouteType::NoTolls, true).allowed(&e));
-        assert!(!Costing::new(RouteType::NoTolls, false).allowed(&e));
+        assert!(!Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL).allowed(&e));
+        assert!(!Costing::new(RouteType::NoTolls, TOLLS_OFF).allowed(&e));
         e.toll = false;
-        assert!(Costing::new(RouteType::NoTolls, true).allowed(&e));
+        assert!(Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL).allowed(&e));
     }
 
     #[test]
     fn fastest_forbids_tolls_when_toggle_off() {
         let mut e = edge(RoadClass::Motorway, 130, 100.0);
         e.toll = true;
-        assert!(Costing::new(RouteType::Fastest, true).allowed(&e));
-        assert!(!Costing::new(RouteType::Fastest, false).allowed(&e));
+        assert!(Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL).allowed(&e));
+        assert!(!Costing::new(RouteType::Fastest, TOLLS_OFF).allowed(&e));
+    }
+
+    #[test]
+    fn highways_off_forbids_motorways_for_every_type() {
+        let off = RouteOptions {
+            tolls_allowed: true,
+            highways_allowed: false,
+        };
+        let m = edge(RoadClass::Motorway, 130, 100.0);
+        let mut link = m;
+        link.link = true;
+        let trunk = edge(RoadClass::Trunk, 110, 100.0);
+        for t in RouteType::ALL {
+            let c = Costing::new(t, off);
+            assert!(!c.allowed(&m), "{t:?}");
+            assert!(!c.allowed(&link), "{t:?}");
+            assert!(c.allowed(&trunk), "{t:?}");
+        }
+        assert!(Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL).allowed(&m));
+        assert!(!Costing::new(RouteType::NoHighways, RouteOptions::ALLOW_ALL).allowed(&m));
     }
 
     #[test]
     fn no_highways_forbids_motorway_and_links_allows_trunk() {
-        let c = Costing::new(RouteType::NoHighways, true);
+        let c = Costing::new(RouteType::NoHighways, RouteOptions::ALLOW_ALL);
         let m = edge(RoadClass::Motorway, 130, 100.0);
         let mut link = m;
         link.link = true;
@@ -382,7 +438,7 @@ mod tests {
         assert_eq!(time_penalty_s(Turn::SharpLeft, false), 12.0);
         assert_eq!(time_penalty_s(Turn::UTurn, false), 30.0);
         assert_eq!(time_penalty_s(Turn::Straight, true), 10.0);
-        let f = Costing::new(RouteType::Fastest, true);
+        let f = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
         assert!(
             f.transition_cost(Turn::Left, false, false)
                 > f.transition_cost(Turn::Right, false, false)
@@ -413,7 +469,7 @@ mod tests {
 
     #[test]
     fn eco_prefers_moderate_speed() {
-        let c = Costing::new(RouteType::Eco, true);
+        let c = Costing::new(RouteType::Eco, RouteOptions::ALLOW_ALL);
         let cost = |s| c.edge_cost(&edge(RoadClass::Primary, s, 1000.0));
         assert!(cost(70) < cost(130));
         assert!(cost(70) < cost(30));
@@ -426,7 +482,7 @@ mod tests {
         assert!(fuel_l(&e) > 0.0);
         assert_eq!(fuel_penalty_l(Turn::Right, true), 0.03);
         assert_eq!(fuel_penalty_l(Turn::SlightRight, false), 0.0);
-        let s = Costing::new(RouteType::Shortest, true);
+        let s = Costing::new(RouteType::Shortest, RouteOptions::ALLOW_ALL);
         assert_eq!(s.edge_cost(&e), 1000.0);
         assert_eq!(s.transition_cost(Turn::Left, true, true), 0.0);
         assert!(s.transition_cost(Turn::UTurn, false, false) > 0.0);
@@ -434,7 +490,7 @@ mod tests {
 
     #[test]
     fn fastest_cost_matches_duration_measures() {
-        let c = Costing::new(RouteType::Fastest, true);
+        let c = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
         let e = edge(RoadClass::Primary, 50, 500.0);
         assert_eq!(c.edge_cost(&e), travel_time_s(&e));
         assert_eq!(
@@ -445,7 +501,7 @@ mod tests {
 
     #[test]
     fn simplest_penalises_turns_signals_roundabouts() {
-        let c = Costing::new(RouteType::Simplest, true);
+        let c = Costing::new(RouteType::Simplest, RouteOptions::ALLOW_ALL);
         assert_eq!(c.transition_cost(Turn::Straight, false, false), 0.0);
         assert_eq!(c.transition_cost(Turn::SlightRight, false, false), 60.0);
         assert_eq!(c.transition_cost(Turn::Straight, true, false), 15.0);

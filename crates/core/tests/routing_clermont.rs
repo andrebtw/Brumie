@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use brumie_core::geo::LonLat;
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::routing::{
-    RouteError, RouteRequest, RouteType, RoutingSection, SearchScratch, route, route_choices,
+    RouteError, RouteOptions, RouteRequest, RouteType, RoutingSection, SearchScratch, route,
+    route_choices,
 };
 
 const JAUDE: LonLat = LonLat {
@@ -47,7 +48,7 @@ fn jaude_to_station() {
             origin: JAUDE,
             destination: STATION,
             route_type: RouteType::Fastest,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         let r = route(section, &req, &mut SearchScratch::new()).expect("route found");
         assert!(
@@ -66,8 +67,14 @@ fn jaude_to_station() {
 #[test]
 fn all_types_route() {
     with_section(|section| {
-        let cards = route_choices(section, JAUDE, STATION, true, &mut SearchScratch::new())
-            .expect("route choices");
+        let cards = route_choices(
+            section,
+            JAUDE,
+            STATION,
+            RouteOptions::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("route choices");
         assert!(!cards.is_empty());
         for t in RouteType::ALL {
             assert!(
@@ -100,7 +107,7 @@ fn far_point_errors() {
             },
             destination: STATION,
             route_type: RouteType::Fastest,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         let r = route(section, &req, &mut SearchScratch::new());
         assert_eq!(r.err(), Some(RouteError::NoRoadNearOrigin));

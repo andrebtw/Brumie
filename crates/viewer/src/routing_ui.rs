@@ -7,7 +7,7 @@
 
 use brumie_core::geo::{LonLat, WorldPoint, project, unproject};
 use brumie_core::routing::{
-    RouteCard, RouteError, RouteType, RoutingSource, SearchScratch, route_choices,
+    RouteCard, RouteError, RouteOptions, RouteType, RoutingSource, SearchScratch, route_choices,
 };
 use brumie_core::style::route_color;
 use brumie_render_wgpu::OverlayLine;
@@ -133,7 +133,11 @@ impl RouteUi {
     /// Computes the choices for the current toll setting and saves them.
     fn compute(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
         let t0 = Instant::now();
-        let result = route_choices(src, from, to, self.tolls_allowed, &mut self.scratch);
+        let options = RouteOptions {
+            tolls_allowed: self.tolls_allowed,
+            highways_allowed: true,
+        };
+        let result = route_choices(src, from, to, options, &mut self.scratch);
         eprintln!(
             "route choices: {} searches in {} ms",
             RouteType::ALL.len(),

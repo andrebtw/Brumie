@@ -46,7 +46,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::costing::{Costing, RouteType, Turn, classify_turn};
+use super::costing::{Costing, RouteOptions, RouteType, Turn, classify_turn};
 use super::search::{first_bearing, last_bearing};
 use super::source::Graph;
 use super::tile::{EdgeInfo, EdgeRec, GraphId, LaneDir, RoadClass};
@@ -184,7 +184,7 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
     }
 
     // Other allowed options, with their first bearing when known.
-    let car = Costing::new(RouteType::Fastest, true);
+    let car = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
     // (first bearing when known, is a link)
     let mut others: Vec<(Option<f32>, bool)> = Vec::with_capacity(outs.len());
     for (k, &o) in outs.iter().enumerate() {
@@ -269,7 +269,7 @@ fn keep_side(
 /// included (see the module docs), and the path index of the exit road (of
 /// the last ring edge when the path ends on the roundabout).
 fn roundabout_exit(g: &mut Graph, edges: &[PathEdge], first: usize) -> (u8, usize) {
-    let car = Costing::new(RouteType::Fastest, true);
+    let car = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
     let mut count: u8 = 0;
     let mut street = first;
     for j in first..edges.len() {

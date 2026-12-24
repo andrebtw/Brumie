@@ -38,7 +38,8 @@ mod tile;
 mod write;
 
 pub use costing::{
-    Costing, RouteType, Turn, classify_turn, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s,
+    Costing, RouteOptions, RouteType, Turn, classify_turn, fuel_l, fuel_penalty_l, time_penalty_s,
+    travel_time_s,
 };
 #[cfg(feature = "write")]
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};

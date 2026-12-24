@@ -5,7 +5,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::costing::{Costing, RouteType, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s};
+use super::costing::{
+    Costing, RouteOptions, RouteType, fuel_l, fuel_penalty_l, time_penalty_s, travel_time_s,
+};
 use super::maneuver::{Maneuver, ManeuverKind, PathEdge, at_node, lanes_for};
 use super::search::{Path, RouteError, SearchScratch, find_path, frac, haversine_m};
 use super::snap::{Nearby, nearby};
@@ -18,7 +20,7 @@ pub struct RouteRequest {
     pub origin: LonLat,
     pub destination: LonLat,
     pub route_type: RouteType,
-    pub tolls_allowed: bool,
+    pub options: RouteOptions,
 }
 
 /// Speed limit from a shape index on, until the next span. One span per change.
@@ -65,7 +67,7 @@ pub fn route(
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
     let (o, d) = snap_ends(&mut g, req.origin, req.destination)?;
-    route_snapped(&mut g, &o, &d, req.route_type, req.tolls_allowed, scratch)
+    route_snapped(&mut g, &o, &d, req.route_type, req.options, scratch)
 }
 
 fn snap_ends(
@@ -89,10 +91,10 @@ fn route_snapped(
     origin: &Nearby,
     dest: &Nearby,
     t: RouteType,
-    tolls_allowed: bool,
+    options: RouteOptions,
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
-    let costing = Costing::new(t, tolls_allowed);
+    let costing = Costing::new(t, options);
     let o = origin.origin(g, &costing);
     let d = dest.destination(g, &costing);
     if o.is_empty() || d.is_empty() {
@@ -102,16 +104,16 @@ fn route_snapped(
     assemble(g, &path, t)
 }
 
-/// Routes of all six types for the toll setting (No tolls always forbids
-/// tolls). Types that give the same edge sequence share one card; cards come
-/// in the order their first type has in [`RouteType::ALL`], and so do the
-/// types on a card. A type that finds no route is left out; the error (the
+/// Routes of all six types with the toggles in `options` (No tolls always
+/// forbids tolls, No highways always forbids motorways). Types that give the
+/// same edge sequence share one card; cards come in the order their first
+/// type has in [`RouteType::ALL`], and so do the types on a card. A type that finds no route is left out; the error (the
 /// first type's) only comes back when every type fails.
 pub fn route_choices(
     src: &dyn RoutingSource,
     origin: LonLat,
     destination: LonLat,
-    tolls_allowed: bool,
+    options: RouteOptions,
     scratch: &mut SearchScratch,
 ) -> Result<Vec<RouteCard>, RouteError> {
     let mut g = Graph::new(src);
@@ -119,7 +121,7 @@ pub fn route_choices(
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
     for t in RouteType::ALL {
-        match route_snapped(&mut g, &o, &d, t, tolls_allowed, scratch) {
+        match route_snapped(&mut g, &o, &d, t, options, scratch) {
             Ok(r) => match cards.iter_mut().find(|c| c.route.edges == r.edges) {
                 Some(c) => c.types.push(t),
                 None => cards.push(RouteCard {
@@ -340,7 +342,7 @@ mod tests {
             origin,
             destination,
             route_type: RouteType::Fastest,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         }
     }
 
@@ -425,7 +427,7 @@ mod tests {
             Err(RouteError::NoRoadNearDestination)
         );
         assert_eq!(
-            route_choices(&sec, near, far, true, &mut s),
+            route_choices(&sec, near, far, RouteOptions::ALLOW_ALL, &mut s),
             Err(RouteError::NoRoadNearDestination)
         );
     }
@@ -733,7 +735,9 @@ mod tests {
     }
 
     /// Origin road, a fast toll road, a slow free detour and an exit road.
-    fn toll_graph() -> Vec<u8> {
+    /// Origin road, a fast 110 km/h shortcut of `class` (a toll road when
+    /// `toll`), a slow free detour and an exit road.
+    fn shortcut_graph(class: RoadClass, toll: bool) -> Vec<u8> {
         let mut t = TestGraph::new();
         let o = t.node_at(at(0.0, 0.0));
         let a = t.node_at(at(200.0, 0.0));
@@ -742,9 +746,9 @@ mod tests {
         let c = t.node_at(at(200.0, 400.0));
         let d = t.node_at(at(2200.0, 400.0));
         t.way(o, a);
-        let toll = t.way_class(a, b, RoadClass::Primary);
-        t.edge_mut(toll).toll = true;
-        t.edge_mut(toll).speed_kmh = [110, 110];
+        let fast = t.way_class(a, b, class);
+        t.edge_mut(fast).toll = toll;
+        t.edge_mut(fast).speed_kmh = [110, 110];
         t.way(a, c);
         t.way(c, d);
         t.way(d, b);
@@ -752,9 +756,29 @@ mod tests {
         t.build()
     }
 
-    fn choices(bytes: &[u8], o: LonLat, d: LonLat, tolls_allowed: bool) -> Vec<RouteCard> {
+    /// The shortcut is a primary toll road.
+    fn toll_graph() -> Vec<u8> {
+        shortcut_graph(RoadClass::Primary, true)
+    }
+
+    /// The shortcut is a free motorway.
+    fn motorway_graph() -> Vec<u8> {
+        shortcut_graph(RoadClass::Motorway, false)
+    }
+
+    const TOLLS_OFF: RouteOptions = RouteOptions {
+        tolls_allowed: false,
+        highways_allowed: true,
+    };
+    const HIGHWAYS_OFF: RouteOptions = RouteOptions {
+        tolls_allowed: true,
+        highways_allowed: false,
+    };
+    const ALL: RouteOptions = RouteOptions::ALLOW_ALL;
+
+    fn choices(bytes: &[u8], o: LonLat, d: LonLat, options: RouteOptions) -> Vec<RouteCard> {
         let sec = RoutingSection::open(bytes).unwrap();
-        route_choices(&sec, o, d, tolls_allowed, &mut SearchScratch::new()).expect("choices")
+        route_choices(&sec, o, d, options, &mut SearchScratch::new()).expect("choices")
     }
 
     #[test]
@@ -765,7 +789,7 @@ mod tests {
         let c = t.node_at(at(600.0, 0.0));
         t.way(a, b);
         t.way(b, c);
-        let cards = choices(&t.build(), at(100.0, 5.0), at(500.0, 5.0), true);
+        let cards = choices(&t.build(), at(100.0, 5.0), at(500.0, 5.0), ALL);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].types, RouteType::ALL);
         assert_eq!(cards[0].route.route_type, RouteType::Fastest);
@@ -773,7 +797,7 @@ mod tests {
 
     #[test]
     fn tolls_on_keeps_toll_route() {
-        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), true);
+        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), ALL);
         assert_eq!(cards.len(), 2);
         assert!(cards[0].types.contains(&RouteType::Fastest));
         assert!(cards[0].route.uses_tolls);
@@ -783,11 +807,43 @@ mod tests {
 
     #[test]
     fn tolls_off_recomputes_every_type() {
-        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), false);
+        let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), TOLLS_OFF);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].types, RouteType::ALL);
         assert!(!cards[0].route.uses_tolls);
         assert_eq!(cards[0].route.route_type, RouteType::Fastest);
+    }
+
+    #[test]
+    fn highways_on_keeps_motorway_route() {
+        let cards = choices(&motorway_graph(), at(100.0, 5.0), at(2300.0, 5.0), ALL);
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0].types.contains(&RouteType::Fastest));
+        assert!(cards[0].types.contains(&RouteType::NoTolls));
+        assert!(cards[0].route.uses_motorway);
+        assert_eq!(cards[1].types, [RouteType::NoHighways]);
+        assert!(!cards[1].route.uses_motorway);
+    }
+
+    #[test]
+    fn highways_off_recomputes_every_type() {
+        let cards = choices(
+            &motorway_graph(),
+            at(100.0, 5.0),
+            at(2300.0, 5.0),
+            HIGHWAYS_OFF,
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].types, RouteType::ALL);
+        assert!(!cards[0].route.uses_motorway);
+        // The toll setting does not touch a free motorway.
+        let cards = choices(
+            &motorway_graph(),
+            at(100.0, 5.0),
+            at(2300.0, 5.0),
+            TOLLS_OFF,
+        );
+        assert_eq!(cards.len(), 2);
     }
 
     #[test]
@@ -799,7 +855,7 @@ mod tests {
         let e = t.way_class(a, b, RoadClass::Primary);
         t.edge_mut(e).toll = true;
         let bytes = t.build();
-        let cards = choices(&bytes, at(100.0, 5.0), at(500.0, 5.0), true);
+        let cards = choices(&bytes, at(100.0, 5.0), at(500.0, 5.0), ALL);
         assert_eq!(cards.len(), 1);
         assert!(!cards[0].types.contains(&RouteType::NoTolls));
         assert_eq!(cards[0].types.len(), 5);
@@ -810,7 +866,7 @@ mod tests {
                 &sec,
                 at(100.0, 5.0),
                 at(500.0, 5.0),
-                false,
+                TOLLS_OFF,
                 &mut SearchScratch::new()
             ),
             Err(RouteError::NoRoute)
@@ -851,7 +907,7 @@ mod tests {
             (grid(), at(0.0, 140.0), at(800.0, 140.0)),
             (grid(), at(380.0, 610.0), at(5.0, 50.0)),
         ] {
-            let cards = choices(&bytes, o, d, true);
+            let cards = choices(&bytes, o, d, ALL);
             let fastest = cards
                 .iter()
                 .find(|c| c.types.contains(&RouteType::Fastest))
@@ -865,7 +921,7 @@ mod tests {
             }
         }
         // The grid has more than one choice.
-        assert!(choices(&grid(), at(0.0, 140.0), at(800.0, 140.0), true).len() > 1);
+        assert!(choices(&grid(), at(0.0, 140.0), at(800.0, 140.0), ALL).len() > 1);
     }
 
     /// A residential street along y = 0 (x from -1000 to 3000 m, 200 m
@@ -886,7 +942,7 @@ mod tests {
             origin: o,
             destination: d,
             route_type: t,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         route(&sec, &req, &mut SearchScratch::new())
     }
@@ -969,7 +1025,7 @@ mod tests {
             origin: at(-500.0, 5.0),
             destination: at(6000.0, 10.0),
             route_type,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         // A scratch with room for nothing: any search would hit its limit.
         let mut none = SearchScratch::with_cap(0);
@@ -984,7 +1040,7 @@ mod tests {
         );
         // Same with the toll toggle off.
         let mut off = req(RouteType::Fastest);
-        off.tolls_allowed = false;
+        off.options.tolls_allowed = false;
         assert_eq!(route(&sec, &off, &mut none), Err(RouteError::NoRoute));
     }
 
@@ -1098,7 +1154,7 @@ mod tests {
         let d = crate::routing::snap(&mut g, at(300.0, 5.0))
             .unwrap()
             .candidates;
-        let costing = Costing::new(RouteType::Fastest, true);
+        let costing = Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL);
         let mut s = SearchScratch::new();
         let plain = find_path(&mut g, &o, &d, &costing, &mut s).unwrap();
         let penalised: Vec<PathLocation> = d
@@ -1147,7 +1203,7 @@ mod tests {
             origin: at(0.0, 5.0),
             destination: at(-500.0, 195.0),
             route_type: RouteType::NoHighways,
-            tolls_allowed: true,
+            options: RouteOptions::ALLOW_ALL,
         };
         let mut none = SearchScratch::with_cap(0);
         assert_eq!(route(&sec, &req, &mut none), Err(RouteError::NoRoute));
