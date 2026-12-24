@@ -26,6 +26,8 @@
 mod costing;
 #[cfg(feature = "write")]
 mod graph_builder;
+mod maneuver;
+mod route;
 mod search;
 mod snap;
 mod source;
@@ -40,6 +42,10 @@ pub use costing::{
 };
 #[cfg(feature = "write")]
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
+pub use maneuver::{Lane, Maneuver, ManeuverKind};
+pub use route::{
+    Route, RouteCard, RouteRequest, SpeedLimitSpan, route, route_choices, visible_cards,
+};
 pub use search::{MAX_LABELS, Path, RouteError, SearchScratch, find_path};
 pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap};
 pub use source::{Graph, ROUTING_TILE_CACHE, RoutingSource};

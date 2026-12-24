@@ -501,11 +501,11 @@ impl Expansion<'_> {
 }
 
 /// Clamps a fraction to `0..=1` (NaN becomes 0).
-fn frac(f: f32) -> f32 {
+pub(super) fn frac(f: f32) -> f32 {
     if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) }
 }
 
-fn haversine_m(a: LonLat, b: LonLat) -> f64 {
+pub(super) fn haversine_m(a: LonLat, b: LonLat) -> f64 {
     let (la, lb) = (a.lat.to_radians(), b.lat.to_radians());
     let dlat = lb - la;
     let dlon = (b.lon - a.lon).to_radians();
@@ -522,13 +522,13 @@ fn bearing(a: LonLat, b: LonLat) -> f32 {
     libm::atan2(dx, dy).to_degrees() as f32
 }
 
-fn first_bearing(info: &EdgeInfo) -> Option<f32> {
+pub(super) fn first_bearing(info: &EdgeInfo) -> Option<f32> {
     let mut it = info.shape();
     let (a, b) = (it.next()?, it.next()?);
     Some(bearing(a, b))
 }
 
-fn last_bearing(info: &EdgeInfo) -> Option<f32> {
+pub(super) fn last_bearing(info: &EdgeInfo) -> Option<f32> {
     let mut prev = None;
     let mut last = None;
     for p in info.shape() {
