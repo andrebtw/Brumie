@@ -44,3 +44,10 @@ path = "fuzz_targets/pack_resigned.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "routing_tile"
+path = "fuzz_targets/routing_tile.rs"
+test = false
+doc = false
+bench = false
