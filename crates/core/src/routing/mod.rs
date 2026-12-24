@@ -26,6 +26,7 @@
 mod costing;
 #[cfg(feature = "write")]
 mod graph_builder;
+mod search;
 mod snap;
 mod source;
 #[cfg(feature = "test-util")]
@@ -39,6 +40,7 @@ pub use costing::{
 };
 #[cfg(feature = "write")]
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
+pub use search::{MAX_LABELS, Path, RouteError, SearchScratch, find_path};
 pub use snap::{PathLocation, SNAP_RADIUS_M, SnapResult, snap};
 pub use source::{Graph, ROUTING_TILE_CACHE, RoutingSource};
 pub use tile::*;
