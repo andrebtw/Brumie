@@ -167,6 +167,8 @@ cargo ndk -t arm64-v8a clippy -p brumie-ffi -- -D warnings
   `alloc`).
 - Every dependency must have a GPLv3-compatible license (MIT, Apache-2.0,
   BSD, MPL-2.0, LGPL-3.0, GPL-3.0). Never GPLv2-only or proprietary code.
+  Exception (owner's decision): JUnit 4 (EPL-1.0) is allowed on test
+  classpaths only, never in anything shipped.
 - Every new core feature gets a test that runs on desktop. Renderer changes are
   checked against reference images.
 - Keep memory use in core predictable: no unbounded allocations in the render

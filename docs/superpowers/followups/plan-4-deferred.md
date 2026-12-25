@@ -206,13 +206,11 @@ cost if each turns out wrong.
   `rejects_tampered` and the MapView tests, so the plain workspace suite
   runs it. Only `opens_fixture_with_dev_key` and
   `rejects_dev_key_without_feature` depend on the feature. Cost: none.
-- R-E: **owner to confirm.** junit 4.13.2 (EPL-1.0, not GPL-compatible)
+- R-E: **accepted by the owner (2026-12-25), for testing only.** junit 4.13.2 (EPL-1.0, not GPL-compatible)
   comes both through androidx.test and as a direct
   `testImplementation(libs.junit)` (Task 7, the JVM unit tests). It is on
   the test classpaths only and is never in the app APK or shipped by
-  F-Droid. Accepted as test-only tooling.
-  Cost: the owner may want the license rule worded "shipped dependencies",
-  or a junit-free test runner.
+  F-Droid. The license rule in CLAUDE.md now states this exception.
 - R-F: Task 7 theme = Material 3 baseline light/dark schemes, dark
   background #111418, no dynamic color. Cost: colors are retuned in 7.4
   anyway.

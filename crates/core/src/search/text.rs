@@ -190,13 +190,13 @@ mod tests {
 
     #[test]
     fn long_token_truncated() {
-        let word: String = core::iter::repeat('é').take(100).collect();
+        let word: String = "é".repeat(100);
         let t = toks(&word);
         assert_eq!(t.len(), 1);
         assert!(t[0].len() <= MAX_TOKEN_BYTES);
         // Multibyte char at the cut: 'œ' folds to "oe", use a char that stays 2 bytes.
         let word: String = core::iter::once('a')
-            .chain(core::iter::repeat('ж').take(100))
+            .chain(core::iter::repeat_n('ж', 100))
             .collect();
         let t = toks(&word);
         assert_eq!(t.len(), 1);
