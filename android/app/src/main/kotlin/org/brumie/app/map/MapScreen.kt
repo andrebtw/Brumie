@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.map
 
+import android.app.Activity
 import android.view.SurfaceView
+import android.view.ViewConfiguration
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -21,14 +25,27 @@ object MapDebug {
     var current: MapView? = null
 }
 
-/** The map of [handle], drawn by wgpu on a [SurfaceView]. Compose content can sit on top. */
+/**
+ * The map of [handle], drawn by wgpu on a [SurfaceView], with its gestures.
+ *
+ * [overlays] is drawn on top of the gesture layer, so its controls stay tappable: the map only
+ * gets the touches nothing above it takes. It receives the frame stats overlay (debug builds;
+ * draws nothing in release builds) to place where it fits.
+ */
 @Composable
-fun MapScreen(handle: PackHandle, modifier: Modifier = Modifier) {
+fun MapScreen(
+    handle: PackHandle,
+    modifier: Modifier = Modifier,
+    overlays: @Composable (frameStats: @Composable (Modifier) -> Unit) -> Unit = {},
+) {
     key(handle) {
         val context = LocalContext.current
         val dark = isSystemInDarkTheme()
         val map = remember { MapView(handle, context.resources.displayMetrics.density, dark) }
-        val renderThread = remember { RenderThread(map) }
+        val renderThread = remember {
+            RenderThread(map, (context as? Activity)?.let { RefreshRate.highest(it) } ?: 0f)
+        }
+        val doubleTapSlop = remember { ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat() }
         DisposableEffect(Unit) {
             if (BuildConfig.DEBUG) MapDebug.current = map
             onDispose {
@@ -37,10 +54,15 @@ fun MapScreen(handle: PackHandle, modifier: Modifier = Modifier) {
             }
         }
         LaunchedEffect(dark) { renderThread.setDark(dark) }
-        AndroidView(
-            factory = { ctx -> SurfaceView(ctx).apply { holder.addCallback(renderThread) } },
-            modifier = modifier,
-            onRelease = { view -> view.holder.removeCallback(renderThread) },
-        )
+        Box(modifier) {
+            // The surface fills the box (no fixed size), so its px are the gesture layer's px.
+            AndroidView(
+                factory = { ctx -> SurfaceView(ctx).apply { holder.addCallback(renderThread) } },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { view -> view.holder.removeCallback(renderThread) },
+            )
+            Box(Modifier.matchParentSize().mapGestures(map, renderThread, doubleTapSlop))
+            overlays { m -> FrameStatsOverlay(map, m) }
+        }
     }
 }

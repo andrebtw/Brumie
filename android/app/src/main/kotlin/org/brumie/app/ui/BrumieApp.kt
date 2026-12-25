@@ -9,8 +9,10 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
@@ -109,7 +111,10 @@ fun BrumieApp() {
     }
 }
 
-/** The map, full screen, under the status chip (top-left) and the attribution (bottom-right). */
+/**
+ * The map, full screen, under the status chip (top-left), the frame stats (debug builds,
+ * top-right under the chip) and the attribution (bottom-right).
+ */
 @Composable
 private fun MapWithOverlays(
     handle: PackHandle,
@@ -118,9 +123,8 @@ private fun MapWithOverlays(
     onChange: () -> Unit,
 ) {
     val info = remember(handle) { handle.info() }
-    Box(Modifier.fillMaxSize()) {
-        MapScreen(handle, Modifier.fillMaxSize())
-        MapOverlays(info, error, onDismissError, onChange)
+    MapScreen(handle, Modifier.fillMaxSize()) { frameStats ->
+        MapOverlays(info, error, onDismissError, onChange, frameStats)
     }
 }
 
@@ -130,12 +134,15 @@ private fun MapOverlays(
     @StringRes error: Int?,
     onDismissError: () -> Unit,
     onChange: () -> Unit,
+    frameStats: @Composable (Modifier) -> Unit,
 ) {
     Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Box(Modifier.align(Alignment.TopStart).padding(8.dp)) {
-            Column {
-                PackStatusChip(info)
+        Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)) {
+            PackStatusChip(info)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onChange) { Text(stringResource(R.string.pack_change)) }
+                Spacer(Modifier.weight(1f))
+                frameStats(Modifier)
             }
         }
         if (error != null) {

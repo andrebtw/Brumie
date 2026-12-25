@@ -18,8 +18,10 @@ import org.brumie.ffi.MapView
  * Frames come from this thread's [Choreographer], and only when needed: a frame callback is
  * posted when one was requested and none is pending yet, and re-posted only while
  * `renderFrame` says another frame is needed. A still map posts nothing.
+ *
+ * @param frameRate the refresh rate (Hz) asked for the surface when it is created, 0 for none.
  */
-class RenderThread(private val map: MapView) : SurfaceHolder.Callback {
+class RenderThread(private val map: MapView, private val frameRate: Float = 0f) : SurfaceHolder.Callback {
     private val thread = HandlerThread("brumie-render").apply { start() }
     private val handler = Handler(thread.looper)
 
@@ -56,6 +58,7 @@ class RenderThread(private val map: MapView) : SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        RefreshRate.applyTo(holder.surface, frameRate)
         val id = NativeWindows.acquire(holder.surface)
         val frame = holder.surfaceFrame
         val (width, height) = frame.width() to frame.height()

@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The map view: camera, motion and the wgpu surface the map is drawn on.
 //!
-//! Threading: every method may be called from any thread (UniFFI), so the
-//! state sits behind one mutex. The app calls the GPU methods
-//! (`attach_surface`, `resize`, `detach_surface`, `render_frame`) from its
-//! render thread only, so all wgpu work happens there.
+//! Threading: every method may be called from any thread (UniFFI). The app
+//! calls the GPU methods (`attach_surface`, `resize`, `detach_surface`,
+//! `render_frame`) from its render thread only, so all wgpu work happens
+//! there. Three mutexes, never nested:
+//! - `inner`, the render lock: camera, motion and GPU state. `render_frame`
+//!   holds it while `get_current_texture` waits for vsync.
+//! - `input`: gestures queued by the UI thread (see [`PendingInput`]).
+//! - `stats`: frame timing for the debug overlay.
+//!
+//! The gesture methods (`pan`, `zoom_by`, `animate_zoom_by`, `fling`,
+//! `stop_motion`) and `frame_stats` take only `input` or `stats`, never the
+//! render lock, and neither of those is ever held across a GPU call: the UI
+//! thread never waits for a frame.
 //!
 //! The device is created on the first attach and kept; the surface is
 //! recreated on every attach and dropped on detach, before the native window
@@ -14,11 +23,13 @@
 //! leaves this module.
 
 use crate::pack::PackHandle;
+use crate::stats::{FrameStats, FrameTimer};
 use brumie_core::style::Style;
 use brumie_core::view::{Camera, Motion};
 use brumie_render_wgpu::MapRenderer;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// Uncached tiles prepared per frame; the rest wait for the next frames.
 /// Preparing a tile (decode, tessellate, upload) is the costly part of a
@@ -66,6 +77,111 @@ type PlatformWindow = std::convert::Infallible;
 pub struct MapView {
     pack: Arc<PackHandle>,
     inner: Mutex<Inner>,
+    input: Mutex<PendingInput>,
+    stats: Mutex<FrameTimer>,
+}
+
+/// Gestures received since the last frame, applied at the start of the next
+/// `render_frame`. Fixed size: any number of gestures fold into it.
+///
+/// Ordering rules:
+/// - Pans and pinches compose, in arrival order, into one screen-space
+///   transform `p -> scale * p + shift` (the map content's motion), applied
+///   to the camera exactly as the calls in sequence would have been.
+/// - Then the motion request, if any. Only the last one counts: a fling or
+///   an animated zoom replaces the running motion (as in `Motion`), a stop
+///   cancels it, and each replaces an earlier queued request, so a stop
+///   cancels a fling or zoom queued before it.
+/// - A pan or pinch after a queued fling turns it into a stop: a finger is
+///   on the map again, so the fling (and any running motion) ends.
+///
+/// The transform is applied before the motion request, so a fling or zoom
+/// queued with the last moves of a drag starts from where the drag left the
+/// camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingInput {
+    /// Product of the pinch factors.
+    scale: f64,
+    /// Content shift in px, after scaling.
+    shift: [f64; 2],
+    /// The last pinch's anchor: the scale is applied about it, so the zoom
+    /// limits clamp around the fingers.
+    anchor: [f32; 2],
+    motion: Option<MotionRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MotionRequest {
+    Stop,
+    Fling([f32; 2]),
+    AnimateZoom { factor: f64, anchor: [f32; 2] },
+}
+
+impl PendingInput {
+    const NONE: PendingInput = PendingInput {
+        scale: 1.0,
+        shift: [0.0, 0.0],
+        anchor: [0.0, 0.0],
+        motion: None,
+    };
+
+    fn pan(&mut self, dx: f32, dy: f32) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        self.shift[0] += f64::from(dx);
+        self.shift[1] += f64::from(dy);
+        self.finger_moved();
+    }
+
+    fn zoom(&mut self, factor: f64, anchor: [f32; 2]) {
+        let next = self.scale * factor;
+        if !(factor.is_finite() && factor > 0.0 && next.is_finite() && next > 0.0)
+            || !(anchor[0].is_finite() && anchor[1].is_finite())
+        {
+            return;
+        }
+        // a + f * (p' - a) with p' = scale * p + shift.
+        let (ax, ay) = (f64::from(anchor[0]), f64::from(anchor[1]));
+        self.scale = next;
+        self.shift = [
+            factor * self.shift[0] + ax * (1.0 - factor),
+            factor * self.shift[1] + ay * (1.0 - factor),
+        ];
+        self.anchor = anchor;
+        self.finger_moved();
+    }
+
+    fn finger_moved(&mut self) {
+        if matches!(self.motion, Some(MotionRequest::Fling(_))) {
+            self.motion = Some(MotionRequest::Stop);
+        }
+    }
+
+    /// Applies the transform to `camera`, then the motion request to
+    /// `motion`.
+    fn apply(&self, camera: &mut Camera, motion: &mut Motion) {
+        let [mut dx, mut dy] = self.shift;
+        if self.scale != 1.0 {
+            // zoom_at(scale, a) moves p to a + scale * (p - a); what is left
+            // of the shift after that is a plain pan.
+            let (ax, ay) = (f64::from(self.anchor[0]), f64::from(self.anchor[1]));
+            camera.zoom_at(self.scale, self.anchor);
+            dx -= ax * (1.0 - self.scale);
+            dy -= ay * (1.0 - self.scale);
+        }
+        if dx != 0.0 || dy != 0.0 {
+            camera.pan_pixels(dx as f32, dy as f32);
+        }
+        match self.motion {
+            None => {}
+            Some(MotionRequest::Stop) => motion.stop(),
+            Some(MotionRequest::Fling(v)) => motion.fling(v),
+            Some(MotionRequest::AnimateZoom { factor, anchor }) => {
+                motion.zoom_by(camera, factor, anchor)
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -78,7 +194,6 @@ struct Inner {
     /// creation, after an attach and after an idle frame, so the next frame
     /// steps the motion by 0 instead of by the idle gap.
     previous_frame_nanos: Option<i64>,
-    frames_rendered: u64,
     failed_acquires: u32,
     // Field order is drop order: the surface goes before the device.
     surface: Option<AttachedSurface>,
@@ -134,6 +249,16 @@ impl MapView {
         // A panic while drawing leaves the state usable: recover it.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The gesture queue. Never held across a GPU call or with `inner`.
+    fn input(&self) -> MutexGuard<'_, PendingInput> {
+        self.input.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The frame timer. Never held across a GPU call or with `inner`.
+    fn timer(&self) -> MutexGuard<'_, FrameTimer> {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[uniffi::export]
@@ -159,12 +284,13 @@ impl MapView {
                 day: Style::day(),
                 night: Style::night(),
                 previous_frame_nanos: None,
-                frames_rendered: 0,
                 failed_acquires: 0,
                 surface: None,
                 gpu: None,
                 instance: None,
             }),
+            input: Mutex::new(PendingInput::NONE),
+            stats: Mutex::new(FrameTimer::new()),
         })
     }
 
@@ -201,31 +327,92 @@ impl MapView {
         self.lock().dark = dark;
     }
 
-    /// Steps the motion to `frame_time_nanos` (Choreographer frame time) and
-    /// draws a frame if a surface is attached. Returns true while another
-    /// frame is needed: a motion is running or tiles are still pending.
-    /// Without a surface nothing is drawn and no tile can be pending.
+    /// Applies the gestures queued since the last frame, steps the motion to
+    /// `frame_time_nanos` (Choreographer frame time) and draws a frame if a
+    /// surface is attached. Returns true while another frame is needed: a
+    /// motion is running or tiles are still pending. Without a surface
+    /// nothing is drawn and no tile can be pending.
+    ///
+    /// A drawn frame is recorded in the frame stats: the interval since the
+    /// previous drawn frame and the wall time spent in this call (which
+    /// includes any wait for a free surface texture).
     pub fn render_frame(&self, frame_time_nanos: i64) -> bool {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        let dt = inner.previous_frame_nanos.map_or(0.0, |previous| {
-            frame_time_nanos.saturating_sub(previous) as f64 / 1e9
-        });
-        // `Motion::step` clamps dt (negative counts as 0, long gaps are cut).
-        inner.motion.step(&mut inner.camera, dt);
-        let more = match inner.draw(self.pack.loaded()) {
-            Drawn::Frame { pending } => {
-                inner.failed_acquires = 0;
-                pending > 0
-            }
-            Drawn::Retry => {
-                inner.failed_acquires += 1;
-                inner.failed_acquires <= MAX_ACQUIRE_RETRIES
-            }
-            Drawn::Nothing => false,
-        } || inner.motion.is_active();
-        inner.previous_frame_nanos = more.then_some(frame_time_nanos);
+        let started = Instant::now();
+        // Taken and released before the render lock: the UI thread can queue
+        // the next gestures while this frame draws.
+        let input = core::mem::replace(&mut *self.input(), PendingInput::NONE);
+        let (drawn, more) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            input.apply(&mut inner.camera, &mut inner.motion);
+            let dt = inner.previous_frame_nanos.map_or(0.0, |previous| {
+                frame_time_nanos.saturating_sub(previous) as f64 / 1e9
+            });
+            // `Motion::step` clamps dt (negative counts as 0, long gaps are cut).
+            inner.motion.step(&mut inner.camera, dt);
+            let drawn = inner.draw(self.pack.loaded());
+            let more = match drawn {
+                Drawn::Frame { pending } => {
+                    inner.failed_acquires = 0;
+                    pending > 0
+                }
+                Drawn::Retry => {
+                    inner.failed_acquires += 1;
+                    inner.failed_acquires <= MAX_ACQUIRE_RETRIES
+                }
+                Drawn::Nothing => false,
+            } || inner.motion.is_active();
+            inner.previous_frame_nanos = more.then_some(frame_time_nanos);
+            (drawn, more)
+        };
+        if let Drawn::Frame { .. } = drawn {
+            let render_ms = started.elapsed().as_secs_f32() * 1000.0;
+            self.timer().record(frame_time_nanos, render_ms);
+        }
         more
+    }
+
+    /// Moves the map content by (`dx`, `dy`) screen px, as a finger drag.
+    /// Queued for the next frame; never waits for the render thread.
+    pub fn pan(&self, dx: f32, dy: f32) {
+        self.input().pan(dx, dy);
+    }
+
+    /// Pinch: scales the map by `factor` about the screen point (`x`, `y`)
+    /// at once (no animation). Queued for the next frame; never waits for
+    /// the render thread. A factor that is not finite and > 0 is ignored.
+    pub fn zoom_by(&self, factor: f32, x: f32, y: f32) {
+        self.input().zoom(f64::from(factor), [x, y]);
+    }
+
+    /// Double tap: animates a zoom by `factor` about (`x`, `y`), replacing
+    /// any running motion. Queued for the next frame.
+    pub fn animate_zoom_by(&self, factor: f32, x: f32, y: f32) {
+        self.input().motion = Some(MotionRequest::AnimateZoom {
+            factor: f64::from(factor),
+            anchor: [x, y],
+        });
+    }
+
+    /// Release after a drag: the content keeps moving with the finger's
+    /// velocity (`vx`, `vy`) in px/s and slows down. A slow release stops
+    /// any motion. Queued for the next frame.
+    pub fn fling(&self, vx: f32, vy: f32) {
+        self.input().motion = Some(MotionRequest::Fling([vx, vy]));
+    }
+
+    /// Finger down: stops a fling or zoom animation. Queued for the next
+    /// frame; cancels a fling or zoom queued before it.
+    pub fn stop_motion(&self) {
+        self.input().motion = Some(MotionRequest::Stop);
+    }
+
+    /// Frame timing for the debug overlay. Never waits for the render
+    /// thread, and reading it requests no frame.
+    pub fn frame_stats(&self) -> FrameStats {
+        // Copy under the lock, compute outside it.
+        let timer = *self.timer();
+        timer.stats()
     }
 
     /// The camera zoom, for tests. The center is never exposed.
@@ -233,9 +420,10 @@ impl MapView {
         self.lock().camera.zoom
     }
 
-    /// Frames drawn to a surface since creation.
+    /// Frames drawn to a surface since creation. Never waits for the
+    /// render thread.
     pub fn frames_rendered(&self) -> u64 {
-        self.lock().frames_rendered
+        self.timer().frames()
     }
 }
 
@@ -355,7 +543,6 @@ impl Inner {
             MAX_NEW_TILES_PER_FRAME,
         );
         gpu.queue.present(frame);
-        self.frames_rendered += 1;
         Drawn::Frame {
             pending: outcome.pending_tiles,
         }
@@ -467,5 +654,182 @@ mod tests {
         assert_eq!(m.frames_rendered(), 0);
         // Idle again: the next frame needs no other.
         assert!(!m.render_frame(t + 1_000_000_000));
+    }
+
+    #[test]
+    fn fling_requests_frames_until_idle() {
+        let m = map();
+        m.fling(2000.0, 0.0);
+        let mut t: i64 = 5_000_000_000;
+        let end = t + 3_000_000_000;
+        assert!(m.render_frame(t), "a fling needs frames");
+        let mut frames = 1;
+        while m.render_frame(t) {
+            t += 8_333_333;
+            frames += 1;
+            assert!(t < end, "the fling did not stop within 3 s");
+        }
+        assert!(frames > 10, "the fling stopped after {frames} frames");
+        assert_eq!(m.frames_rendered(), 0);
+        assert!(!m.render_frame(t + 8_333_333));
+    }
+
+    /// A map whose camera has a size (no surface sets one on the desktop).
+    fn sized_map() -> Arc<MapView> {
+        let m = map();
+        let mut inner = m.lock();
+        inner.camera.width = 400;
+        inner.camera.height = 300;
+        drop(inner);
+        m
+    }
+
+    fn camera(m: &MapView) -> Camera {
+        m.lock().camera
+    }
+
+    fn assert_close(a: Camera, b: Camera) {
+        assert!(
+            (a.zoom - b.zoom).abs() < 1e-9,
+            "zoom {} vs {}",
+            a.zoom,
+            b.zoom
+        );
+        assert!((a.center.x - b.center.x).abs() < 1e-12);
+        assert!((a.center.y - b.center.y).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pan_and_pinch_compose_like_sequential_calls() {
+        let m = sized_map();
+        let mut expected = camera(&m);
+        m.pan(10.0, 5.0);
+        m.zoom_by(2.0, 100.0, 50.0);
+        m.pan(-3.0, 4.0);
+        m.zoom_by(0.8, 30.0, 60.0);
+        m.pan(7.0, -2.0);
+        expected.pan_pixels(10.0, 5.0);
+        expected.zoom_at(2.0, [100.0, 50.0]);
+        expected.pan_pixels(-3.0, 4.0);
+        expected.zoom_at(f64::from(0.8f32), [30.0, 60.0]);
+        expected.pan_pixels(7.0, -2.0);
+        // Gestures alone need no further frame.
+        assert!(!m.render_frame(0));
+        assert_close(camera(&m), expected);
+        // The queue was drained: the next frame changes nothing.
+        assert!(!m.render_frame(8_333_333));
+        assert_close(camera(&m), expected);
+    }
+
+    #[test]
+    fn pinch_at_the_zoom_limit_does_not_drift() {
+        let m = sized_map();
+        m.lock().camera.zoom = brumie_core::view::MAX_CAMERA_ZOOM;
+        let before = camera(&m);
+        m.zoom_by(1.5, 120.0, 80.0);
+        m.zoom_by(1.5, 120.0, 80.0);
+        m.render_frame(0);
+        assert_close(camera(&m), before);
+    }
+
+    #[test]
+    fn ignores_non_finite_or_non_positive_input() {
+        let m = sized_map();
+        let before = camera(&m);
+        m.pan(f32::NAN, 1.0);
+        m.pan(1.0, f32::INFINITY);
+        m.zoom_by(0.0, 10.0, 10.0);
+        m.zoom_by(-2.0, 10.0, 10.0);
+        m.zoom_by(f32::INFINITY, 10.0, 10.0);
+        m.zoom_by(2.0, f32::NAN, 10.0);
+        m.animate_zoom_by(f32::NAN, 10.0, 10.0);
+        assert!(!m.render_frame(0));
+        assert_eq!(camera(&m), before);
+    }
+
+    #[test]
+    fn stop_cancels_a_queued_fling() {
+        let m = sized_map();
+        let before = camera(&m);
+        m.fling(2000.0, 0.0);
+        m.stop_motion();
+        assert!(!m.render_frame(0));
+        assert!(!m.render_frame(8_333_333));
+        assert_eq!(camera(&m), before);
+    }
+
+    #[test]
+    fn stop_ends_a_running_fling() {
+        let m = sized_map();
+        m.fling(2000.0, 0.0);
+        assert!(m.render_frame(0));
+        assert!(m.render_frame(8_333_333));
+        m.stop_motion();
+        assert!(!m.render_frame(16_666_667));
+    }
+
+    #[test]
+    fn pan_after_a_queued_fling_cancels_it() {
+        let m = sized_map();
+        // A fling already running, then a new fling and a pan in one frame.
+        m.fling(3000.0, 0.0);
+        assert!(m.render_frame(0));
+        m.fling(2000.0, 0.0);
+        m.pan(5.0, 0.0);
+        assert!(!m.render_frame(8_333_333), "the finger is down: no fling");
+        // Same for a pinch.
+        m.fling(2000.0, 0.0);
+        m.zoom_by(1.1, 10.0, 10.0);
+        assert!(!m.render_frame(16_666_667));
+    }
+
+    #[test]
+    fn fling_after_the_last_pan_keeps_flinging() {
+        let m = sized_map();
+        m.pan(5.0, 0.0);
+        m.fling(2000.0, 0.0);
+        assert!(m.render_frame(0));
+    }
+
+    #[test]
+    fn double_tap_animates_one_zoom_level() {
+        let m = sized_map();
+        let start = m.camera_zoom();
+        m.animate_zoom_by(2.0, 200.0, 150.0);
+        let mut t = 0;
+        while m.render_frame(t) {
+            t += 8_333_333;
+            assert!(t < 1_000_000_000, "the zoom animation never ends");
+        }
+        assert!((m.camera_zoom() - (start + 1.0)).abs() < 1e-6);
+    }
+
+    /// R-I: the UI thread never waits for the render lock, which
+    /// `render_frame` holds across the vsync wait.
+    #[test]
+    fn gestures_never_wait_for_the_render_lock() {
+        let m = sized_map();
+        let held = m.lock();
+        let (done, finished) = std::sync::mpsc::channel();
+        let ui = {
+            let m = Arc::clone(&m);
+            std::thread::spawn(move || {
+                m.stop_motion();
+                m.pan(1.0, 2.0);
+                m.zoom_by(1.2, 3.0, 4.0);
+                m.animate_zoom_by(2.0, 5.0, 6.0);
+                m.fling(100.0, 0.0);
+                let stats = m.frame_stats();
+                let frames = m.frames_rendered();
+                done.send((stats, frames)).unwrap();
+            })
+        };
+        let (stats, frames) = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a gesture method waited for the render lock");
+        drop(held);
+        ui.join().unwrap();
+        assert_eq!(stats.frames, 0);
+        assert_eq!(frames, 0);
     }
 }
