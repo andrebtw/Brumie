@@ -45,8 +45,17 @@ fuzz_target!(|data: &[u8]| {
         lon: 3.08,
         lat: 45.77,
     };
-    let own = String::from_utf8_lossy(&data[..data.len().min(12)]);
-    for q in ["a", "rue de la", "12 jaude", &own] {
+    // The input's tail (the head must hold the header) as a query of its own.
+    let own = String::from_utf8_lossy(&data[data.len().saturating_sub(24)..]);
+    for q in [
+        "a",
+        "rue de la",
+        "12 jaude",
+        // A separate suffix letter, and an 8+ letter word (distance 2).
+        "10 b rue jaude",
+        "boulengeire",
+        &own,
+    ] {
         let results = search(&ix, q, reference, &mut scratch, MAX_RESULTS);
         assert!(results.len() <= MAX_RESULTS);
     }
