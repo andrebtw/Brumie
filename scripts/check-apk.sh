@@ -10,12 +10,17 @@ bt="$(ls -d "$sdk"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1)"
 aapt2="${bt}aapt2"
 [ -x "$aapt2" ] || { echo "aapt2 not found under $sdk/build-tools" >&2; exit 2; }
 
-if bad="$("$aapt2" dump permissions "$apk" | grep -E 'android\.permission\.(INTERNET|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION)')"; then
+[ -f "$apk" ] || { echo "apk not found: $apk" >&2; exit 1; }
+
+perms="$("$aapt2" dump permissions "$apk")" || { echo "aapt2 failed to read $apk" >&2; exit 1; }
+manifest="$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")" || { echo "aapt2 failed to read manifest of $apk" >&2; exit 1; }
+
+if bad="$(grep -E 'android\.permission\.(INTERNET|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION)' <<<"$perms")"; then
     echo "forbidden permission in $apk:" >&2
     echo "$bad" >&2
     exit 1
 fi
-if bad="$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk" | grep 'com\.google\.android\.gms')"; then
+if bad="$(grep 'com\.google\.android\.gms' <<<"$manifest")"; then
     echo "Google Play Services reference in manifest of $apk:" >&2
     echo "$bad" >&2
     exit 1
