@@ -37,8 +37,8 @@ const NEAR_CELL_DEG: f64 = 0.02;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 /// An OSM object takes the commune of the nearest BAN row within this.
 const BAN_ROW_NEAR_M: f64 = 1_000.0;
-/// Cell size of the BAN row grid, in degrees.
-const ROW_CELL_DEG: f64 = 0.01;
+/// Cell size of the BAN row grid, in degrees (about 220 m by 150 m).
+const ROW_CELL_DEG: f64 = 0.002;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
 /// OSM `place` values that are communes.
@@ -459,17 +459,32 @@ impl<'a> Locator<'a> {
     }
 
     /// The commune of the BAN row nearest `p` within `max_m` (ties: the
-    /// lowest commune index).
+    /// lowest commune index). Scans rings of cells outward and stops once
+    /// no farther ring can hold a nearer row.
     fn nearest_row(&self, p: LonLat, max_m: f64) -> Option<usize> {
         let (kx, ky) = cell_reach(p, max_m, ROW_CELL_DEG);
+        let max_ring = kx.max(ky);
+        // A row in ring r + 1 is at least r whole cells away along one axis;
+        // a cell is narrowest along longitude (1° margin, as in cell_reach).
+        let lat_hi = (p.lat.abs() + 1.0).min(89.0).to_radians();
+        let cell_m = EARTH_RADIUS_M * ROW_CELL_DEG.to_radians() * lat_hi.cos();
         let (cx, cy) = row_cell(p);
         let mut best: Option<(f64, u32)> = None;
-        for x in cx - kx..=cx + kx {
-            for y in cy - ky..=cy + ky {
-                for &(q, ci) in self.rows.get(&(x, y)).into_iter().flatten() {
-                    let d = distance_m(p, q);
-                    if d <= max_m && best.is_none_or(|b| (d, ci) < b) {
-                        best = Some((d, ci));
+        for r in 0..=max_ring {
+            if best.is_some_and(|(d, _)| d <= f64::from(r - 1) * cell_m) {
+                break;
+            }
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let cell = (cx + dx, cy + dy);
+                    for &(q, ci) in self.rows.get(&cell).into_iter().flatten() {
+                        let d = distance_m(p, q);
+                        if d <= max_m && best.is_none_or(|b| (d, ci) < b) {
+                            best = Some((d, ci));
+                        }
                     }
                 }
             }
