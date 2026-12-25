@@ -5,10 +5,16 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -90,11 +96,12 @@ fun BrumieApp() {
 
     when (val s = state) {
         PackState.Loading -> Unit
-        // A failed attempt on top of a good pack still shows the map: the old pack stays loaded.
-        is PackState.Ready -> if (progress == null && error == null) {
-            MapPlaceholder(s.handle, onChange = pick)
+        // Checking a new file shows progress. A rejected file over a good pack keeps the map
+        // (the old pack stays in use) and shows the reason in a dismissible banner.
+        is PackState.Ready -> if (progress != null) {
+            PackScreen(progress, null, onPick = pick)
         } else {
-            PackScreen(progress, error, onPick = pick)
+            MapPlaceholder(s.handle, error, onDismissError = { error = null }, onChange = pick)
         }
         PackState.None -> PackScreen(progress, error, onPick = pick)
     }
@@ -102,13 +109,31 @@ fun BrumieApp() {
 
 /** Stand-in for the map until Task 8: status chip top-left, attribution bottom-right. */
 @Composable
-private fun MapPlaceholder(handle: PackHandle, onChange: () -> Unit) {
+private fun MapPlaceholder(
+    handle: PackHandle,
+    @StringRes error: Int?,
+    onDismissError: () -> Unit,
+    onChange: () -> Unit,
+) {
     val info = remember(handle) { handle.info() }
     Box(Modifier.fillMaxSize().safeDrawingPadding()) {
         Box(Modifier.align(Alignment.TopStart).padding(8.dp)) {
-            androidx.compose.foundation.layout.Column {
+            Column {
                 PackStatusChip(info)
                 TextButton(onClick = onChange) { Text(stringResource(R.string.pack_change)) }
+            }
+        }
+        if (error != null) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp, start = 16.dp, end = 16.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            ) {
+                Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(error), Modifier.weight(1f, fill = false))
+                    TextButton(onClick = onDismissError) { Text(stringResource(R.string.action_dismiss)) }
+                }
             }
         }
         Attribution(info.attribution, Modifier.align(Alignment.BottomEnd))

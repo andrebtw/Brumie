@@ -13,4 +13,5 @@
     <string name="err_untrusted">Rejected: signed with an unknown key.</string>
     <string name="err_tampered">Rejected: the file was modified or damaged.</string>
     <string name="err_corrupt">Rejected: the file is damaged.</string>
+    <string name="action_dismiss">Dismiss</string>
 </resources>
