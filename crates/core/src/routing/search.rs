@@ -20,7 +20,19 @@
 //! * **Moves.** From an edge into node `n`, every outgoing edge of `n` across
 //!   its level copies (transitions cost 0) is tried, unless the costing
 //!   forbids it, a restriction bit of the incoming edge forbids it, or it is
-//!   the opposing edge (a U-turn) while `n` has another usable edge.
+//!   the opposing edge (a U-turn) while `n` has another usable edge. A move
+//!   into a missing tile (its end node cannot be read: the pack ends there)
+//!   is not a usable edge for that rule, so the U-turn stays possible at a
+//!   pack border.
+//! * **Escaping a forbidden origin road.** An origin candidate on an edge the
+//!   costing forbids (the car is on a toll road with No tolls) seeds an
+//!   *escaping* label. From an escaping label, forbidden moves are allowed
+//!   and stay escaping; an allowed move gives a normal label; a normal label
+//!   never takes a forbidden edge. So a forbidden edge is only ever reached
+//!   by an escaping label and one label per edge still suffices. Forbidden
+//!   edges cost [`ESCAPE_COST_FACTOR`] times their cost, so the route leaves
+//!   the forbidden road at its first usable exit rather than following it
+//!   because it is fast. Destinations are only arrived at by allowed moves.
 //! * **Hierarchy limits.** Level 2 edges are expanded only when their start
 //!   node is within 5 km (straight line) of an origin or destination point
 //!   (measured to the disc holding that end's points, see `Disc`),
@@ -42,7 +54,7 @@ use core::cmp::Ordering;
 use super::costing::{Costing, Turn, classify_turn};
 use super::snap::PathLocation;
 use super::source::Graph;
-use super::tile::{EdgeInfo, GraphId};
+use super::tile::{EdgeInfo, EdgeRec, GraphId, NodeRec};
 use crate::geo::LonLat;
 
 /// Most labels (directed edges) one search may hold.
@@ -53,6 +65,10 @@ const LEVEL2_RADIUS_M: f64 = 5_000.0;
 const LEVEL1_RADIUS_M: f64 = 100_000.0;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 const NO_PRED: u32 = u32::MAX;
+/// Cost factor of a forbidden edge driven while escaping a forbidden origin
+/// road. Large enough that leaving at the first exit wins unless the free
+/// roads from it are about ten times slower than staying on.
+const ESCAPE_COST_FACTOR: f32 = 10.0;
 
 /// A route as directed edges. The first edge is driven from `start_fraction`,
 /// the last up to `end_fraction` (the same edge when the path has one edge).
@@ -81,6 +97,9 @@ struct Label {
     cost: f32,
     /// Seed labels only: where on the edge the route starts.
     start_fraction: f32,
+    /// On a forbidden edge, escaping a forbidden origin road (see the module
+    /// docs). Always `!costing.allowed(edge)`.
+    escaping: bool,
     settled: bool,
 }
 
@@ -192,12 +211,15 @@ impl SearchScratch {
     }
 
     /// Records `cost` for `edge` if it is new or cheaper, and queues it.
+    /// `escaping` is the same for every label of one edge (whether the
+    /// costing forbids it), so keying labels by edge stays sound.
     fn relax(
         &mut self,
         edge: GraphId,
         pred: u32,
         cost: f32,
         start_fraction: f32,
+        escaping: bool,
         prio: f32,
     ) -> Result<(), RouteError> {
         let idx = match self.index.get(&edge.to_u64()) {
@@ -211,6 +233,7 @@ impl SearchScratch {
                 l.cost = cost;
                 l.pred = pred;
                 l.start_fraction = start_fraction;
+                l.escaping = escaping;
                 i
             }
             None => {
@@ -223,6 +246,7 @@ impl SearchScratch {
                     pred,
                     cost,
                     start_fraction,
+                    escaping,
                     settled: false,
                 });
                 self.index.insert(edge.to_u64(), i);
@@ -299,7 +323,10 @@ enum Outcome {
 }
 
 /// Finds the cheapest path from any origin candidate to any destination
-/// candidate. Origin candidates whose tiles are missing are ignored.
+/// candidate. Origin candidates whose tiles are missing are ignored. An
+/// origin candidate on an edge `costing` forbids is escaped to the first
+/// allowed exit (see the module docs); destination candidates on forbidden
+/// edges are never arrived at.
 pub fn find_path(
     g: &mut Graph,
     origin: &[PathLocation],
@@ -355,14 +382,14 @@ fn search(
         let Some(rec) = g.edge(o.edge) else {
             continue;
         };
-        if !costing.allowed(&rec) {
-            continue;
-        }
+        // A forbidden origin edge starts an escaping label.
+        let escaping = !costing.allowed(&rec);
         let f = frac(o.fraction);
-        let ec = costing.edge_cost(&rec);
+        let ec = edge_cost(costing, &rec, escaping);
         for (di, d) in dest.iter().enumerate() {
             let fd = frac(d.fraction);
-            if d.edge == o.edge && fd >= f {
+            // Destinations are allowed-only: never arrive on a forbidden edge.
+            if d.edge == o.edge && fd >= f && !escaping {
                 let c = (fd - f) * ec + costing.snap_penalty(d.penalty_m);
                 s.push(Entry {
                     prio: c,
@@ -379,7 +406,7 @@ fn search(
         };
         let cost = (1.0 - f) * ec;
         let prio = cost + costing.heuristic(ends.to_dest(end.pos) as f32);
-        s.relax(o.edge, NO_PRED, cost, f, prio)?;
+        s.relax(o.edge, NO_PRED, cost, f, escaping, prio)?;
     }
 
     let mut pruned = false;
@@ -414,12 +441,13 @@ fn search(
                     continue; // stale entry
                 }
                 l.settled = true;
-                let (edge, cost) = (l.edge, l.cost);
+                let (edge, cost, escaping) = (l.edge, l.cost, l.escaping);
                 let ctx = Expansion {
                     ends,
                     dest,
                     costing,
                     limited,
+                    escaping,
                 };
                 ctx.expand(g, s, li, edge, cost, &mut pruned)?;
             }
@@ -433,10 +461,22 @@ struct Expansion<'a> {
     dest: &'a [PathLocation],
     costing: &'a Costing,
     limited: bool,
+    /// The label being expanded is escaping a forbidden origin road.
+    escaping: bool,
+}
+
+/// A move out of a node: the edge, its record, whether the costing allows
+/// it, and its end node (`None` when its tile is missing).
+struct Move {
+    id: GraphId,
+    rec: EdgeRec,
+    allowed: bool,
+    end: Option<NodeRec>,
 }
 
 impl Expansion<'_> {
-    /// Queues every allowed move from the end of `edge` (label `li`).
+    /// Queues every allowed move from the end of `edge` (label `li`). From an
+    /// escaping label, forbidden moves are allowed too and stay escaping.
     fn expand(
         &self,
         g: &mut Graph,
@@ -446,7 +486,7 @@ impl Expansion<'_> {
         cost: f32,
         pruned: &mut bool,
     ) -> Result<(), RouteError> {
-        let costing = self.costing;
+        let (costing, escaping) = (self.costing, self.escaping);
         let Some(rec) = g.edge(edge) else {
             return Ok(());
         };
@@ -466,17 +506,29 @@ impl Expansion<'_> {
             let Some(orec) = g.edge(o) else {
                 continue;
             };
-            if costing.allowed(&orec) {
-                moves.push((o, orec));
+            let allowed = costing.allowed(&orec);
+            if allowed || escaping {
+                moves.push(Move {
+                    id: o,
+                    rec: orec,
+                    allowed,
+                    end: g.node(orec.end),
+                });
             }
         }
-        let dead_end = moves.iter().all(|(o, _)| Some(*o) == uturn);
+        // A move into a missing tile cannot be followed: it does not stop
+        // the U-turn (the pack border case).
+        let dead_end = moves
+            .iter()
+            .filter(|m| m.end.is_some())
+            .all(|m| Some(m.id) == uturn);
         let near = if self.limited {
             self.ends.to_nearest_end(node.pos)
         } else {
             0.0
         };
-        for (o, orec) in moves {
+        for m in moves {
+            let (o, orec) = (m.id, m.rec);
             let is_uturn = Some(o) == uturn;
             if is_uturn && !dead_end {
                 continue;
@@ -492,10 +544,11 @@ impl Expansion<'_> {
             let entering_roundabout = orec.roundabout && !rec.roundabout;
             let base =
                 cost + costing.transition_cost(turn, node.traffic_signals, entering_roundabout);
-            let ec = costing.edge_cost(&orec);
+            let ec = edge_cost(costing, &orec, !m.allowed);
             let mut is_dest = false;
             for (di, d) in self.dest.iter().enumerate() {
-                if d.edge == o {
+                // Destinations are allowed-only.
+                if d.edge == o && m.allowed {
                     is_dest = true;
                     let c = base + frac(d.fraction) * ec + costing.snap_penalty(d.penalty_m);
                     if c.is_finite() {
@@ -521,7 +574,7 @@ impl Expansion<'_> {
                     continue;
                 }
             }
-            let Some(end) = g.node(orec.end) else {
+            let Some(end) = m.end else {
                 continue; // edge into a missing tile
             };
             let new_cost = base + ec;
@@ -529,10 +582,18 @@ impl Expansion<'_> {
                 continue;
             }
             let prio = new_cost + costing.heuristic(self.ends.to_dest(end.pos) as f32);
-            s.relax(o, li, new_cost, 0.0, prio)?;
+            s.relax(o, li, new_cost, 0.0, !m.allowed, prio)?;
         }
         Ok(())
     }
+}
+
+/// The search cost of driving `rec`: [`ESCAPE_COST_FACTOR`] times its cost
+/// when it is a forbidden edge driven while escaping. Never below the plain
+/// cost, so every priority stays a lower bound.
+fn edge_cost(costing: &Costing, rec: &EdgeRec, escaping: bool) -> f32 {
+    let c = costing.edge_cost(rec);
+    if escaping { c * ESCAPE_COST_FACTOR } else { c }
 }
 
 /// Clamps a fraction to `0..=1` (NaN becomes 0).
@@ -551,7 +612,7 @@ pub(super) fn haversine_m(a: LonLat, b: LonLat) -> f64 {
 
 /// Bearing from `a` to `b` in degrees clockwise from north (local flat
 /// approximation, fine for one shape segment).
-fn bearing(a: LonLat, b: LonLat) -> f32 {
+pub(super) fn bearing(a: LonLat, b: LonLat) -> f32 {
     let k = libm::cos(((a.lat + b.lat) / 2.0).to_radians());
     let (dx, dy) = ((b.lon - a.lon) * k, b.lat - a.lat);
     libm::atan2(dx, dy).to_degrees() as f32
@@ -594,7 +655,9 @@ fn point_at(info: &EdgeInfo, f: f32) -> Option<LonLat> {
     last.or_else(|| info.shape().next())
 }
 
-fn segments<'a>(info: &EdgeInfo<'a>) -> impl Iterator<Item = (LonLat, LonLat)> + use<'a> {
+pub(super) fn segments<'a>(
+    info: &EdgeInfo<'a>,
+) -> impl Iterator<Item = (LonLat, LonLat)> + use<'a> {
     let mut prev: Option<LonLat> = None;
     info.shape().filter_map(move |p| {
         let seg = prev.map(|q| (q, p));
@@ -1130,6 +1193,42 @@ mod tests {
         assert_eq!(hidden.edges.len(), 5);
         assert!(hidden.edges.iter().all(|e| e.tile != east_tile));
         assert_eq!(route(&build(false), true), Err(RouteError::NoRoute));
+    }
+
+    #[test]
+    fn uturn_allowed_at_pack_border() {
+        // Road A - B - C, C just east of a level-2 tile line, its tile
+        // missing (the pack ends there). B -> C cannot be followed, so B is
+        // a dead end for the search and the U-turn there must stay possible.
+        let border = LonLat {
+            lon: 2.25,
+            lat: 48.1,
+        };
+        let p = |e: f64| offset(border, e, 0.0);
+        let east_tile = tile_for(2, p(100.0));
+        assert_ne!(east_tile, tile_for(2, p(-100.0)));
+        let mut t = TestGraph::new();
+        let (na, nb, nc) = (
+            t.node_at(p(-500.0)),
+            t.node_at(p(-100.0)),
+            t.node_at(p(100.0)),
+        );
+        t.way(na, nb);
+        t.way(nb, nc);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let src = Hide {
+            inner: sec,
+            tile: east_tile,
+        };
+        let mut g = Graph::new(&src);
+        let ab = directed(&mut g, p(-500.0), p(-100.0));
+        let ba = directed(&mut g, p(-100.0), p(-500.0));
+        let origin = [loc(&mut g, p(-500.0), p(-100.0), 0.5)];
+        let dest = [loc(&mut g, p(-100.0), p(-500.0), 0.9)];
+        let mut s = SearchScratch::new();
+        let path = find_path(&mut g, &origin, &dest, &fastest(), &mut s);
+        assert_eq!(path.map(|p| p.edges), Ok(vec![ab, ba]));
     }
 
     #[test]

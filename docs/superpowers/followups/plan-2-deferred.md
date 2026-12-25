@@ -41,15 +41,6 @@ says when it starts to matter. Delete an entry when it is fixed.
 - **Search scratch keeps its capacity** after a big search (about
   130–150 MB at `MAX_LABELS`), also on the `SearchLimit` path. Shrink it
   after big searches. Tier 0 needs a much smaller label cap.
-- **U-turns refused at pack borders**: `dead_end` counts edges into
-  missing tiles.
-- **Rerouting from a forbidden origin road** (ruling R9): when the nearest
-  road to the origin is one the route type forbids (a toll road with No
-  tolls, a motorway with No highways), the origin may use an allowed road
-  within 40 m of it instead (a service road or street alongside);
-  otherwise the route fails at once with NoRoute. The search must be
-  allowed to leave the origin road to its first allowed exit.
-- `street` is empty on an unnamed link.
 
 ## Viewer
 

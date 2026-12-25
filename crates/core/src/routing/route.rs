@@ -10,7 +10,7 @@ use super::costing::{
 };
 use super::maneuver::{Maneuver, ManeuverKind, PathEdge, at_node, lanes_for};
 use super::search::{Path, RouteError, SearchScratch, find_path, frac, haversine_m};
-use super::snap::{Nearby, nearby};
+use super::snap::{Nearby, PathLocation, nearby};
 use super::source::{Graph, RoutingSource};
 use super::tile::{EdgeInfo, GraphId, RoadClass};
 use crate::geo::LonLat;
@@ -56,13 +56,15 @@ pub struct RouteCard {
 }
 
 /// Snaps both ends, searches with the request's costing and assembles the
-/// route. Rerouting calls this again from the current position.
+/// route. A reroute while driving uses [`reroute`] (it knows the heading).
 ///
 /// No road within [`SNAP_RADIUS_M`](super::snap::SNAP_RADIUS_M) of an end
 /// gives [`RouteError::NoRoadNearOrigin`] or
-/// [`RouteError::NoRoadNearDestination`]; roads near an end that the route
-/// type may not use (tolls for No tolls, motorways for No highways) give
-/// [`RouteError::NoRoute`] at once, without a search.
+/// [`RouteError::NoRoadNearDestination`]. Roads near the destination that
+/// the route type may not use (tolls for No tolls, motorways for No
+/// highways) give [`RouteError::NoRoute`] at once, without a search; an
+/// origin on such a road is left by its first allowed exit (see
+/// [`Nearby::origin`]).
 pub fn route(
     src: &dyn RoutingSource,
     req: &RouteRequest,
@@ -70,7 +72,58 @@ pub fn route(
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
     let (o, d) = snap_ends(&mut g, req.origin, req.destination)?;
-    route_snapped(&mut g, &o, &d, req.route_type, req.options, scratch)
+    route_snapped(&mut g, &o, None, &d, req.route_type, req.options, scratch)
+}
+
+/// Like [`route`], from the car's position `from` while it drives with
+/// heading `bearing_deg` (degrees clockwise from north): the origin prefers
+/// edges in the direction of travel ([`Nearby::origin_heading`]). Without a
+/// bearing, or with one that is not finite, the origin is
+/// [`Nearby::origin`]'s.
+pub fn reroute(
+    src: &dyn RoutingSource,
+    from: LonLat,
+    bearing_deg: Option<f32>,
+    destination: LonLat,
+    t: RouteType,
+    options: RouteOptions,
+    scratch: &mut SearchScratch,
+) -> Result<Route, RouteError> {
+    let mut g = Graph::new(src);
+    let (o, d) = snap_ends(&mut g, from, destination)?;
+    route_snapped(&mut g, &o, bearing_deg, &d, t, options, scratch)
+}
+
+/// A route that starts at the very start (fraction 0) of `edge`: the search
+/// is seeded with that edge only. Pre-computed reroutes use it for the
+/// wrong exits at a junction. An edge the route type forbids (a toll link
+/// with No tolls) is escaped to its first allowed exit, as for an origin on
+/// a forbidden road.
+pub fn route_from_edge(
+    src: &dyn RoutingSource,
+    edge: GraphId,
+    destination: LonLat,
+    t: RouteType,
+    options: RouteOptions,
+    scratch: &mut SearchScratch,
+) -> Result<Route, RouteError> {
+    let mut g = Graph::new(src);
+    let d = nearby(&mut g, destination);
+    if d.is_empty() {
+        return Err(RouteError::NoRoadNearDestination);
+    }
+    let costing = Costing::new(t, options);
+    let dest = d.destination(&mut g, &costing);
+    if dest.is_empty() {
+        return Err(RouteError::NoRoute);
+    }
+    let origin = [PathLocation {
+        edge,
+        fraction: 0.0,
+        penalty_m: 0.0,
+    }];
+    let path = find_path(&mut g, &origin, &dest, &costing, scratch)?;
+    assemble(&mut g, &path, t)
 }
 
 fn snap_ends(
@@ -92,13 +145,17 @@ fn snap_ends(
 fn route_snapped(
     g: &mut Graph,
     origin: &Nearby,
+    bearing_deg: Option<f32>,
     dest: &Nearby,
     t: RouteType,
     options: RouteOptions,
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let costing = Costing::new(t, options);
-    let o = origin.origin(g, &costing);
+    let o = match bearing_deg.filter(|b| b.is_finite()) {
+        Some(b) => origin.origin_heading(g, &costing, b),
+        None => origin.origin(g, &costing),
+    };
     let d = dest.destination(g, &costing);
     if o.is_empty() || d.is_empty() {
         return Err(RouteError::NoRoute);
@@ -124,7 +181,7 @@ pub fn route_choices(
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
     for t in RouteType::ALL {
-        match route_snapped(&mut g, &o, &d, t, options, scratch) {
+        match route_snapped(&mut g, &o, None, &d, t, options, scratch) {
             Ok(r) => match cards.iter_mut().find(|c| c.route.edges == r.edges) {
                 Some(c) => c.types.push(t),
                 None => cards.push(RouteCard {
@@ -1360,7 +1417,10 @@ mod tests {
     #[test]
     fn origin_on_a_forbidden_road_uses_only_a_road_alongside() {
         // Ruling R9: the car is on the motorway. A street 200 m away is not
-        // where it is: No highways fails, without a search.
+        // where it is, so it never stands in for the origin. Until Plan 4.2
+        // No highways failed here (NoRoute, without a search); R9 is now
+        // reversed: the route starts on the motorway and escapes it at its
+        // first allowed exit (its east end, onto the joining street).
         let bytes = motorway_and_street(200.0);
         let sec = RoutingSection::open(&bytes).unwrap();
         let req = RouteRequest {
@@ -1369,8 +1429,14 @@ mod tests {
             route_type: RouteType::NoHighways,
             options: RouteOptions::ALLOW_ALL,
         };
-        let mut none = SearchScratch::with_cap(0);
-        assert_eq!(route(&sec, &req, &mut none), Err(RouteError::NoRoute));
+        let r = route(&sec, &req, &mut SearchScratch::new()).expect("a route off the motorway");
+        let mut g = Graph::new(&sec);
+        let classes: Vec<RoadClass> = r.edges.iter().map(|e| g.edge(*e).unwrap().class).collect();
+        assert_eq!(classes[0], RoadClass::Motorway, "starts where the car is");
+        assert!(
+            classes[1..].iter().all(|c| *c == RoadClass::Residential),
+            "then only the street"
+        );
         // A street 30 m away (within the 40 m window) stands in.
         let bytes = motorway_and_street(35.0);
         let r = route_of(
@@ -1383,5 +1449,331 @@ mod tests {
         let sec = RoutingSection::open(&bytes).unwrap();
         let mut g = Graph::new(&sec);
         assert_eq!(g.edge(r.edges[0]).unwrap().class, RoadClass::Residential);
+    }
+
+    // ---- Reroutes (Plan 4.2) ----
+
+    fn near(a: LonLat, b: LonLat) -> bool {
+        (a.lon - b.lon).abs() < 1e-6 && (a.lat - b.lat).abs() < 1e-6
+    }
+
+    /// Whether `edge` starts heading east (its first shape segment).
+    fn heads_east(g: &mut Graph, edge: GraphId) -> bool {
+        let info = g.edge_info(edge).unwrap();
+        let mut pts = info.shape();
+        let (a, b) = (pts.next().unwrap(), pts.next().unwrap());
+        b.lon > a.lon
+    }
+
+    /// A one-way toll motorway heading east along y = 0 (130 km/h): M0 at
+    /// x = -1000, Ma at -200, M1 at 0, M2 at 2000, M3 at 4000. A free exit
+    /// link at M1 leads to a residential street along y = -100 (x = 200 to
+    /// 4200, 200 m edges); a second exit link at M3 leads to its east end.
+    /// Staying on the motorway to the second exit is faster to a destination
+    /// near x = 4000 than the street from the first exit.
+    ///
+    /// With `bridge`, the street edge from x = 1000 to 1200 is a fast toll
+    /// bridge (110 km/h) and a free 1.2 km detour runs around it to the
+    /// south.
+    fn toll_motorway(bridge: bool) -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let m: Vec<usize> = [-1000.0, -200.0, 0.0, 2000.0, 4000.0]
+            .into_iter()
+            .map(|x| t.node_at(at(x, 0.0)))
+            .collect();
+        for w in m.windows(2) {
+            let e = t.way_class(w[0], w[1], RoadClass::Motorway);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).toll = true;
+            t.edge_mut(e).speed_kmh = [130, 130];
+        }
+        let s: Vec<usize> = (0..=20)
+            .map(|i| t.node_at(at(200.0 + 200.0 * f64::from(i), -100.0)))
+            .collect();
+        for (i, w) in s.windows(2).enumerate() {
+            let e = t.way(w[0], w[1]);
+            if bridge && i == 4 {
+                t.edge_mut(e).toll = true;
+                t.edge_mut(e).speed_kmh = [110, 110];
+            }
+        }
+        if bridge {
+            let d0 = t.node_at(at(1000.0, -600.0));
+            let d1 = t.node_at(at(1200.0, -600.0));
+            t.way(s[4], d0);
+            t.way(d0, d1);
+            t.way(d1, s[5]);
+        }
+        for (a, b) in [(m[2], s[0]), (m[4], s[20])] {
+            let e = t.way_class(a, b, RoadClass::Motorway);
+            t.edge_mut(e).link = true;
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).speed_kmh = [50, 50];
+        }
+        t.build()
+    }
+
+    /// Checks a No tolls route from the toll motorway: it starts on toll
+    /// edges, leaves them by the exit link at M1 and never takes a toll edge
+    /// again.
+    fn assert_leaves_at_first_exit(bytes: &[u8], r: &Route) {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let toll: Vec<bool> = r.edges.iter().map(|e| g.edge(*e).unwrap().toll).collect();
+        assert!(r.uses_tolls);
+        assert!(toll[0], "starts on the toll road");
+        let k = toll.iter().position(|t| !t).expect("leaves the toll road");
+        let exit = g.edge(r.edges[k]).unwrap();
+        assert!(exit.link, "leaves by an exit link (edge {k})");
+        let before = g.edge(r.edges[k - 1]).unwrap();
+        assert!(
+            near(g.node(before.end).unwrap().pos, at(0.0, 0.0)),
+            "the exit link at M1 (edge {k})"
+        );
+        assert!(
+            toll[k..].iter().all(|t| !t),
+            "re-entered a toll edge after the exit"
+        );
+    }
+
+    #[test]
+    fn forbidden_origin_road_leaves_at_first_exit() {
+        let bytes = toll_motorway(false);
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let (o, d) = (at(-500.0, 5.0), at(4000.0, -105.0));
+        // With tolls allowed the motorway runs on to the second exit.
+        let fastest = reroute(
+            &sec,
+            o,
+            None,
+            d,
+            RouteType::Fastest,
+            ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("a toll route");
+        assert!(fastest.edges.len() <= 6, "{} edges", fastest.edges.len());
+        for bearing in [None, Some(90.0)] {
+            let r = reroute(
+                &sec,
+                o,
+                bearing,
+                d,
+                RouteType::NoTolls,
+                ALL,
+                &mut SearchScratch::new(),
+            )
+            .unwrap_or_else(|e| panic!("{bearing:?}: {e:?}"));
+            assert_leaves_at_first_exit(&bytes, &r);
+        }
+        // The toggle forbids tolls for every type the same way.
+        let r = route(
+            &sec,
+            &RouteRequest {
+                origin: o,
+                destination: d,
+                route_type: RouteType::Fastest,
+                options: TOLLS_OFF,
+            },
+            &mut SearchScratch::new(),
+        )
+        .expect("a route off the toll road");
+        assert_leaves_at_first_exit(&bytes, &r);
+    }
+
+    #[test]
+    fn forbidden_edges_stay_forbidden_after_escape() {
+        // The toll bridge on the street would save time even at the escape
+        // cost: a route that is off the toll road must still go round it.
+        let bytes = toll_motorway(true);
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let r = reroute(
+            &sec,
+            at(-500.0, 5.0),
+            Some(90.0),
+            at(4000.0, -105.0),
+            RouteType::NoTolls,
+            ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("a route");
+        assert_leaves_at_first_exit(&bytes, &r);
+        let mut g = Graph::new(&sec);
+        let south = r
+            .edges
+            .iter()
+            .filter(|e| {
+                let rec = g.edge(**e).unwrap();
+                g.node(rec.end).unwrap().pos.lat < at(0.0, -500.0).lat
+            })
+            .count();
+        assert!(south >= 1, "took the detour");
+    }
+
+    /// A two-way residential street along y = 0 from x = -3000 to 6000
+    /// (100 m edges), plus a block loop just east of the car: B (100, 0) -
+    /// (100, 100) - (200, 100) - C (200, 0).
+    fn street_with_loop() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let s: Vec<usize> = (-30..=60)
+            .map(|i| t.node_at(at(100.0 * f64::from(i), 0.0)))
+            .collect();
+        for w in s.windows(2) {
+            t.way(w[0], w[1]);
+        }
+        let (b, c) = (s[31], s[32]);
+        let n1 = t.node_at(at(100.0, 100.0));
+        let n2 = t.node_at(at(200.0, 100.0));
+        t.way(b, n1);
+        t.way(n1, n2);
+        t.way(n2, c);
+        t.build()
+    }
+
+    #[test]
+    fn heading_origin_starts_forward() {
+        let bytes = street_with_loop();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let (o, d) = (at(50.0, 3.0), at(-2000.0, 5.0));
+        let run = |bearing| {
+            reroute(
+                &sec,
+                o,
+                bearing,
+                d,
+                RouteType::Fastest,
+                ALL,
+                &mut SearchScratch::new(),
+            )
+            .unwrap_or_else(|e| panic!("{bearing:?}: {e:?}"))
+        };
+        let mut g = Graph::new(&sec);
+        let ahead = run(Some(90.0));
+        assert!(heads_east(&mut g, ahead.edges[0]), "starts eastbound");
+        assert!(ahead.edges.len() > 4, "turns round the block");
+        let plain = run(None);
+        assert!(!heads_east(&mut g, plain.edges[0]), "goes west at once");
+        // A bearing that is not a number is no bearing.
+        let nan = run(Some(f32::NAN));
+        assert_eq!(nan.edges, plain.edges);
+    }
+
+    #[test]
+    fn heading_origin_turns_back_from_a_dead_end() {
+        // A north-south street along x = 0 (61 nodes) and a 3-node
+        // cul-de-sac east of it: K0 (0, 0) - K1 (100, 0) - K2 (200, 0). The
+        // car is on K1 -> K2 heading east; nothing lies ahead but the end.
+        let mut t = TestGraph::new();
+        let s: Vec<usize> = (-30..=30)
+            .map(|i| t.node_at(at(0.0, 100.0 * f64::from(i))))
+            .collect();
+        for w in s.windows(2) {
+            t.way(w[0], w[1]);
+        }
+        let k1 = t.node_at(at(100.0, 0.0));
+        let k2 = t.node_at(at(200.0, 0.0));
+        t.way(s[30], k1);
+        t.way(k1, k2);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let costing = Costing::new(RouteType::Fastest, ALL);
+        let o = at(150.0, 3.0);
+        let cands = nearby(&mut g, o).origin_heading(&mut g, &costing, 90.0);
+        assert_eq!(cands.len(), 2, "the westbound edge is allowed too");
+        let r = reroute(
+            &sec,
+            o,
+            Some(90.0),
+            at(5.0, -2000.0),
+            RouteType::Fastest,
+            ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("a route");
+        assert!(!heads_east(&mut g, r.edges[0]), "turns back at once");
+    }
+
+    #[test]
+    fn parallel_carriageway_prefers_heading() {
+        // Two one-way carriageways 15 m apart, x = -3000 to 3000 (100 m
+        // edges): eastbound along y = 0, westbound along y = 15, joined at
+        // both ends. The fix is 5 m from the westbound one.
+        let mut t = TestGraph::new();
+        let east: Vec<usize> = (-30..=30)
+            .map(|i| t.node_at(at(100.0 * f64::from(i), 0.0)))
+            .collect();
+        let west: Vec<usize> = (-30..=30)
+            .map(|i| t.node_at(at(100.0 * f64::from(i), 15.0)))
+            .collect();
+        for w in east.windows(2) {
+            let e = t.way(w[0], w[1]);
+            t.edge_mut(e).oneway = Oneway::Forward;
+        }
+        for w in west.windows(2) {
+            let e = t.way(w[1], w[0]);
+            t.edge_mut(e).oneway = Oneway::Forward;
+        }
+        t.way(east[60], west[60]);
+        t.way(west[0], east[0]);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let (o, d) = (at(0.0, 10.0), at(2000.0, -5.0));
+        let run = |bearing| {
+            reroute(
+                &sec,
+                o,
+                bearing,
+                d,
+                RouteType::Fastest,
+                ALL,
+                &mut SearchScratch::new(),
+            )
+            .unwrap_or_else(|e| panic!("{bearing:?}: {e:?}"))
+        };
+        let r = run(Some(90.0));
+        assert!(heads_east(&mut g, r.edges[0]), "starts on the eastbound");
+        assert!((r.length_m - 2000.0).abs() < 5.0, "length {}", r.length_m);
+        let r = run(None);
+        assert!(!heads_east(&mut g, r.edges[0]), "nearest is westbound");
+    }
+
+    #[test]
+    fn route_from_edge_starts_on_that_edge() {
+        let bytes = street_with_loop();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        // The eastbound edge A (0, 0) -> B (100, 0), destination to the west.
+        let edge = crate::routing::snap(&mut g, at(50.0, 3.0))
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| heads_east(&mut g, c.edge))
+            .unwrap()
+            .edge;
+        let r = route_from_edge(
+            &sec,
+            edge,
+            at(-2000.0, 5.0),
+            RouteType::Fastest,
+            ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("a route");
+        assert_eq!(r.edges[0], edge);
+        assert_eq!(r.maneuvers[0].kind, ManeuverKind::Depart);
+        // Driven from the edge's start.
+        assert!(near(r.shape[0], at(0.0, 0.0)), "starts at the edge start");
+        assert!(
+            route_from_edge(
+                &sec,
+                edge,
+                at(-2000.0, 30_000.0),
+                RouteType::Fastest,
+                ALL,
+                &mut SearchScratch::new(),
+            ) == Err(RouteError::NoRoadNearDestination)
+        );
     }
 }

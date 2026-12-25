@@ -44,7 +44,9 @@ pub use costing::{
 #[cfg(feature = "write")]
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
 pub use maneuver::{Lane, Maneuver, ManeuverKind};
-pub use route::{Route, RouteCard, RouteRequest, SpeedLimitSpan, route, route_choices};
+pub use route::{
+    Route, RouteCard, RouteRequest, SpeedLimitSpan, reroute, route, route_choices, route_from_edge,
+};
 pub use search::{MAX_LABELS, Path, RouteError, SearchScratch, find_path};
 pub use snap::{
     DEST_WINDOW_M, Nearby, PathLocation, SNAP_RADIUS_M, SnapResult, nearby, snap, snap_origin,

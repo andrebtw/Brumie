@@ -11,9 +11,9 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::costing::Costing;
-use super::search::haversine_m;
+use super::search::{bearing, haversine_m, segments};
 use super::source::Graph;
-use super::tile::{EdgeRec, GraphId, LEVEL_TILE_DEG, RoadClass, tile_for};
+use super::tile::{EdgeInfo, EdgeRec, GraphId, LEVEL_TILE_DEG, RoadClass, tile_for};
 use crate::geo::LonLat;
 
 /// Farthest an edge may be from the probe point, in metres.
@@ -51,6 +51,12 @@ const MIN_REACH_NODES: usize = 50;
 pub const DEST_WINDOW_M: f32 = 40.0;
 /// Most roads a destination keeps (each gives one or two candidates).
 const MAX_DEST_ROADS: usize = 4;
+/// [`Nearby::origin_heading`]: edge directions farther than this from the
+/// bearing are not candidates.
+const HEADING_MAX_DEG: f32 = 90.0;
+/// [`Nearby::origin_heading`]: metres of distance one degree of heading
+/// difference is worth.
+const HEADING_M_PER_DEG: f32 = 0.5;
 
 /// One edge near the probe point.
 #[derive(Clone, Copy, Debug)]
@@ -71,20 +77,30 @@ pub struct Nearby {
 }
 
 /// True when at least [`MIN_REACH_NODES`] real nodes can be reached from
-/// `start` (turn restrictions ignored). A node with copies on several levels
-/// counts once: `outgoing` already gathers the edges of every copy, and the
-/// count is keyed by position. Bounded: stops at that count.
-fn leads_out(g: &mut Graph, start: GraphId) -> bool {
+/// `start` (turn restrictions ignored) without passing through `behind`. A
+/// node with copies on several levels counts once: `outgoing` already
+/// gathers the edges of every copy, and the count is keyed by position.
+/// Bounded: stops at that count.
+///
+/// With `behind` set to the start of the edge the car is on, this asks
+/// whether the road ahead leads out without turning back: a two-way
+/// cul-de-sac does not (without `behind`, its U-turn back leads out).
+fn leads_out(g: &mut Graph, start: GraphId, behind: Option<GraphId>) -> bool {
+    let key = |p: crate::geo::LonLat| (p.lon.to_bits(), p.lat.to_bits());
     let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
+    if let Some(b) = behind.and_then(|b| g.node(b)) {
+        seen.insert(key(b.pos));
+    }
+    let blocked = seen.len();
     let mut stack = alloc::vec![start];
     while let Some(n) = stack.pop() {
         let Some(rec) = g.node(n) else {
             continue;
         };
-        if !seen.insert((rec.pos.lon.to_bits(), rec.pos.lat.to_bits())) {
+        if !seen.insert(key(rec.pos)) {
             continue;
         }
-        if seen.len() >= MIN_REACH_NODES {
+        if seen.len() - blocked >= MIN_REACH_NODES {
             return true;
         }
         for e in g.outgoing(n) {
@@ -127,7 +143,7 @@ fn result(g: &mut Graph, b: &Near) -> SnapResult {
 /// The first of `near` (nearest first) whose edge leads out, else 0.
 fn pick_origin(g: &mut Graph, near: &[&Near]) -> usize {
     near.iter()
-        .position(|b| leads_out(g, b.rec.end))
+        .position(|b| leads_out(g, b.rec.end, None))
         .unwrap_or(0)
 }
 
@@ -158,6 +174,66 @@ fn push_with_opposing(
     }
 }
 
+/// One direction of a nearby road: [`Nearby::origin_heading`].
+#[derive(Clone, Copy)]
+struct Dir {
+    edge: GraphId,
+    start: GraphId,
+    rec: EdgeRec,
+    /// Along this direction.
+    fraction: f64,
+}
+
+impl Dir {
+    fn forward(b: &Near) -> Dir {
+        Dir {
+            edge: b.edge,
+            start: b.start,
+            rec: b.rec,
+            fraction: b.fraction,
+        }
+    }
+}
+
+/// The opposing direction of `b`, when the road is two-way.
+fn opposing_dir(g: &mut Graph, b: &Near) -> Option<Dir> {
+    let o = b.rec.opposing?;
+    let edge = g.outgoing(b.rec.end).get(usize::from(o)).copied()?;
+    let rec = g.edge(edge).filter(|r| r.end == b.start)?;
+    Some(Dir {
+        edge,
+        start: b.rec.end,
+        rec,
+        fraction: 1.0 - b.fraction,
+    })
+}
+
+/// Bearing (degrees clockwise from north) of the shape segment holding
+/// `fraction` of the edge's length, in the edge's direction. The opposing
+/// direction is this plus 180°. `None` without a segment of non-zero length.
+fn bearing_at(info: &EdgeInfo, fraction: f64) -> Option<f32> {
+    let total: f64 = segments(info).map(|(a, b)| haversine_m(a, b)).sum();
+    let target = total * fraction.clamp(0.0, 1.0);
+    let (mut acc, mut last) = (0.0, None);
+    for (a, b) in segments(info) {
+        let d = haversine_m(a, b);
+        if d > 0.0 {
+            last = Some(bearing(a, b));
+            if acc + d >= target {
+                break;
+            }
+        }
+        acc += d;
+    }
+    last
+}
+
+/// The angle between two bearings, 0 to 180 degrees (NaN if either is).
+fn angle_between(a: f32, b: f32) -> f32 {
+    let d = libm::fabsf(libm::fmodf(a - b, 360.0));
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
 impl Nearby {
     /// No edge within [`SNAP_RADIUS_M`].
     pub fn is_empty(&self) -> bool {
@@ -170,9 +246,11 @@ impl Nearby {
     ///
     /// When `costing` forbids the nearest edge (the car is on a toll road
     /// with No tolls, say), only roads within [`DEST_WINDOW_M`] of it may
-    /// stand in: a road farther away is not where the car is, so the result
-    /// is empty and the route fails (ruling R9). Empty too when it allows
-    /// none of the nearby edges.
+    /// stand in: a road farther away is not where the car is. Without one,
+    /// the nearest road itself is the origin, both directions: the search
+    /// escapes it to its first allowed exit (ruling R9, reversed in Plan
+    /// 4.2; see [`find_path`](super::search::find_path)). Empty only when
+    /// there is no road nearby.
     pub fn origin(&self, g: &mut Graph, costing: &Costing) -> Vec<PathLocation> {
         let Some(nearest) = self.near.first() else {
             return Vec::new();
@@ -189,8 +267,90 @@ impl Nearby {
             .filter(|b| costing.allowed(&b.rec))
             .collect();
         let mut out = Vec::with_capacity(2);
-        if let Some(b) = allowed.get(pick_origin(g, &allowed)) {
-            push_with_opposing(g, b, Some(costing), 0.0, &mut out);
+        match allowed.get(pick_origin(g, &allowed)) {
+            Some(b) => push_with_opposing(g, b, Some(costing), 0.0, &mut out),
+            None => push_with_opposing(g, nearest, None, 0.0, &mut out),
+        }
+        out
+    }
+
+    /// Origin candidates preferring the direction of travel `bearing_deg`
+    /// (degrees clockwise from north), for a reroute.
+    ///
+    /// Among the roads within [`DEST_WINDOW_M`] of the nearest usable one
+    /// (one `costing` allows; or, when none is within [`DEST_WINDOW_M`] of
+    /// the nearest road, the forbidden roads there, to escape as in
+    /// [`Self::origin`]), takes the edge direction with the lowest
+    /// `distance_m + 0.5 × angle_deg` among those within 90° of the bearing.
+    /// It comes alone (no U-turn start), unless the road ahead does not lead
+    /// out without turning back (a cul-de-sac): then its opposing edge too.
+    /// No direction within 90° (or a bearing that is not a number): same as
+    /// [`Self::origin`].
+    pub fn origin_heading(
+        &self,
+        g: &mut Graph,
+        costing: &Costing,
+        bearing_deg: f32,
+    ) -> Vec<PathLocation> {
+        let Some(nearest) = self.near.first() else {
+            return Vec::new();
+        };
+        let window = f64::from(DEST_WINDOW_M);
+        let first_allowed = self
+            .near
+            .iter()
+            .take_while(|b| b.dist <= nearest.dist + window)
+            .find(|b| costing.allowed(&b.rec));
+        // Usable roads, and whether the search escapes from them.
+        let (base, escape) = match first_allowed {
+            Some(b) => (b.dist, false),
+            None => (nearest.dist, true),
+        };
+        let usable = self
+            .near
+            .iter()
+            .take_while(|b| b.dist <= base + window)
+            .filter(|b| escape || costing.allowed(&b.rec));
+        let mut best: Option<(f32, Dir)> = None;
+        for b in usable {
+            let Some(fwd) = g.edge_info(b.edge).and_then(|i| bearing_at(&i, b.fraction)) else {
+                continue;
+            };
+            let opp = opposing_dir(g, b).filter(|d| escape || costing.allowed(&d.rec));
+            for (d, bear) in [(Some(Dir::forward(b)), fwd), (opp, fwd + 180.0)] {
+                let Some(d) = d else {
+                    continue;
+                };
+                let angle = angle_between(bear, bearing_deg);
+                if angle.is_nan() || angle > HEADING_MAX_DEG {
+                    continue;
+                }
+                let score = b.dist as f32 + HEADING_M_PER_DEG * angle;
+                if best.as_ref().is_none_or(|(s, _)| score < *s) {
+                    best = Some((score, d));
+                }
+            }
+        }
+        let Some((_, d)) = best else {
+            return self.origin(g, costing);
+        };
+        let mut out = Vec::with_capacity(2);
+        out.push(PathLocation {
+            edge: d.edge,
+            fraction: d.fraction as f32,
+            penalty_m: 0.0,
+        });
+        if !leads_out(g, d.rec.end, Some(d.start))
+            && let Some(o) = d.rec.opposing
+            && let Some(opp) = g.outgoing(d.rec.end).get(usize::from(o)).copied()
+            && g.edge(opp)
+                .is_some_and(|r| r.end == d.start && (escape || costing.allowed(&r)))
+        {
+            out.push(PathLocation {
+                edge: opp,
+                fraction: (1.0 - d.fraction) as f32,
+                penalty_m: 0.0,
+            });
         }
         out
     }
