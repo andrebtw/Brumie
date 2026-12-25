@@ -48,10 +48,10 @@ fn category_of(key: &str, value: &str) -> u16 {
         .expect("category exists")
 }
 
-/// BAN keeps each commune's spelling of street types ("place de Jaude" in
-/// Clermont-Ferrand), so street names compare case-insensitively.
+/// A street with exactly this display name (the packer uppercases the first
+/// letter of BAN names, written "place de Jaude" in Clermont-Ferrand).
 fn is_street(r: &SearchResult<'_>, name: &str) -> bool {
-    r.entry.kind == EntryKind::Street && r.entry.name.eq_ignore_ascii_case(name)
+    r.entry.kind == EntryKind::Street && r.entry.name == name
 }
 
 #[test]
