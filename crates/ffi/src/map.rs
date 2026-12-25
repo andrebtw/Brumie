@@ -592,16 +592,14 @@ fn create_surface(
     match *window {}
 }
 
-#[cfg(all(test, feature = "dev-key"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::open_pack;
-    use std::path::Path;
 
+    // Opens the fixture with the test-only dev key, so these tests run in
+    // the plain `cargo test --workspace`, without the `dev-key` feature.
     fn map() -> Arc<MapView> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/clermont.brumiepack");
-        let pack = open_pack(path.to_str().unwrap().to_string()).expect("fixture opens");
-        MapView::new(pack, 2.75, false)
+        MapView::new(PackHandle::test_fixture(), 2.75, false)
     }
 
     #[test]

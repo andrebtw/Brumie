@@ -106,6 +106,27 @@ impl PackHandle {
     }
 }
 
+/// The development public key, for tests only: it lets the plain
+/// `cargo test --workspace` (no `dev-key` feature) open the fixture.
+#[cfg(test)]
+pub(crate) const TEST_DEV_KEY: (u8, PublicKey) =
+    (0, PublicKey(*include_bytes!("../../../testdata/dev.pub")));
+
+#[cfg(test)]
+impl PackHandle {
+    /// Opens `path` trusting [`TEST_DEV_KEY`] whatever the build features.
+    pub(crate) fn open_with_test_key(path: &Path) -> Result<Arc<PackHandle>, PackOpenError> {
+        let pack = load_pack(path, &[TEST_DEV_KEY])?;
+        Ok(Arc::new(PackHandle { pack }))
+    }
+
+    /// The development-signed fixture `testdata/clermont.brumiepack`.
+    pub(crate) fn test_fixture() -> Arc<PackHandle> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/clermont.brumiepack");
+        Self::open_with_test_key(&path).expect("fixture opens")
+    }
+}
+
 #[uniffi::export]
 impl PackHandle {
     /// Identity, dates, attribution and signer of the pack. The attribution
@@ -136,15 +157,30 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/clermont.brumiepack")
     }
 
-    /// Writes `bytes` to a fresh temporary file and opens it as a pack.
-    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Arc<PackHandle>, PackOpenError> {
+    /// Writes `bytes` to a fresh temporary file and opens it as a pack with
+    /// `open`.
+    fn open_bytes_with(
+        name: &str,
+        bytes: &[u8],
+        open: impl FnOnce(&Path) -> Result<Arc<PackHandle>, PackOpenError>,
+    ) -> Result<Arc<PackHandle>, PackOpenError> {
         let dir = std::env::temp_dir().join(format!("brumie-ffi-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pack.brumiepack");
         std::fs::write(&path, bytes).unwrap();
-        let result = open_pack(path.to_str().unwrap().to_string());
+        let result = open(&path);
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    /// [`open_bytes_with`] through the exported `open_pack`.
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Arc<PackHandle>, PackOpenError> {
+        open_bytes_with(name, bytes, |p| open_pack(p.to_str().unwrap().to_string()))
+    }
+
+    /// [`open_bytes_with`] trusting the development key in every build.
+    fn open_bytes_dev(name: &str, bytes: &[u8]) -> Result<Arc<PackHandle>, PackOpenError> {
+        open_bytes_with(name, bytes, PackHandle::open_with_test_key)
     }
 
     fn open_fixture() -> Result<Arc<PackHandle>, PackOpenError> {
@@ -178,13 +214,20 @@ mod tests {
         assert_eq!(r.err(), Some(PackOpenError::NotAPack));
     }
 
+    #[test]
+    fn info_of_the_dev_fixture() {
+        let info = PackHandle::test_fixture().info();
+        assert_eq!(info.pack_id, "clermont");
+        assert_eq!(info.signature, Signature::Development);
+        assert!(info.attribution.contains("© OpenMapTiles"));
+    }
+
     // Core looks up the signing key before checking bounds, so without the
     // development key a truncated fixture is only ever `UntrustedKey`.
-    #[cfg(feature = "dev-key")]
     #[test]
     fn rejects_truncated() {
         let bytes = std::fs::read(fixture()).unwrap();
-        let r = open_bytes("truncated", &bytes[..bytes.len() / 2]);
+        let r = open_bytes_dev("truncated", &bytes[..bytes.len() / 2]);
         let e = r.err().expect("must fail");
         assert!(
             matches!(e, PackOpenError::Corrupt | PackOpenError::Tampered),
@@ -192,13 +235,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "dev-key")]
     #[test]
     fn rejects_tampered() {
         let mut bytes = std::fs::read(fixture()).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0xff;
-        let r = open_bytes("tampered", &bytes);
+        let r = open_bytes_dev("tampered", &bytes);
         assert_eq!(r.err(), Some(PackOpenError::Tampered));
     }
 }
