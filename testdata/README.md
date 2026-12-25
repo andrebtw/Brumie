@@ -1,7 +1,14 @@
 # Test data
 
 Map data © OpenStreetMap contributors, ODbL 1.0.
+Adresses: Base Adresse Nationale, Licence Ouverte 2.0.
 
-- `clermont.brumiepack`: central Clermont-Ferrand map pack (pack id `clermont`), with a map-tiles section and a Routing section (both built by the packer from the same extract and bounds), signed with the dev key `dev.pub` (key id 0). Dev key only, never used for releases.
-- Built with `BOUNDS=3.05,45.76,3.12,45.80 OUT=testdata/clermont.brumiepack PACK_ID=clermont MAXZOOM=13 scripts/build-puy-de-dome.sh`: Planetiler 0.10.2, max zoom 13, from the Geofabrik Auvergne extract (`europe/france/auvergne/auvergne-latest.osm.pbf`; the plan's auvergne-rhone-alpes URL no longer exists).
+- `clermont.brumiepack`: central Clermont-Ferrand map pack (pack id `clermont`), with a map-tiles section, a Routing section and a Search section (all built by the packer from the same extract and bounds), signed with the dev key `dev.pub` (key id 0). Dev key only, never used for releases.
+- Map tiles and Routing built with `BOUNDS=3.05,45.76,3.12,45.80 OUT=testdata/clermont.brumiepack PACK_ID=clermont MAXZOOM=13 scripts/build-puy-de-dome.sh`: Planetiler 0.10.2, max zoom 13, from the Geofabrik Auvergne extract (`europe/france/auvergne/auvergne-latest.osm.pbf`; the plan's auvergne-rhone-alpes URL no longer exists). That run predates BAN in the script; the Search section was added afterwards, as below.
+- Search section: BAN addresses (`adresses-63.csv.gz` from `scripts/fetch-ban.sh 63`, BAN date 2026-12-25) clipped to the same bounds, plus OSM places, localities and roads from the same extract. Added with `add-search`, which copies the map-tiles and Routing sections byte for byte and re-signs the pack:
+  ```sh
+  cargo run -p brumie-packer --release -- search --pbf data/auvergne-latest.osm.pbf --bounds=3.05,45.76,3.12,45.80 --ban data/ban/adresses-63.csv.gz --out data/tmp/clermont.search
+  cargo run -p brumie-packer --release -- add-search --pack testdata/clermont.brumiepack --search data/tmp/clermont.search --ban-date 20261225 --key keys/dev.secret --key-id 0 --out testdata/clermont.brumiepack.new
+  mv testdata/clermont.brumiepack.new testdata/clermont.brumiepack
+  ```
 - Tiles are OpenMapTiles-schema: © OpenMapTiles.

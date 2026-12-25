@@ -268,9 +268,13 @@ fn committed_fixture_verifies_with_dev_key() {
     let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open");
     pack.verify_sections().expect("verify");
     assert_eq!(pack.manifest().pack_id, "clermont");
-    assert_eq!(pack.manifest().attribution, "© OpenStreetMap contributors");
+    assert_eq!(
+        pack.manifest().attribution,
+        "© OpenStreetMap contributors · Base Adresse Nationale"
+    );
     assert!(pack.section(SectionKind::MapTiles).is_some());
     assert!(pack.section(SectionKind::Routing).is_some());
+    assert!(pack.section(SectionKind::Search).is_some());
 }
 
 /// Keys and a small PMTiles file for the `wrap --routing` tests.
