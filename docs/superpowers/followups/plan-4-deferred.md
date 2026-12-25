@@ -6,8 +6,32 @@ plan, so not listed: the check-apk false pass (Task 1), dark text on the dark
 window (Task 1, fixed by the Task 7 theme), dependency checks on the test
 classpaths (Task 1, ruling R-C), the dead end after a failed pack pick
 (Task 7), the 120 Hz vote held while the map is still, and the debug overlay
-polling in the background (Task 9, ef3880f). Everything below is still open.
-Delete an entry when it is fixed.
+polling in the background (Task 9, ef3880f). Fixed in the final-review fix
+wave: the MapView tests skipped by `cargo test --workspace`, the missing
+attribution fallback on the phone and the duplicated trust check, the
+blank tiles after a whole-zoom crossing (partly, see "Stutter input"), the
+extra keys tried after any error, the full copy of a non-pack file, the
+AGP dependency blob, the `debug` gitignore trap, the toolchain missing
+from the Rust build inputs, and the host mmap SAFETY and `LoadError::Io`
+comments. Everything below is still open. Delete an entry when it is fixed.
+
+## Carry-over for Plan 4.2
+
+- **The one deferred item with real field impact:** a Rust panic or wgpu
+  uncaptured error on the render thread crashes the app. It becomes an
+  `InternalException` that nothing catches there. Install a non-panicking
+  `on_uncaptured_error` and catch `InternalException` (Task 8).
+- With the screen off, `idleCheck` may not run, so the 120 Hz vote stays
+  raised until the screen is back on. No battery effect: the window is
+  invisible meanwhile (Task 9, ruling R-K).
+- The camera resets when the activity is recreated by a locale,
+  `layoutDirection` or `fontScale` change (not in `configChanges`), and
+  when a new pack is picked.
+- Third-party license notices (Rust crates under MIT/Apache-2.0/MPL-2.0,
+  JNA, the Material icon paths) are not shipped yet. Plan a generated
+  notices file for 7.4's About screen.
+- `check-apk.sh` runs on the debug APK only. Run it on the release APK once
+  release signing exists.
 
 ## Test phone
 
@@ -71,8 +95,23 @@ over the last 120 frames.
   frame (rather than a tile count) or preparing tiles off the render thread
   would fix both.
 - Tiles at pixel ratio 2.75 are large (about 700–1400 px), so a missing
-  tile shows as a big background rectangle until it is prepared. There is no
-  parent-tile fallback.
+  tile shows as a big background rectangle until it is prepared.
+- Whole-zoom crossings: the cache key holds `style_zoom = floor(zoom)`, so
+  each double tap (+1 level), each pinch across a whole level and each
+  day/night switch makes every visible tile miss the cache, and with 2 new
+  tiles per frame most of the map was background for about 4–8 frames.
+  Since the final-review fix wave, a pending tile is drawn from a cached
+  mesh of the same style generation: the same tile at another style zoom
+  (overzoom past the pack's max zoom), else its nearest cached ancestor
+  (zoom in), else its cached children (zoom out), clipped to the tile. The
+  tile still counts as pending and is prepared within the budget. Limits:
+  the stand-in is tessellated for the old zoom (the old level's detail and
+  line widths; a parent is coarser) for those frames; zooming
+  out, the area the previous frame never showed stays empty until
+  prepared; a day/night switch is not covered (the old style's colors are
+  baked into its meshes, so tiles fill in one by one on the new
+  background); the stand-ins are only read, so LRU may evict one while it
+  is still useful.
 - `TOLERANCE_PX` flattening is in logical px, so about 2.8 device px at
   ratio 2.75. The fix needs a cache-key change (Task 4).
 
@@ -100,10 +139,6 @@ over the last 120 frames.
   `quit()` (bounded at 8 pending; past the cap the map is blank until
   restart). Add `release(id)` or check `closed` before `acquire`
   (Task 8).
-- A Rust panic or wgpu uncaptured error becomes an `InternalException`
-  that is not caught on the render thread and crashes the app. Install a
-  non-panicking `on_uncaptured_error` and catch `InternalException`
-  before release (Task 8).
 - `MapLifecycleTest` asserts neither that `cameraZoom` is unchanged nor
   that a real re-attach happened (Task 8).
 - Gestures: a system cancel (`onCancelPointerInput`) is treated as a
@@ -128,10 +163,6 @@ over the last 120 frames.
 - The "cpu" stat is wall time in `render_frame`, including any wait for a
   swapchain texture (Fifo) (Task 9).
 - `tile_budget` test's center-pixel check may be trivially true (Task 8).
-- `host/src/lib.rs` mmap SAFETY comment still says "local desktop
-  viewer"; the file is now shared with Android (the app owns it in private
-  storage). The `LoadError::Io` doc comment should say "never include the
-  path" to guard future edits (Task 3).
 
 ## core
 
@@ -169,12 +200,17 @@ cost if each turns out wrong.
   the newest package formats.
 - R-C: the no-proprietary-dependency check also covers the androidTest and
   unit-test classpaths. Cost: tiny.
-- R-D: `rejects_truncated` runs only with `dev-key` (without it, core
-  checks the key id before bounds). Both test commands together cover all
-  six cases. Cost: none.
+- R-D (superseded in the final-review fix wave): `rejects_truncated` ran
+  only with `dev-key` (without it, core checks the key id before bounds).
+  It now opens the fixture with a test-only dev key, like
+  `rejects_tampered` and the MapView tests, so the plain workspace suite
+  runs it. Only `opens_fixture_with_dev_key` and
+  `rejects_dev_key_without_feature` depend on the feature. Cost: none.
 - R-E: **owner to confirm.** junit 4.13.2 (EPL-1.0, not GPL-compatible)
-  arrives through androidx.test, in the test APK only, and is never
-  shipped in the app APK or by F-Droid. Accepted as test-only tooling.
+  comes both through androidx.test and as a direct
+  `testImplementation(libs.junit)` (Task 7, the JVM unit tests). It is on
+  the test classpaths only and is never in the app APK or shipped by
+  F-Droid. Accepted as test-only tooling.
   Cost: the owner may want the license rule worded "shipped dependencies",
   or a junit-free test runner.
 - R-F: Task 7 theme = Material 3 baseline light/dark schemes, dark
