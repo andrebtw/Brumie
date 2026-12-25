@@ -134,7 +134,6 @@ impl RouteUi {
     }
 
     /// The start point when exactly one click was made.
-    #[allow(dead_code)] // wired into the window in the next task
     pub fn pending_start(&self) -> Option<LonLat> {
         match self.stage {
             Stage::HasStart(p) => Some(p),
@@ -143,7 +142,6 @@ impl RouteUi {
     }
 
     /// Shows the routes from `from` to `to`, replacing whatever was there.
-    #[allow(dead_code)] // wired into the window in the next task
     pub fn set_route(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
         self.clear();
         self.stage = Stage::Done { from, to };

@@ -19,7 +19,6 @@ pub struct LoadedPack {
     mmap: Mmap,
     tiles: Range<usize>,
     routing: Option<Range<usize>>,
-    #[allow(dead_code)] // used by `search()`, wired in the next task
     search: Option<Range<usize>>,
     manifest: Manifest,
     official: bool,
@@ -51,7 +50,6 @@ impl LoadedPack {
     }
 
     /// The search index, if the pack has one and it opens.
-    #[allow(dead_code)] // wired into the window in the next task
     pub fn search(&self) -> Option<SearchIndex<'_>> {
         let range = self.search.clone()?;
         SearchIndex::open(self.mmap.get(range)?).ok()

@@ -7,6 +7,7 @@
 //! bitmap is rebuilt only when its text, theme or scale changes.
 
 use crate::routing_ui::CardView;
+use crate::search_ui::SearchView;
 use brumie_core::pack::Manifest;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 use wgpu::util::DeviceExt;
@@ -182,8 +183,49 @@ fn place_label(anchor: Anchor, surface: (u32, u32), label: (u32, u32), scale: f3
     [x, y, w, h]
 }
 
-/// Text, night, scale bits, swatch color, selected.
-type LabelKey = (String, bool, u32, Option<[u8; 3]>, bool);
+/// Most result rows drawn under the query line.
+const MAX_SEARCH_ROWS: usize = 8;
+/// Navigation blue: the selected search row.
+const NAV_BLUE: [u8; 3] = [0x2F, 0x6B, 0xFF];
+
+/// Top of the search panel: under the status line, same margin as the labels.
+fn search_panel_top(surface: (u32, u32), scale: f32, status_h: f32) -> f32 {
+    let sc = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let margin = (8.0 * sc).min(surface.0.min(surface.1) as f32 / 4.0);
+    margin + status_h + 4.0 * sc
+}
+
+/// Lowest y the search panel may reach: always above the attribution.
+fn search_floor(surface: (u32, u32), scale: f32, attr_h: f32) -> f32 {
+    let sc = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let margin = (8.0 * sc).min(surface.0.min(surface.1) as f32 / 4.0);
+    surface.1 as f32 - margin - attr_h - 4.0 * sc
+}
+
+/// How many of the stacked labels (heights in order, `gap` between) fit
+/// between `top` and `floor`.
+fn rows_that_fit(top: f32, floor: f32, gap: f32, heights: &[f32]) -> usize {
+    let mut y = top;
+    for (i, h) in heights.iter().enumerate() {
+        if y + h > floor {
+            return i;
+        }
+        y += h + gap;
+    }
+    heights.len()
+}
+
+/// Text, night, scale bits, swatch color, selected, highlighted (blue plate,
+/// used by the selected search row).
+type LabelKey = (String, bool, u32, Option<[u8; 3]>, bool, bool);
 
 struct Label {
     key: LabelKey,
@@ -201,6 +243,7 @@ pub struct Overlay {
     status: Option<Label>,
     attribution: Option<Label>,
     cards: Vec<Option<Label>>,
+    search: Vec<Option<Label>>,
 }
 
 impl Overlay {
@@ -294,6 +337,7 @@ impl Overlay {
             status: None,
             attribution: None,
             cards: Vec::new(),
+            search: Vec::new(),
         }
     }
 
@@ -306,12 +350,17 @@ impl Overlay {
     ) -> Label {
         // A selected card is opaque; the others let the map show through.
         let alpha = if key.4 { 0xFF } else { 0xD0 };
-        let (fg, plate) = if key.1 {
+        let (fg, plate) = if key.5 {
+            (
+                [0xFF, 0xFF, 0xFF],
+                [NAV_BLUE[0], NAV_BLUE[1], NAV_BLUE[2], 0xFF],
+            )
+        } else if key.1 {
             ([0xE6, 0xE8, 0xEB], [0x11, 0x14, 0x18, alpha])
         } else {
             ([0x11, 0x14, 0x18], [0xFF, 0xFF, 0xFF, alpha])
         };
-        let text = if key.4 {
+        let text = if key.4 && !key.5 {
             format!("> {}", key.0)
         } else {
             key.0.clone()
@@ -404,6 +453,7 @@ impl Overlay {
                 scale_bits,
                 card.swatch,
                 card.selected,
+                false,
             );
             if self.cards[i].as_ref().is_none_or(|l| l.key != key) {
                 self.cards[i] = Some(self.make_label(device, queue, key, scale));
@@ -429,6 +479,74 @@ impl Overlay {
         shown
     }
 
+    /// Builds and positions the search panel (left, under the status line):
+    /// the query line, a notice, then the rows. Returns how many labels fit
+    /// above the attribution.
+    fn place_search(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        scale: f32,
+        night: bool,
+        view: &SearchView,
+    ) -> usize {
+        let scale_bits = scale.to_bits();
+        let mut lines: Vec<(String, bool)> = vec![(format!("{}▌", view.query), false)];
+        if let Some(n) = view.notice {
+            lines.push((n.to_string(), false));
+        }
+        for (text, selected) in view.rows.iter().take(MAX_SEARCH_ROWS) {
+            lines.push((text.clone(), *selected));
+        }
+        self.search.resize_with(lines.len(), || None);
+        let sc = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let margin = (8.0 * sc).min(size.0.min(size.1) as f32 / 4.0);
+        let gap = 4.0 * sc;
+        let (sw, sh) = (size.0 as f32, size.1 as f32);
+        let status_h = self.status.as_ref().map_or(0.0, |l| {
+            place_label(Anchor::TopLeft, size, l.size, scale)[3]
+        });
+        let attr_h = self.attribution.as_ref().map_or(0.0, |l| l.size.1 as f32);
+        let top = search_panel_top(size, scale, status_h);
+        let floor = search_floor(size, scale, attr_h);
+        for (i, (text, selected)) in lines.iter().enumerate() {
+            // Row 0 is the query line, kept opaque like a selected card.
+            let key = (text.clone(), night, scale_bits, None, i == 0, *selected);
+            if self.search[i].as_ref().is_none_or(|l| l.key != key) {
+                self.search[i] = Some(self.make_label(device, queue, key, scale));
+            }
+        }
+        let heights: Vec<f32> = self
+            .search
+            .iter()
+            .flatten()
+            .map(|l| {
+                let fit = ((sw - 2.0 * margin) / l.size.0.max(1) as f32).min(1.0);
+                l.size.1 as f32 * fit
+            })
+            .collect();
+        let shown = rows_that_fit(top, floor, gap, &heights);
+        let mut y = top;
+        for label in self.search.iter().flatten().take(shown) {
+            let fit = ((sw - 2.0 * margin) / label.size.0.max(1) as f32).min(1.0);
+            let (w, h) = (label.size.0 as f32 * fit, label.size.1 as f32 * fit);
+            let to_ndc = |x: f32, y: f32| [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0];
+            let (a, b) = (to_ndc(margin, y), to_ndc(margin + w, y + h));
+            let mut bytes = [0u8; 16];
+            for (k, v) in [a[0], a[1], b[0], b[1]].iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            queue.write_buffer(&label.uniform, 0, &bytes);
+            y += h + gap;
+        }
+        shown
+    }
+
     /// Draws the labels over `view`, which is `size` physical pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -442,6 +560,7 @@ impl Overlay {
         status: &str,
         attribution: &str,
         cards: &[CardView],
+        search: Option<&SearchView>,
     ) {
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -451,7 +570,7 @@ impl Overlay {
             (Anchor::TopLeft, status),
             (Anchor::BottomRight, attribution),
         ] {
-            let key = (text.to_string(), night, scale_bits, None, false);
+            let key = (text.to_string(), night, scale_bits, None, false, false);
             let slot = if anchor == Anchor::TopLeft {
                 &self.status
             } else {
@@ -482,7 +601,14 @@ impl Overlay {
             }
             queue.write_buffer(&label.uniform, 0, &bytes);
         }
-        let shown = self.place_cards(device, queue, size, scale, night, cards);
+        // The route cards stay hidden while the search box is open.
+        let (shown, search_shown) = match search {
+            Some(v) => (0, self.place_search(device, queue, size, scale, night, v)),
+            None => (
+                self.place_cards(device, queue, size, scale, night, cards),
+                0,
+            ),
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("brumie overlay"),
         });
@@ -505,6 +631,10 @@ impl Overlay {
             });
             pass.set_pipeline(&self.pipeline);
             for label in self.cards.iter().take(shown).flatten() {
+                pass.set_bind_group(0, &label.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            for label in self.search.iter().take(search_shown).flatten() {
                 pass.set_bind_group(0, &label.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
@@ -611,6 +741,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn search_panel_stays_above_the_attribution() {
+        let (size, scale) = ((800u32, 600u32), 1.0f32);
+        let (status_h, line_h, attr_h) = (29.0f32, 29.0f32, 29.0f32);
+        let top = search_panel_top(size, scale, status_h);
+        let floor = search_floor(size, scale, attr_h);
+        // Query line plus 8 rows, and a very long list.
+        for n in [1usize, 5, 9, 40] {
+            let heights = vec![line_h; n];
+            let fit = rows_that_fit(top, floor, 4.0, &heights);
+            assert!(fit >= 1 && fit <= n, "{n}: {fit}");
+            let bottom = top + fit as f32 * line_h + (fit - 1) as f32 * 4.0;
+            assert!(
+                bottom <= floor,
+                "{n}: panel ends at {bottom}, floor {floor}"
+            );
+            assert!(floor <= 600.0 - 8.0 - attr_h);
+        }
+        // A tiny window shows fewer rows and never overlaps.
+        let heights = vec![line_h; 9];
+        let fit = rows_that_fit(top, 100.0, 4.0, &heights);
+        assert!(fit < 9);
+        assert_eq!(rows_that_fit(top, 10.0, 4.0, &heights), 0);
     }
 
     #[test]

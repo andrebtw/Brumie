@@ -6,6 +6,8 @@
 use crate::overlay::{Overlay, attribution_text, status_line};
 use crate::pack_source::LoadedPack;
 use crate::routing_ui::{RouteUi, UiKey};
+use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
+use brumie_core::geo::{project, unproject};
 use brumie_core::routing::RoutingSource;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
@@ -15,7 +17,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::Key;
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 /// Zoom levels per mouse wheel line.
@@ -44,6 +46,7 @@ pub struct App {
     cursor: Option<PhysicalPosition<f64>>,
     dragging: bool,
     route_ui: RouteUi,
+    search: SearchUi,
     gfx: Option<Gfx>,
     error: Option<String>,
 }
@@ -67,6 +70,7 @@ impl App {
             cursor: None,
             dragging: false,
             route_ui: RouteUi::new(),
+            search: SearchUi::new(),
             gfx: None,
             error: None,
         }
@@ -191,6 +195,7 @@ impl App {
             &self.status,
             &self.attribution,
             &self.route_ui.cards(),
+            self.search.view().as_ref(),
         );
         g.window.pre_present_notify();
         g.queue.present(frame);
@@ -217,6 +222,60 @@ impl App {
         self.routes_changed();
     }
 
+    /// Runs one key through `route_key` and acts on the result.
+    fn handle_key(&mut self, named: Option<SearchKey>, text: Option<&str>) {
+        // The reference for ranking is the map centre; it stays in this
+        // function and is never printed.
+        let reference = unproject(self.camera.center);
+        match route_key(self.search.is_open(), named, text) {
+            KeyAction::None => {}
+            KeyAction::Open => {
+                self.search.open(self.pack.search().is_some());
+                self.request_redraw();
+            }
+            KeyAction::SearchText(t) => {
+                let idx = self.pack.search();
+                if self.search.on_text(idx.as_ref(), t, reference) {
+                    self.request_redraw();
+                }
+            }
+            KeyAction::Search(key) => {
+                let idx = self.pack.search();
+                match self.search.on_key(idx.as_ref(), key, reference) {
+                    SearchOutcome::Ignored => {}
+                    SearchOutcome::Changed => self.request_redraw(),
+                    SearchOutcome::Picked(to) => self.pick_destination(to),
+                }
+            }
+            KeyAction::ToggleNight => {
+                self.is_night = !self.is_night;
+                self.request_redraw();
+            }
+            KeyAction::Route(key) => {
+                let section = self.pack.routing();
+                let src = section.as_ref().map(|s| s as &dyn RoutingSource);
+                if self.route_ui.on_key(src, key) {
+                    self.routes_changed();
+                }
+            }
+        }
+    }
+
+    /// A search result was chosen: it is the destination, the start is the
+    /// pending right-click or the map centre, and the map moves to it.
+    fn pick_destination(&mut self, to: brumie_core::geo::LonLat) {
+        let from = self
+            .route_ui
+            .pending_start()
+            .unwrap_or_else(|| unproject(self.camera.center));
+        match self.pack.routing() {
+            Some(section) => self.route_ui.set_route(&section, from, to),
+            None => self.route_ui.no_routing(),
+        }
+        self.camera.center = project(to);
+        self.routes_changed();
+    }
+
     fn request_redraw(&self) {
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
@@ -234,6 +293,56 @@ fn ui_key(c: &str) -> Option<UiKey> {
     }
     let d = c.parse::<u8>().ok()?;
     (1..=6).contains(&d).then_some(UiKey::Digit(d))
+}
+
+/// The typed text if it is printable: non-empty with no control character.
+fn typed_text(text: &str) -> Option<&str> {
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
+}
+
+/// What a key press does.
+#[derive(Debug, PartialEq)]
+enum KeyAction<'a> {
+    None,
+    /// `/`: open the search box.
+    Open,
+    /// Text typed into the open box.
+    SearchText(&'a str),
+    /// A named key for the open box.
+    Search(SearchKey),
+    ToggleNight,
+    Route(UiKey),
+}
+
+/// Decides where a key goes. While the search box is open it takes every
+/// key: T, H, N and digits are text, never route toggles. While closed, `/`
+/// opens it and the other keys act as before.
+fn route_key<'a>(
+    search_open: bool,
+    named: Option<SearchKey>,
+    text: Option<&'a str>,
+) -> KeyAction<'a> {
+    if search_open {
+        if let Some(k) = named {
+            return KeyAction::Search(k);
+        }
+        return text
+            .and_then(typed_text)
+            .map_or(KeyAction::None, KeyAction::SearchText);
+    }
+    let Some(c) = text else {
+        return KeyAction::None;
+    };
+    if named.is_some() {
+        return KeyAction::None;
+    }
+    if c == "/" {
+        KeyAction::Open
+    } else if c.eq_ignore_ascii_case("n") {
+        KeyAction::ToggleNight
+    } else {
+        ui_key(c).map_or(KeyAction::None, KeyAction::Route)
+    }
 }
 
 impl ApplicationHandler for App {
@@ -304,18 +413,21 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
-                if let Key::Character(c) = &event.logical_key {
-                    if c.eq_ignore_ascii_case("n") {
-                        self.is_night = !self.is_night;
-                        self.request_redraw();
-                    } else if let Some(key) = ui_key(c) {
-                        let section = self.pack.routing();
-                        let src = section.as_ref().map(|s| s as &dyn RoutingSource);
-                        if self.route_ui.on_key(src, key) {
-                            self.routes_changed();
-                        }
-                    }
-                }
+                let named = match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) => Some(SearchKey::Backspace),
+                    Key::Named(NamedKey::ArrowUp) => Some(SearchKey::Up),
+                    Key::Named(NamedKey::ArrowDown) => Some(SearchKey::Down),
+                    Key::Named(NamedKey::Enter) => Some(SearchKey::Enter),
+                    Key::Named(NamedKey::Escape) => Some(SearchKey::Escape),
+                    _ => None,
+                };
+                // Characters come from the logical key; Space and other
+                // named keys carry their text in `event.text`.
+                let text = match &event.logical_key {
+                    Key::Character(c) => Some(c.as_str()),
+                    _ => event.text.as_deref(),
+                };
+                self.handle_key(named, text);
             }
             _ => {}
         }
@@ -333,5 +445,74 @@ mod tests {
         assert_eq!(ui_key("3"), Some(UiKey::Digit(3)));
         assert_eq!(ui_key("7"), None);
         assert_eq!(ui_key("n"), None);
+    }
+
+    #[test]
+    fn typed_text_drops_control_chars() {
+        assert_eq!(typed_text("a"), Some("a"));
+        assert_eq!(typed_text("é"), Some("é"));
+        assert_eq!(typed_text(" "), Some(" "));
+        assert_eq!(typed_text(""), None);
+        assert_eq!(typed_text("\r"), None);
+        assert_eq!(typed_text("\u{8}"), None);
+        assert_eq!(typed_text("\u{7f}"), None);
+        assert_eq!(typed_text("a\u{1b}"), None);
+    }
+
+    #[test]
+    fn open_box_takes_every_key() {
+        // T, H, N, digits and any text go to the box, never to the route
+        // screen or the night toggle.
+        for t in ["t", "T", "h", "n", "N", "1", "6", "/", "é", " "] {
+            assert_eq!(
+                route_key(true, None, Some(t)),
+                KeyAction::SearchText(t),
+                "{t}"
+            );
+        }
+        // Control text is ignored.
+        assert_eq!(route_key(true, None, Some("\r")), KeyAction::None);
+        assert_eq!(route_key(true, None, None), KeyAction::None);
+        // Named keys go to on_key, whatever text they carry.
+        for k in [
+            SearchKey::Backspace,
+            SearchKey::Up,
+            SearchKey::Down,
+            SearchKey::Enter,
+            SearchKey::Escape,
+        ] {
+            assert_eq!(route_key(true, Some(k), Some("\r")), KeyAction::Search(k));
+            assert_eq!(route_key(true, Some(k), None), KeyAction::Search(k));
+        }
+    }
+
+    #[test]
+    fn closed_box_keys_behave_as_before() {
+        assert_eq!(route_key(false, None, Some("/")), KeyAction::Open);
+        assert_eq!(route_key(false, None, Some("n")), KeyAction::ToggleNight);
+        assert_eq!(route_key(false, None, Some("N")), KeyAction::ToggleNight);
+        assert_eq!(
+            route_key(false, None, Some("t")),
+            KeyAction::Route(UiKey::Tolls)
+        );
+        assert_eq!(
+            route_key(false, None, Some("H")),
+            KeyAction::Route(UiKey::Highways)
+        );
+        assert_eq!(
+            route_key(false, None, Some("3")),
+            KeyAction::Route(UiKey::Digit(3))
+        );
+        assert_eq!(route_key(false, None, Some("7")), KeyAction::None);
+        assert_eq!(route_key(false, None, Some("x")), KeyAction::None);
+        // Named keys do nothing while the box is closed.
+        assert_eq!(
+            route_key(false, Some(SearchKey::Enter), Some("\r")),
+            KeyAction::None
+        );
+        assert_eq!(
+            route_key(false, Some(SearchKey::Escape), None),
+            KeyAction::None
+        );
     }
 }

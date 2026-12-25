@@ -75,8 +75,10 @@ impl SearchUi {
         self.open
     }
 
-    pub fn open(&mut self) {
+    /// Opens the box. Without a search index the notice shows at once.
+    pub fn open(&mut self, has_index: bool) {
         self.open = true;
+        self.no_index = !has_index;
     }
 
     fn close(&mut self) {
@@ -271,7 +273,7 @@ mod tests {
 
     fn open_ui() -> SearchUi {
         let mut ui = SearchUi::new();
-        ui.open();
+        ui.open(true);
         ui
     }
 
@@ -397,7 +399,7 @@ mod tests {
             SearchOutcome::Changed
         );
         assert!(!ui.is_open());
-        ui.open();
+        ui.open(true);
         let v = ui.view().unwrap();
         assert!(v.query.is_empty() && v.rows.is_empty());
     }
@@ -434,6 +436,15 @@ mod tests {
             ui.on_key(None, SearchKey::Enter, REF),
             SearchOutcome::Ignored
         );
+    }
+
+    #[test]
+    fn no_index_notice_shows_on_open() {
+        let mut ui = SearchUi::new();
+        ui.open(false);
+        assert_eq!(ui.view().unwrap().notice, Some("no search data"));
+        ui.open(true);
+        assert_eq!(ui.view().unwrap().notice, None);
     }
 
     #[test]

@@ -7,7 +7,6 @@ mod app;
 mod overlay;
 mod pack_source;
 mod routing_ui;
-#[allow(dead_code)] // wired into the window in the next task
 mod search_ui;
 
 use clap::Parser;
