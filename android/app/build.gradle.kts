@@ -33,6 +33,12 @@ android {
         buildConfig = true
     }
 
+    // F-Droid: no dependency metadata blob (AGP encrypts it for Google Play).
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -73,6 +79,8 @@ fun rustInputs(): ConfigurableFileCollection = files(
     },
     repoRoot.resolve("Cargo.toml"),
     repoRoot.resolve("Cargo.lock"),
+    // A toolchain bump must rebuild the library.
+    repoRoot.resolve("rust-toolchain.toml"),
     repoRoot.resolve("testdata/dev.pub"),
 )
 
