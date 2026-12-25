@@ -517,6 +517,9 @@ impl Inner {
             return;
         };
         gpu.renderer = None;
+        // Anything the old device reports from here on (its loss, its drop)
+        // is stale.
+        self.gpu_errors.next_generation();
         let Some((device, queue)) = request_device(&gpu.adapter, &self.gpu_errors) else {
             self.surface = None;
             self.gpu = None;

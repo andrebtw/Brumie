@@ -16,7 +16,8 @@ pub enum GpuErrorKind {
     Validation,
     /// The GPU ran out of memory. The device is rebuilt.
     OutOfMemory,
-    /// Any other failure (device lost, driver error). The device is rebuilt.
+    /// Any other failure, including a lost device (driver reset). The device is
+    /// rebuilt.
     Internal,
 }
 
@@ -49,6 +50,8 @@ pub struct GpuErrors {
     count: AtomicU64,
     last: AtomicU8,
     fatal: AtomicBool,
+    /// Which device is current: a handler of an older device is ignored.
+    generation: AtomicU64,
 }
 
 impl GpuErrors {
@@ -57,6 +60,7 @@ impl GpuErrors {
             count: AtomicU64::new(0),
             last: AtomicU8::new(0),
             fatal: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -80,23 +84,45 @@ impl GpuErrors {
         GpuErrorKind::from_code(self.last.load(Ordering::Relaxed))
     }
 
+    /// Starts a new device generation: callbacks of the devices installed
+    /// before are ignored from now on (a replaced device must not request
+    /// its own replacement again).
+    pub fn next_generation(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// True once per fatal error: the device should be rebuilt.
     pub fn take_fatal(&self) -> bool {
         self.fatal.swap(false, Ordering::AcqRel)
     }
 }
 
-/// Routes `device`'s uncaptured errors into `errors`. The handler never
-/// panics and never formats the error.
+/// Routes `device`'s uncaptured errors and its loss into `errors`. The
+/// handlers never panic and never format the error or keep its text. A device
+/// destroyed on purpose is not an error, and neither is anything reported by a
+/// device of an older generation.
 pub fn install(device: &wgpu::Device, errors: Arc<GpuErrors>) {
+    let generation = errors.generation.load(Ordering::Acquire);
+    let e = errors.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        if e.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         let kind = match error {
             wgpu::Error::Validation { .. } => GpuErrorKind::Validation,
             wgpu::Error::OutOfMemory { .. } => GpuErrorKind::OutOfMemory,
             wgpu::Error::Internal { .. } => GpuErrorKind::Internal,
         };
-        errors.record(kind);
+        e.record(kind);
     }));
+    device.set_device_lost_callback(move |reason, _message| {
+        if reason == wgpu::DeviceLostReason::Destroyed
+            || errors.generation.load(Ordering::Acquire) != generation
+        {
+            return;
+        }
+        errors.record(GpuErrorKind::Internal);
+    });
 }
 
 #[cfg(test)]
@@ -164,5 +190,38 @@ mod tests {
         assert_eq!(errors.count(), 1);
         assert_eq!(errors.last(), Some(GpuErrorKind::Validation));
         assert!(!errors.take_fatal());
+    }
+
+    #[test]
+    fn destroyed_and_stale_devices_request_no_recovery() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        else {
+            eprintln!("no Vulkan fallback adapter: skipped");
+            return;
+        };
+        let make =
+            || pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok();
+        let errors = GpuErrors::new();
+        let Some((old, _q)) = make() else { return };
+        install(&old, errors.clone());
+        old.destroy();
+        let _ = old.poll(wgpu::PollType::wait_indefinitely());
+        assert!(!errors.take_fatal(), "destroy is not an error");
+        // A replaced device: its later errors and its drop are ignored.
+        let Some((older, _q2)) = make() else { return };
+        install(&older, errors.clone());
+        errors.next_generation();
+        drop(older);
+        assert!(!errors.take_fatal(), "a stale device asked for recovery");
+        assert_eq!(errors.count(), 0);
     }
 }
