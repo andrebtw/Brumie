@@ -9,7 +9,9 @@
 //! of the nearest BAN address row within 1 km, else the nearest commune
 //! entry ([`Locator`]); with no commune at all (no BAN row and no OSM town),
 //! OSM roads and addresses are skipped and localities and places have no
-//! commune. Stats carry counts only, never names or positions.
+//! commune. Named places with the same category and normalized name within
+//! 300 m of a kept one are merged into it (the first object, in input
+//! order). Stats carry counts only, never names or positions.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,6 +43,10 @@ const BAN_ROW_NEAR_M: f64 = 1_000.0;
 const ROW_CELL_DEG: f64 = 0.002;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
+/// A named place within this of a kept place with the same category and
+/// normalized name is the same place (bus stop poles, platforms, an object
+/// mapped as both node and area).
+const SAME_PLACE_M: f64 = 300.0;
 /// OSM `place` values that are communes.
 const COMMUNE_PLACES: [&str; 3] = ["city", "town", "village"];
 
@@ -85,6 +91,9 @@ pub struct SearchStats {
     pub osm_address_near_ban: usize,
     pub localities: usize,
     pub places: usize,
+    /// Named places merged into a same-named place of the same category
+    /// within 300 m.
+    pub places_merged: usize,
 }
 
 impl fmt::Display for SearchStats {
@@ -94,7 +103,7 @@ impl fmt::Display for SearchStats {
             "communes {} (OSM-only {}), streets {} (lieux-dits {}, from nom_ld {}, \
              OSM roads {}, from OSM addresses {}), OSM roads near a BAN twin {}, \
              OSM numbers added {} (BAN twins dropped {}, into a nearby BAN street {}), \
-             localities {}, places {}",
+             localities {}, places {} (merged {})",
             self.communes,
             self.osm_communes,
             self.streets,
@@ -108,6 +117,7 @@ impl fmt::Display for SearchStats {
             self.osm_address_near_ban,
             self.localities,
             self.places,
+            self.places_merged,
         )
     }
 }
@@ -570,10 +580,23 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
         stats.localities += 1;
     }
 
+    // Kept positions of named places by (category, normalized name).
+    let mut kept: HashMap<(u16, String), Vec<LonLat>> = HashMap::new();
     for poi in &osm.pois {
         let Some(cat) = category(poi.category) else {
             continue;
         };
+        if let Some(name) = &poi.name {
+            let norm = normalized(name);
+            if !norm.is_empty() {
+                let seen = kept.entry((poi.category, norm)).or_default();
+                if seen.iter().any(|&q| distance_m(q, poi.pos) <= SAME_PLACE_M) {
+                    stats.places_merged += 1;
+                    continue;
+                }
+                seen.push(poi.pos);
+            }
+        }
         let ci = locator.commune(poi.pos);
         let c = ci.map(|i| &communes.list[i]);
         b.add(BuildEntry {

@@ -608,3 +608,67 @@ fn nom_ld_becomes_lieu_dit() {
     let r = search(&idx, "les granges clermont", P, &mut scratch, 8);
     assert_eq!(r.first().map(|r| r.entry.name), Some("Les Granges"));
 }
+
+#[test]
+fn same_named_places_within_300m_merge() {
+    let bus = category_id("bus");
+    let station = category_id("gare");
+    let fuel = category_id("essence");
+    let poi = |name: Option<&str>, category: u16, pos: LonLat| OsmPoi {
+        name: name.map(Into::into),
+        category,
+        pos,
+    };
+    let osm = OsmSearchData {
+        pois: vec![
+            // One stop: three objects within 300 m of the first, spelled
+            // with different case and accents.
+            poi(Some("Gare Routière"), bus, P),
+            poi(Some("GARE ROUTIERE"), bus, north(P, 120.0)),
+            poi(Some("Gare routière"), bus, north(P, 290.0)),
+            // 500 m from the first: a stop of its own.
+            poi(Some("Gare Routière"), bus, north(P, 500.0)),
+            // Same name, other category: kept.
+            poi(Some("Gare Routière"), station, north(P, 50.0)),
+            // Same name far away: kept.
+            poi(Some("Gare Routière"), bus, north(P, 5000.0)),
+            // Unnamed places never merge.
+            poi(None, fuel, north(P, 1000.0)),
+            poi(None, fuel, north(P, 1020.0)),
+        ],
+        ..OsmSearchData::default()
+    };
+    let ban = vec![clermont(10, "", "Rue Blatin", P)];
+    let (bytes, stats) = build_search(&ban, &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    let places: Vec<_> = entries(&idx)
+        .into_iter()
+        .filter(|(_, e)| e.kind == EntryKind::Place)
+        .collect();
+    let stops: Vec<_> = places.iter().filter(|(_, e)| e.category == bus).collect();
+    assert_eq!(stops.len(), 3, "bus stops after merging");
+    assert!(close(stops[0].1.pos, P), "merged stop at the first object");
+    assert_eq!(stops[0].1.name, "Gare Routière", "first object's name");
+    assert!(close(stops[1].1.pos, north(P, 500.0)), "500 m stop kept");
+    assert_eq!(
+        places.iter().filter(|(_, e)| e.category == station).count(),
+        1,
+        "other category kept"
+    );
+    assert_eq!(
+        places.iter().filter(|(_, e)| e.category == fuel).count(),
+        2,
+        "unnamed kept"
+    );
+    assert_eq!(stats.places, 6);
+    assert_eq!(stats.places_merged, 2);
+
+    // Search shows the stop once.
+    let mut scratch = SearchScratch::new();
+    let r = search(&idx, "gare routiere", P, &mut scratch, 8);
+    let near: Vec<_> = r
+        .iter()
+        .filter(|r| r.entry.category == bus && r.entry.name == "Gare Routière")
+        .collect();
+    assert_eq!(near.len(), 3, "one row per merged stop");
+}
