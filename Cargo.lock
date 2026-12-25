@@ -254,6 +254,7 @@ dependencies = [
  "brumie-core",
  "clap",
  "ed25519-dalek",
+ "flate2",
  "osmpbf",
  "rand_core",
 ]
