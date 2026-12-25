@@ -1,6 +1,7 @@
 # Test data
 
 Map data © OpenStreetMap contributors, ODbL 1.0.
+Tiles © OpenMapTiles.
 Adresses: Base Adresse Nationale, Licence Ouverte 2.0.
 
 - `clermont.brumiepack`: central Clermont-Ferrand map pack (pack id `clermont`), with a map-tiles section, a Routing section and a Search section (all built by the packer from the same extract and bounds), signed with the dev key `dev.pub` (key id 0). Dev key only, never used for releases.
@@ -11,4 +12,5 @@ Adresses: Base Adresse Nationale, Licence Ouverte 2.0.
   cargo run -p brumie-packer --release -- add-search --pack testdata/clermont.brumiepack --search data/tmp/clermont.search --ban-date 20261225 --key keys/dev.secret --key-id 0 --out testdata/clermont.brumiepack.new
   mv testdata/clermont.brumiepack.new testdata/clermont.brumiepack
   ```
+  The manifest attribution is `© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale`; re-running `add-search` is also how the fixture is re-signed after an attribution change.
 - Tiles are OpenMapTiles-schema: © OpenMapTiles.

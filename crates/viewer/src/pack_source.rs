@@ -178,6 +178,12 @@ mod tests {
     }
 
     #[test]
+    fn fixture_credits_openmaptiles() {
+        let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
+        assert!(p.manifest().attribution.contains("© OpenMapTiles"));
+    }
+
+    #[test]
     fn rejects_untrusted() {
         let e = load_pack(&testdata("clermont.brumiepack"), &[])
             .err()

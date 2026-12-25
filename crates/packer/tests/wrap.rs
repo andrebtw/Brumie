@@ -83,7 +83,10 @@ fn keygen_then_wrap_roundtrip() {
     assert_eq!(pack.manifest().pack_id, "test");
     assert_eq!(pack.manifest().osm_date, 20261201);
     assert_eq!(pack.manifest().ban_date, 0);
-    assert_eq!(pack.manifest().attribution, "© OpenStreetMap contributors");
+    assert_eq!(
+        pack.manifest().attribution,
+        "© OpenStreetMap contributors · © OpenMapTiles"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -270,7 +273,7 @@ fn committed_fixture_verifies_with_dev_key() {
     assert_eq!(pack.manifest().pack_id, "clermont");
     assert_eq!(
         pack.manifest().attribution,
-        "© OpenStreetMap contributors · Base Adresse Nationale"
+        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
     );
     assert!(pack.section(SectionKind::MapTiles).is_some());
     assert!(pack.section(SectionKind::Routing).is_some());
@@ -440,7 +443,7 @@ fn add_search_keeps_other_sections() {
     assert_eq!(m.ban_date, 20261220);
     assert_eq!(
         m.attribution,
-        "© OpenStreetMap contributors · Base Adresse Nationale"
+        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
     );
 
     // Running it again on the new pack replaces the Search section.
@@ -528,7 +531,7 @@ fn wrap_search_sets_ban_attribution() {
     assert_eq!(pack.manifest().ban_date, 20261220);
     assert_eq!(
         pack.manifest().attribution,
-        "© OpenStreetMap contributors · Base Adresse Nationale"
+        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

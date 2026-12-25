@@ -65,7 +65,7 @@ fn fixture_credits_ban() {
     let m = pack.manifest();
     assert_eq!(
         m.attribution,
-        "© OpenStreetMap contributors · Base Adresse Nationale"
+        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
     );
     assert_ne!(m.ban_date, 0, "fixture has a BAN date");
 }

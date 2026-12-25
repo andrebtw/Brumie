@@ -12,7 +12,7 @@ use brumie_core::pack::Manifest;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 use wgpu::util::DeviceExt;
 
-const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors";
+const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors · © OpenMapTiles";
 
 /// `20261223` as `2026-12-23`.
 pub fn format_date(d: u32) -> String {
@@ -682,11 +682,11 @@ mod tests {
     fn attribution_falls_back_when_empty() {
         assert_eq!(
             attribution_text(&manifest("")),
-            "© OpenStreetMap contributors"
+            "© OpenStreetMap contributors · © OpenMapTiles"
         );
         assert_eq!(
             attribution_text(&manifest("  ")),
-            "© OpenStreetMap contributors"
+            "© OpenStreetMap contributors · © OpenMapTiles"
         );
         assert_eq!(attribution_text(&manifest("© OSM x")), "© OSM x");
     }

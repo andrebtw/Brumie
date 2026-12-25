@@ -21,9 +21,10 @@ use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 
-const ATTRIBUTION: &str = "© OpenStreetMap contributors";
+const ATTRIBUTION: &str = "© OpenStreetMap contributors · © OpenMapTiles";
 /// Attribution of a pack whose Search section uses BAN addresses.
-const ATTRIBUTION_BAN: &str = "© OpenStreetMap contributors · Base Adresse Nationale";
+const ATTRIBUTION_BAN: &str =
+    "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale";
 
 #[derive(Parser)]
 #[command(version, about)]
