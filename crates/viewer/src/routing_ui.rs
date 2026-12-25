@@ -133,6 +133,23 @@ impl RouteUi {
         true
     }
 
+    /// The start point when exactly one click was made.
+    #[allow(dead_code)] // wired into the window in the next task
+    pub fn pending_start(&self) -> Option<LonLat> {
+        match self.stage {
+            Stage::HasStart(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Shows the routes from `from` to `to`, replacing whatever was there.
+    #[allow(dead_code)] // wired into the window in the next task
+    pub fn set_route(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
+        self.clear();
+        self.stage = Stage::Done { from, to };
+        self.compute(src, from, to);
+    }
+
     /// Computes the choices for the current toggles and saves them.
     fn compute(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
         let t0 = Instant::now();
@@ -324,6 +341,30 @@ mod tests {
         assert!(text[2].contains(" km"));
         assert!(!ui.lines().is_empty());
         assert_eq!(ui.lines().len(), text.len() - 2);
+    }
+
+    #[test]
+    fn set_route_computes_cards() {
+        let (pack, mut ui) = fixture_ui();
+        let src = pack.routing().expect("routing");
+        click(&mut ui, &src, JAUDE);
+        ui.set_route(&src, JAUDE, STATION);
+        let text = ui.cards_text();
+        assert!(text[2].starts_with("1 "));
+        assert!(!ui.lines().is_empty());
+        assert_eq!(ui.pending_start(), None);
+    }
+
+    #[test]
+    fn pending_start_after_one_click() {
+        let (pack, mut ui) = fixture_ui();
+        let src = pack.routing().expect("routing");
+        assert_eq!(ui.pending_start(), None);
+        click(&mut ui, &src, JAUDE);
+        let p = ui.pending_start().expect("start set");
+        assert!((p.lon - JAUDE.lon).abs() < 1e-6 && (p.lat - JAUDE.lat).abs() < 1e-6);
+        click(&mut ui, &src, STATION);
+        assert_eq!(ui.pending_start(), None);
     }
 
     #[test]
