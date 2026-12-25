@@ -30,9 +30,24 @@ pub struct LoadedPack {
     key_id: u8,
 }
 
+/// Attribution shown when a pack's manifest leaves it blank: the ODbL credit
+/// must be on every map screen (CLAUDE.md rule 6).
+pub const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors · © OpenMapTiles";
+
+/// The manifest's attribution, or [`FALLBACK_ATTRIBUTION`] when it is blank.
+pub fn attribution_text(manifest: &Manifest) -> &str {
+    if manifest.attribution.trim().is_empty() {
+        FALLBACK_ATTRIBUTION
+    } else {
+        &manifest.attribution
+    }
+}
+
 /// Why a pack could not be loaded. `Io` carries the OS error only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
+    /// The file could not be opened or mapped. The message is the OS error
+    /// with a short prefix; it never includes the path.
     Io(String),
     Pack(PackError),
     NoMapSection,
@@ -66,6 +81,12 @@ impl LoadedPack {
     /// True only when the verifying key is one of core's `TRUSTED_KEYS`.
     pub fn is_official(&self) -> bool {
         self.official
+    }
+
+    /// The attribution to show on the map: the manifest's, or
+    /// [`FALLBACK_ATTRIBUTION`] when it is blank. Never empty.
+    pub fn attribution(&self) -> &str {
+        attribution_text(&self.manifest)
     }
 
     /// Start position from the PMTiles header: world point and zoom.
@@ -114,6 +135,13 @@ pub fn read_public_key(path: &Path) -> Result<PublicKey, String> {
     Ok(PublicKey(key))
 }
 
+/// Whether a pack the `TRUSTED_KEYS` rejected with `first` is retried with
+/// `extra_keys`: only when its key is unknown. A pack signed by a trusted key
+/// whose signature fails stays `BadSignature`, never `UnknownKey`.
+fn try_extra_keys(first: &PackError, extra_keys: &[(u8, PublicKey)]) -> bool {
+    matches!(first, PackError::UnknownKey(_)) && !extra_keys.is_empty()
+}
+
 /// Maps, opens and fully verifies a pack. Only `TRUSTED_KEYS` are trusted,
 /// plus `extra_keys` (development keys given on the command line). `LoadError`'s
 /// `Display` is the reason to show the user.
@@ -121,20 +149,20 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
     let file = File::open(path).map_err(|e| LoadError::Io(format!("cannot open pack: {e}")))?;
     // SAFETY: the map is read-only and private to this process. As with any
     // mmap, another process truncating the file while it is mapped could
-    // fault; we accept that for a local desktop viewer. Section hashes are
-    // checked below before any content is used.
+    // fault. We accept that: the desktop viewer opens a local file the user
+    // chose, and the Android app maps its own copy in its private storage,
+    // which no other app can write. Section hashes are checked below before
+    // any content is used.
     let mmap =
         unsafe { Mmap::map(&file) }.map_err(|e| LoadError::Io(format!("cannot map pack: {e}")))?;
 
     let (manifest, official, key_id, tiles, routing, search, header) = {
         let (pack, official) = match Pack::open(&mmap, TRUSTED_KEYS) {
             Ok(p) => (p, true),
-            Err(first) => {
-                if extra_keys.is_empty() {
-                    return Err(first.into());
-                }
+            Err(first) if try_extra_keys(&first, extra_keys) => {
                 (Pack::open(&mmap, extra_keys)?, false)
             }
+            Err(first) => return Err(first.into()),
         };
         pack.verify_sections()?;
         let section = pack
@@ -248,6 +276,68 @@ mod tests {
     fn fixture_key_id_is_dev() {
         let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
         assert_eq!(p.key_id(), 0);
+    }
+
+    /// Re-signs the fixture's map section into a new pack with
+    /// `attribution`, signed by a test key with id 7, and loads it.
+    fn load_with_attribution(attribution: &str) -> LoadedPack {
+        use brumie_core::pack::{PackInfo, write_pack};
+        use ed25519_dalek::SigningKey;
+        let fixture = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).unwrap();
+        let tiles = fixture.mmap[fixture.tiles.clone()].to_vec();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let bytes = write_pack(
+            &PackInfo {
+                pack_id: "blank".into(),
+                build_date: 20261225,
+                osm_date: 20261220,
+                ban_date: 0,
+                attribution: attribution.into(),
+            },
+            &[(SectionKind::MapTiles, &tiles)],
+            7,
+            &key,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "brumie-host-attr-{}-{}",
+            attribution.len(),
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blank.brumiepack");
+        std::fs::write(&path, &bytes).unwrap();
+        let public = PublicKey(key.verifying_key().to_bytes());
+        let pack = load_pack(&path, &[(7, public)]).expect("loads");
+        let _ = std::fs::remove_dir_all(&dir);
+        pack
+    }
+
+    #[test]
+    fn blank_attribution_falls_back_to_the_odbl_credit() {
+        for blank in ["", "   "] {
+            let p = load_with_attribution(blank);
+            assert_eq!(p.attribution(), FALLBACK_ATTRIBUTION);
+            assert_eq!(p.manifest().attribution, blank);
+        }
+        let p = load_with_attribution("© OSM x");
+        assert_eq!(p.attribution(), "© OSM x");
+    }
+
+    #[test]
+    fn fixture_attribution_is_the_manifest_one() {
+        let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
+        assert_eq!(p.attribution(), p.manifest().attribution);
+    }
+
+    #[test]
+    fn extra_keys_only_for_an_unknown_key() {
+        let extra = [dev_key()];
+        assert!(try_extra_keys(&PackError::UnknownKey(0), &extra));
+        assert!(!try_extra_keys(&PackError::UnknownKey(0), &[]));
+        // A trusted key whose signature fails must stay "tampered".
+        assert!(!try_extra_keys(&PackError::BadSignature, &extra));
+        assert!(!try_extra_keys(&PackError::BadMagic, &extra));
+        assert!(!try_extra_keys(&PackError::Truncated, &extra));
     }
 
     #[test]

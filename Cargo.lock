@@ -341,6 +341,7 @@ version = "0.0.0"
 dependencies = [
  "brumie-core",
  "brumie-render-wgpu",
+ "ed25519-dalek",
  "memmap2 0.9.12",
 ]
 

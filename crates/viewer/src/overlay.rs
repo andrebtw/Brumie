@@ -12,8 +12,6 @@ use brumie_core::pack::Manifest;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 use wgpu::util::DeviceExt;
 
-const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors · © OpenMapTiles";
-
 /// `20261223` as `2026-12-23`.
 pub fn format_date(d: u32) -> String {
     format!("{:04}-{:02}-{:02}", d / 10_000, d / 100 % 100, d % 100)
@@ -33,13 +31,10 @@ pub fn status_line(official: bool, m: &Manifest) -> String {
     )
 }
 
-/// The manifest's attribution, or the ODbL default when it is empty.
+/// The manifest's attribution, or the ODbL default when it is empty (the
+/// same rule as [`brumie_host::LoadedPack::attribution`]).
 pub fn attribution_text(m: &Manifest) -> String {
-    if m.attribution.trim().is_empty() {
-        FALLBACK_ATTRIBUTION.to_string()
-    } else {
-        m.attribution.clone()
-    }
+    brumie_host::attribution_text(m).to_string()
 }
 
 /// CPU text rasterizer. Straight-alpha RGBA output on a translucent plate.

@@ -108,7 +108,8 @@ impl PackHandle {
 
 #[uniffi::export]
 impl PackHandle {
-    /// Identity, dates, attribution and signer of the pack.
+    /// Identity, dates, attribution and signer of the pack. The attribution
+    /// is never empty: a blank one becomes the ODbL default.
     pub fn info(&self) -> PackInfo {
         let m = self.pack.manifest();
         PackInfo {
@@ -116,11 +117,11 @@ impl PackHandle {
             build_date: m.build_date,
             osm_date: m.osm_date,
             ban_date: m.ban_date,
-            attribution: m.attribution.clone(),
-            signature: if self.pack.key_id() == 0 {
-                Signature::Development
-            } else {
+            attribution: self.pack.attribution().to_string(),
+            signature: if self.pack.is_official() {
                 Signature::Official
+            } else {
+                Signature::Development
             },
         }
     }
