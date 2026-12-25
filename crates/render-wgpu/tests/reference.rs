@@ -354,3 +354,103 @@ fn tile_budget_spreads_work() {
     let i = ((h / 2) * w + w / 2) * 4;
     assert_eq!(frames[0].rgba[i..i + 4], full[i..i + 4]);
 }
+
+/// Fraction of `img`'s pixels that are exactly the style background.
+fn background_fraction(img: &[u8], style: &Style) -> f64 {
+    let bg = style.background.0;
+    let px = img.as_chunks::<4>().0;
+    px.iter().filter(|p| **p == bg).count() as f64 / px.len() as f64
+}
+
+/// Renders `from` with every tile, then `to` with one new tile per frame,
+/// and returns (first budgeted frame, its pending count, `to` fully drawn).
+fn zoom_crossing(from: f64, to: f64, name: &str) -> Option<(Vec<u8>, usize, Vec<u8>)> {
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    let camera = Camera {
+        width: 768,
+        height: 768,
+        ..camera
+    };
+    let style = Style::day();
+    let at = |zoom| Camera { zoom, ..camera };
+    let Some(frames) = brumie_render_wgpu::render_frame_sequence(
+        &[(at(from), usize::MAX), (at(to), 1)],
+        &style,
+        &tiles,
+    ) else {
+        eprintln!("SKIPPED {name}: no wgpu adapter available");
+        return None;
+    };
+    let full = render_to_rgba(&at(to), &style, &tiles).expect("adapter available above");
+    let budgeted = &frames[1];
+    Some((budgeted.rgba.clone(), budgeted.pending_tiles, full))
+}
+
+/// Asserts the budgeted frame shows about as much map as the full frame:
+/// cached meshes of the previous zoom fill the tiles still pending.
+fn assert_no_holes(name: &str, from: f64, to: f64) {
+    let Some((budgeted, pending, full)) = zoom_crossing(from, to, name) else {
+        return;
+    };
+    let style = Style::day();
+    let (b, f) = (
+        background_fraction(&budgeted, &style),
+        background_fraction(&full, &style),
+    );
+    eprintln!("{name}: pending {pending}, background {b:.3} budgeted vs {f:.3} full");
+    assert!(
+        pending > 0,
+        "{name}: no tile pending, the test proves nothing"
+    );
+    assert!(
+        b <= f + 0.05,
+        "{name}: {:.1} % background pixels, {:.1} % in the full frame",
+        b * 100.0,
+        f * 100.0
+    );
+}
+
+#[test]
+fn zoom_in_past_the_pack_max_keeps_the_map() {
+    // The fixture's tiles stop at z14: from 14.5 to 15.5 the tile ids stay
+    // the same, only the style zoom changes (double-tap while overzoomed).
+    assert_no_holes("zoom_in_past_the_pack_max_keeps_the_map", 14.5, 15.5);
+}
+
+#[test]
+fn zoom_in_within_the_pack_keeps_the_map() {
+    // 13.0 to 14.0: new z14 tiles, drawn from their cached z13 parents.
+    assert_no_holes("zoom_in_within_the_pack_keeps_the_map", 13.0, 14.0);
+}
+
+#[test]
+fn zoom_out_within_the_pack_keeps_the_center() {
+    // 14.0 to 13.0: the z13 tiles are drawn from their cached z14 children
+    // where there are some; the area the z14 frame never covered may stay
+    // empty, so only the center region is checked.
+    let name = "zoom_out_within_the_pack_keeps_the_center";
+    let Some((budgeted, pending, full)) = zoom_crossing(14.0, 13.0, name) else {
+        return;
+    };
+    assert!(
+        pending > 0,
+        "{name}: no tile pending, the test proves nothing"
+    );
+    // The middle half of the frame, which the z14 frame covered.
+    let crop = |img: &[u8]| -> Vec<u8> {
+        let (w, h) = (768usize, 768usize);
+        let mut out = Vec::new();
+        for y in h / 4..3 * h / 4 {
+            out.extend_from_slice(&img[(y * w + w / 4) * 4..(y * w + 3 * w / 4) * 4]);
+        }
+        out
+    };
+    let style = Style::day();
+    let (b, f) = (
+        background_fraction(&crop(&budgeted), &style),
+        background_fraction(&crop(&full), &style),
+    );
+    eprintln!("{name}: pending {pending}, center background {b:.3} budgeted vs {f:.3} full");
+    assert!(b <= f + 0.05, "{name}: center {b:.3} background vs {f:.3}");
+}

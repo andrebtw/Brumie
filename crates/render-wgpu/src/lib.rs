@@ -389,9 +389,11 @@ impl MapRenderer {
     ///
     /// Prepares (decodes, tessellates, uploads) at most `max_new_tiles`
     /// uncached tiles, the most central first; the other visible tiles that
-    /// are not cached yet are left out of this frame and counted in
-    /// [`RenderOutcome::pending_tiles`]. `usize::MAX` prepares every visible
-    /// tile at once.
+    /// are not cached yet are counted in [`RenderOutcome::pending_tiles`] and
+    /// drawn this frame from cached meshes of the same area at another zoom
+    /// (same tile at another style zoom, an ancestor, or children of the
+    /// same style generation) where there are some. `usize::MAX` prepares
+    /// every visible tile at once.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -439,46 +441,67 @@ impl MapRenderer {
         }
 
         // Per-tile transforms and scissor rects. In Plan 1 `source == draw`;
-        // the mesh is in source-tile units placed at the draw tile.
-        let mut draws: Vec<(CacheKey, [u32; 4], u32)> = Vec::with_capacity(requests.len());
+        // the mesh is in source-tile units placed at the draw tile. A visible
+        // tile that is not prepared yet is filled, clipped to its own rect,
+        // with cached meshes of another zoom (see `fallback_tiles`), so a
+        // whole-zoom crossing under a tile budget leaves no empty squares.
+        // With an unlimited budget no tile is pending and nothing changes.
+        let mut draws: Vec<(CacheKey, [u32; 4], u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
         self.staging.clear();
-        for req in &requests {
+        let (fw, fh) = (w as f32, h as f32);
+        for (i, req) in requests.iter().enumerate() {
             let key = CacheKey {
                 tile: req.source,
                 generation,
                 style_zoom: zs,
             };
-            if !matches!(self.cache.peek(&key), Some(Some(_))) {
-                continue;
-            }
-            let o = tile_origin(req.draw);
-            let s = tile_size(req.draw.z);
-            let p0 = camera.world_to_screen(o);
-            let p1 = camera.world_to_screen(WorldPoint {
-                x: o.x + s,
-                y: o.y + s,
-            });
-            let clampx = |v: f32| v.round().clamp(0.0, w as f32) as u32;
-            let clampy = |v: f32| v.round().clamp(0.0, h as f32) as u32;
-            let (x0, x1, y0, y1) = (clampx(p0[0]), clampx(p1[0]), clampy(p0[1]), clampy(p1[1]));
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let (fw, fh) = (w as f32, h as f32);
-            let u = TileUniform {
-                scale: [
-                    (p1[0] - p0[0]) / MESH_EXTENT * 2.0 / fw,
-                    -(p1[1] - p0[1]) / MESH_EXTENT * 2.0 / fh,
-                ],
-                offset: [p0[0] * 2.0 / fw - 1.0, 1.0 - p0[1] * 2.0 / fh],
-                srgb_target: if srgb { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
+            let meshes = match self.cache.peek(&key) {
+                Some(Some(_)) => [Some(key), None, None, None],
+                Some(None) => continue,
+                // Fallbacks assume `source == draw`, true until world copies.
+                None if req.draw == req.source => {
+                    fallback_tiles(&self.cache, req.source, generation, zs)
+                }
+                None => continue,
             };
-            let offset = self.staging.len() as u32;
-            self.staging.extend_from_slice(bytemuck::bytes_of(&u));
-            self.staging
-                .resize(offset as usize + self.uniform_stride as usize, 0);
-            draws.push((key, [x0, y0, x1 - x0, y1 - y0], offset));
+            let clip = screen_rect(camera, req.draw, w, h);
+            // One uniform slot stays free for each later visible tile, so
+            // fallbacks never push a prepared tile out of the frame.
+            let reserved = requests.len() - i - 1;
+            for mesh in meshes.into_iter().flatten() {
+                if draws.len() + reserved >= MAX_VISIBLE_TILES {
+                    break;
+                }
+                let (p0, p1) = tile_screen(camera, mesh.tile);
+                let [x0, y0, x1, y1] = if mesh.tile == req.draw {
+                    clip
+                } else {
+                    let [ax0, ay0, ax1, ay1] = screen_rect(camera, mesh.tile, w, h);
+                    [
+                        ax0.max(clip[0]),
+                        ay0.max(clip[1]),
+                        ax1.min(clip[2]),
+                        ay1.min(clip[3]),
+                    ]
+                };
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let u = TileUniform {
+                    scale: [
+                        (p1[0] - p0[0]) / MESH_EXTENT * 2.0 / fw,
+                        -(p1[1] - p0[1]) / MESH_EXTENT * 2.0 / fh,
+                    ],
+                    offset: [p0[0] * 2.0 / fw - 1.0, 1.0 - p0[1] * 2.0 / fh],
+                    srgb_target: if srgb { 1.0 } else { 0.0 },
+                    _pad: [0.0; 3],
+                };
+                let offset = self.staging.len() as u32;
+                self.staging.extend_from_slice(bytemuck::bytes_of(&u));
+                self.staging
+                    .resize(offset as usize + self.uniform_stride as usize, 0);
+                draws.push((mesh, [x0, y0, x1 - x0, y1 - y0], offset));
+            }
         }
         if !self.staging.is_empty() {
             queue.write_buffer(&self.uniforms, 0, &self.staging);
@@ -534,6 +557,69 @@ impl MapRenderer {
         queue.submit([encoder.finish()]);
         RenderOutcome { pending_tiles }
     }
+}
+
+/// Screen positions of `tile`'s top-left and bottom-right corners.
+fn tile_screen(camera: &Camera, tile: TileId) -> ([f32; 2], [f32; 2]) {
+    let o = tile_origin(tile);
+    let s = tile_size(tile.z);
+    let p0 = camera.world_to_screen(o);
+    let p1 = camera.world_to_screen(WorldPoint {
+        x: o.x + s,
+        y: o.y + s,
+    });
+    (p0, p1)
+}
+
+/// `tile`'s rect on a `w` × `h` target as `[x0, y0, x1, y1]`, rounded and
+/// clamped to the target (empty when `x1 <= x0` or `y1 <= y0`).
+fn screen_rect(camera: &Camera, tile: TileId, w: u32, h: u32) -> [u32; 4] {
+    let (p0, p1) = tile_screen(camera, tile);
+    let clampx = |v: f32| v.round().clamp(0.0, w as f32) as u32;
+    let clampy = |v: f32| v.round().clamp(0.0, h as f32) as u32;
+    [clampx(p0[0]), clampy(p0[1]), clampx(p1[0]), clampy(p1[1])]
+}
+
+/// Cached meshes that can stand in for `tile` while it waits for the tile
+/// budget, all of style `generation`: the same tile prepared at another
+/// style zoom or, failing that, its nearest cached ancestor (the closest
+/// tile zoom first, then the closest style zoom); with neither, its cached
+/// children, up to four. Each is drawn clipped to `tile`'s rect. Only reads
+/// the cache, so it adds no memory and never changes what is evicted.
+fn fallback_tiles<V>(
+    cache: &TileCache<Option<V>>,
+    tile: TileId,
+    generation: u64,
+    zs: u8,
+) -> [Option<CacheKey>; 4] {
+    let usable = |k: &CacheKey, v: &Option<V>| k.generation == generation && v.is_some();
+    let mut cover: Option<(CacheKey, (u8, u8))> = None;
+    let mut children: [Option<(CacheKey, u8)>; 4] = [None; 4];
+    for (k, v) in cache.iter() {
+        if !usable(k, v) {
+            continue;
+        }
+        let t = k.tile;
+        let style_gap = k.style_zoom.abs_diff(zs);
+        if t.z <= tile.z {
+            let d = tile.z - t.z;
+            if d < 32 && tile.x >> d == t.x && tile.y >> d == t.y {
+                let score = (d, style_gap);
+                if cover.is_none_or(|(_, best)| score < best) {
+                    cover = Some((*k, score));
+                }
+            }
+        } else if t.z == tile.z + 1 && t.x >> 1 == tile.x && t.y >> 1 == tile.y {
+            let slot = &mut children[((t.x & 1) + 2 * (t.y & 1)) as usize];
+            if slot.is_none_or(|(_, best)| style_gap < best) {
+                *slot = Some((*k, style_gap));
+            }
+        }
+    }
+    if let Some((k, _)) = cover {
+        return [Some(k), None, None, None];
+    }
+    children.map(|c| c.map(|(k, _)| k))
 }
 
 fn clear_color(c: Rgba, srgb: bool) -> wgpu::Color {
@@ -697,6 +783,44 @@ pub fn render_budgeted_frames(
     })
 }
 
+/// Test helper: renders one frame per `(camera, max_new_tiles)` step with
+/// one renderer (so its tile cache carries over between steps) on the
+/// headless Vulkan fallback device. Every camera is resized to the first
+/// one's size. `None` if no adapter is available.
+pub fn render_frame_sequence(
+    steps: &[(Camera, usize)],
+    style: &Style,
+    source: &dyn TileSource,
+) -> Option<Vec<BudgetedFrame>> {
+    let first = steps.first()?.0;
+    with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
+        let target = HeadlessTarget::new(device, &first);
+        let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        let mut frames = Vec::with_capacity(steps.len());
+        for (camera, max_new_tiles) in steps {
+            let camera = Camera {
+                width: target.camera.width,
+                height: target.camera.height,
+                ..*camera
+            };
+            let outcome = renderer.render(
+                device,
+                queue,
+                &target.view,
+                &camera,
+                style,
+                source,
+                *max_new_tiles,
+            );
+            frames.push(BudgetedFrame {
+                pending_tiles: outcome.pending_tiles,
+                rgba: target.read(device, queue),
+            });
+        }
+        frames
+    })
+}
+
 /// Runs `f` with the shared headless device of `backend`. `None` if there is
 /// no such device.
 fn with_headless_device<T>(
@@ -830,6 +954,66 @@ mod tests {
             6 * tessellate::TILE_VERTEX_BUDGET,
             max
         ));
+    }
+
+    fn ck(z: u8, x: u32, y: u32, generation: u64, style_zoom: u8) -> CacheKey {
+        CacheKey {
+            tile: TileId { z, x, y },
+            generation,
+            style_zoom,
+        }
+    }
+
+    #[test]
+    fn fallback_prefers_same_tile_then_nearest_ancestor() {
+        let t = TileId {
+            z: 14,
+            x: 8330,
+            y: 5860,
+        };
+        let mut c: TileCache<Option<()>> = TileCache::new();
+        c.insert(ck(12, 8330 >> 2, 5860 >> 2, 0, 12), Some(()));
+        c.insert(ck(13, 8330 >> 1, 5860 >> 1, 0, 13), Some(()));
+        // Another style generation and an empty tile never stand in.
+        c.insert(ck(14, 8330, 5860, 1, 15), Some(()));
+        c.insert(ck(14, 8330, 5860, 0, 17), None);
+        assert_eq!(
+            fallback_tiles(&c, t, 0, 14),
+            [Some(ck(13, 4165, 2930, 0, 13)), None, None, None]
+        );
+        // The same tile at another style zoom wins; the closest style zoom first.
+        c.insert(ck(14, 8330, 5860, 0, 12), Some(()));
+        c.insert(ck(14, 8330, 5860, 0, 15), Some(()));
+        assert_eq!(
+            fallback_tiles(&c, t, 0, 14),
+            [Some(ck(14, 8330, 5860, 0, 15)), None, None, None]
+        );
+    }
+
+    #[test]
+    fn fallback_uses_children_without_a_cover() {
+        let t = TileId {
+            z: 13,
+            x: 4165,
+            y: 2930,
+        };
+        let mut c: TileCache<Option<()>> = TileCache::new();
+        c.insert(ck(14, 8330, 5860, 0, 14), Some(()));
+        c.insert(ck(14, 8331, 5861, 0, 14), Some(()));
+        c.insert(ck(14, 8331, 5861, 0, 15), Some(()));
+        // Not a child of `t`, and a grandchild: both ignored.
+        c.insert(ck(14, 8332, 5860, 0, 14), Some(()));
+        c.insert(ck(15, 16660, 11720, 0, 15), Some(()));
+        assert_eq!(
+            fallback_tiles(&c, t, 0, 13),
+            [
+                Some(ck(14, 8330, 5860, 0, 14)),
+                None,
+                None,
+                Some(ck(14, 8331, 5861, 0, 14)),
+            ]
+        );
+        assert_eq!(fallback_tiles(&c, t, 1, 13), [None; 4]);
     }
 
     #[test]

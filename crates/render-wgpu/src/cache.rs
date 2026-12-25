@@ -72,6 +72,11 @@ impl<V> TileCache<V> {
             .map(|e| &e.value)
     }
 
+    /// Every entry, in no particular order, without touching recency.
+    pub fn iter(&self) -> impl Iterator<Item = (&CacheKey, &V)> {
+        self.entries.iter().map(|e| (&e.key, &e.value))
+    }
+
     /// Inserts or replaces `key`, evicting the least recently used entry when full.
     pub fn insert(&mut self, key: CacheKey, value: V) {
         let now = self.next_tick();
@@ -127,6 +132,19 @@ mod tests {
         c.insert(key(0), 7);
         assert_eq!(c.get(&key(0)), Some(&7));
         assert_eq!(c.len(), MAX_CACHED_TILES);
+    }
+
+    #[test]
+    fn iter_does_not_touch_recency() {
+        let mut c = TileCache::new();
+        for i in 0..MAX_CACHED_TILES as u32 {
+            c.insert(key(i), i);
+        }
+        assert_eq!(c.iter().count(), MAX_CACHED_TILES);
+        assert!(c.iter().any(|(k, v)| *k == key(0) && *v == 0));
+        // Tile 0 is still the oldest: the next insert evicts it.
+        c.insert(key(9999), 9999);
+        assert_eq!(c.get(&key(0)), None);
     }
 
     #[test]
