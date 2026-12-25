@@ -43,7 +43,7 @@ fun MapScreen(
         val dark = isSystemInDarkTheme()
         val map = remember { MapView(handle, context.resources.displayMetrics.density, dark) }
         val renderThread = remember {
-            RenderThread(map, (context as? Activity)?.let { RefreshRate.highest(it) } ?: 0f)
+            RenderThread(map, (context as? Activity)?.let { RefreshRateVote(it) })
         }
         val doubleTapSlop = remember { ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat() }
         DisposableEffect(Unit) {
@@ -62,7 +62,7 @@ fun MapScreen(
                 onRelease = { view -> view.holder.removeCallback(renderThread) },
             )
             Box(Modifier.matchParentSize().mapGestures(map, renderThread, doubleTapSlop))
-            overlays { m -> FrameStatsOverlay(map, m) }
+            overlays { m -> FrameStatsOverlay(map, renderThread, m) }
         }
     }
 }

@@ -9,6 +9,7 @@ import android.view.SurfaceHolder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.brumie.ffi.MapException
 import org.brumie.ffi.MapView
 
@@ -19,14 +20,25 @@ import org.brumie.ffi.MapView
  * posted when one was requested and none is pending yet, and re-posted only while
  * `renderFrame` says another frame is needed. A still map posts nothing.
  *
- * @param frameRate the refresh rate (Hz) asked for the surface when it is created, 0 for none.
+ * [vote] follows the same rhythm: active from the first frame request, idle once the last
+ * frame was drawn and nothing was requested for [IDLE_HOLD_MS], so a quick series of gestures
+ * keeps one fast rate instead of flapping.
  */
-class RenderThread(private val map: MapView, private val frameRate: Float = 0f) : SurfaceHolder.Callback {
+class RenderThread(
+    private val map: MapView,
+    private val vote: RefreshRateVote? = null,
+) : SurfaceHolder.Callback {
     private val thread = HandlerThread("brumie-render").apply { start() }
     private val handler = Handler(thread.looper)
 
     /** A frame callback is posted (or about to be) and has not run yet. */
     private val framePending = AtomicBoolean(false)
+
+    private val frameCallbacks = AtomicLong(0)
+
+    /** Frame callbacks run so far. Any thread; lets the stats overlay skip reading the map's
+     * stats while nothing draws. */
+    val frameCount: Long get() = frameCallbacks.get()
 
     // Render thread only.
     private var choreographer: Choreographer? = null
@@ -34,11 +46,23 @@ class RenderThread(private val map: MapView, private val frameRate: Float = 0f) 
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         framePending.set(false)
-        if (!closed && map.renderFrame(frameTimeNanos)) postFrameCallback()
+        if (closed) return@FrameCallback
+        val more = map.renderFrame(frameTimeNanos)
+        frameCallbacks.incrementAndGet()
+        if (more) {
+            postFrameCallback()
+        } else {
+            handler.removeCallbacks(idleCheck)
+            handler.postDelayed(idleCheck, IDLE_HOLD_MS)
+        }
     }
+
+    /** Render thread: the hold after the last frame is over; idle unless a frame is coming. */
+    private val idleCheck = Runnable { if (!closed && !framePending.get()) vote?.idle() }
 
     /** Asks for one frame at the next vsync. Any thread. */
     fun requestFrame() {
+        vote?.active()
         if (framePending.compareAndSet(false, true)) {
             handler.post { choreographer().postFrameCallback(frameCallback) }
         }
@@ -58,7 +82,7 @@ class RenderThread(private val map: MapView, private val frameRate: Float = 0f) 
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        RefreshRate.applyTo(holder.surface, frameRate)
+        vote?.attach(holder.surface)
         val id = NativeWindows.acquire(holder.surface)
         val frame = holder.surfaceFrame
         val (width, height) = frame.width() to frame.height()
@@ -81,6 +105,7 @@ class RenderThread(private val map: MapView, private val frameRate: Float = 0f) 
 
     /** The surface goes away when this returns: wait until the map has let go of it. */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        vote?.detach()
         runAndWait { if (!closed) map.detachSurface() }
     }
 
@@ -90,11 +115,13 @@ class RenderThread(private val map: MapView, private val frameRate: Float = 0f) 
             if (!closed) {
                 closed = true
                 choreographer?.removeFrameCallback(frameCallback)
+                handler.removeCallbacks(idleCheck)
                 map.detachSurface()
                 map.close()
             }
         }
         thread.quitSafely()
+        vote?.close()
     }
 
     /** Runs [block] on the render thread and waits for it (bounded). No lock is held meanwhile. */
@@ -115,5 +142,8 @@ class RenderThread(private val map: MapView, private val frameRate: Float = 0f) 
     private companion object {
         const val TAG = "BrumieRender"
         const val WAIT_TIMEOUT_MS = 2_000L
+
+        /** How long the fast refresh rate is kept after the last frame. */
+        const val IDLE_HOLD_MS = 500L
     }
 }

@@ -15,6 +15,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import java.util.Locale
 import kotlinx.coroutines.delay
 import org.brumie.app.BuildConfig
@@ -28,17 +31,28 @@ private const val REFRESH_MS = 250L
  * Debug builds only: frame rate, 95th percentile frame interval and 95th percentile time spent
  * in `renderFrame`, over the last 120 frames. Timings only, nothing about what is on the map.
  *
- * It reads the stats 4 times a second without waiting for the render thread and never asks
- * for a frame, so a still map stays still (the text then stops changing).
+ * It checks 4 times a second while the activity is resumed and reads the stats (without
+ * waiting for the render thread) only if a frame ran since the last read. It never asks for a
+ * frame, so a still map stays still and the text stops changing.
  */
 @Composable
-fun FrameStatsOverlay(map: MapView, modifier: Modifier = Modifier) {
+fun FrameStatsOverlay(map: MapView, frames: RenderThread, modifier: Modifier = Modifier) {
     if (!BuildConfig.DEBUG) return
     var text by remember(map) { mutableStateOf(format(map.frameStats())) }
-    LaunchedEffect(map) {
-        while (true) {
-            delay(REFRESH_MS)
-            text = format(map.frameStats())
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(map, lifecycle) {
+        // Only while the screen is in front: no polling in the background.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var seen = -1L
+            while (true) {
+                // The stats only change when a frame runs: skip the native call while still.
+                val count = frames.frameCount
+                if (count != seen) {
+                    seen = count
+                    text = format(map.frameStats())
+                }
+                delay(REFRESH_MS)
+            }
         }
     }
     Text(
