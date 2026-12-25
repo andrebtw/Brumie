@@ -144,6 +144,18 @@ cargo fmt --check
 cd crates/core && cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=60
 ```
 
+Android (SDK in `~/Android/Sdk`, `android/local.properties` holds `sdk.dir`, gitignored). Keep
+`cmdline-tools` at 22.0: versions 23+ replace `sdkmanager` with "Android CLI", which collects
+usage metrics. Never run the `android` binary.
+
+```sh
+cd android && ./gradlew assembleDebug check
+cd android && ./gradlew installDebug
+cd android && ./gradlew connectedDebugAndroidTest
+scripts/check-apk.sh android/app/build/outputs/apk/debug/app-debug.apk
+cargo ndk -t arm64-v8a clippy -p brumie-ffi -- -D warnings
+```
+
 ## Working rules for Claude
 
 - Ask before adding a crate to core, and check it supports `no_std` (with

@@ -1,4 +1,4 @@
 [toolchain]
 channel = "1.99"
-targets = ["riscv32imafc-unknown-none-elf"]
+targets = ["riscv32imafc-unknown-none-elf", "aarch64-linux-android"]
 components = ["clippy", "rustfmt"]
