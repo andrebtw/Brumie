@@ -25,7 +25,6 @@ pub(crate) struct Projection {
     /// Metres from the position to `point`.
     pub distance_m: f64,
     /// Bearing of the matched segment, degrees clockwise from north.
-    #[allow(dead_code)] // read by off-route detection
     pub bearing_deg: f32,
     /// Index of the matched segment's first point in the shape.
     pub segment: u32,
@@ -56,7 +55,7 @@ fn scale(a: LonLat, b: LonLat) -> f64 {
 }
 
 /// Angle between two bearings, `0..=180` degrees.
-fn angle_between(a: f32, b: f32) -> f32 {
+pub(crate) fn angle_between(a: f32, b: f32) -> f32 {
     let d = libm::fmodf(libm::fabsf(a - b), 360.0);
     if d > 180.0 { 360.0 - d } else { d }
 }
