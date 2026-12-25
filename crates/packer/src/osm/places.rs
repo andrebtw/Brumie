@@ -37,7 +37,11 @@ pub struct OsmAddress {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OsmRoad {
     pub name: String,
+    /// The way's middle node (nearest resolved sample if it is missing).
     pub pos: LonLat,
+    /// Approximation (chord sum over at most 16 evenly spaced nodes, a lower
+    /// bound for curvy ways). Only for choosing the representative way of a
+    /// name, not a real length.
     pub length_m: f64,
 }
 
@@ -77,8 +81,8 @@ const PLACE_KINDS: [&str; 9] = [
 
 /// Cap on node ids kept per area (POI or address): the centroid uses them.
 const AREA_SAMPLES: usize = 16;
-/// Cap on node ids kept per road: middle point and approximate length.
-const ROAD_SAMPLES: usize = 8;
+/// Cap on node ids kept per road (plus its middle node): approximate length.
+const ROAD_SAMPLES: usize = 16;
 
 fn scan<'a>(it: impl Iterator<Item = (&'a str, &'a str)>) -> Fields<'a> {
     let mut f = Fields::default();
@@ -153,7 +157,7 @@ fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * 6_371_000.0 * h.sqrt().asin()
 }
 
-/// Middle point and polyline length of resolved (lon, lat) samples.
+/// Fallback middle point and polyline length of resolved (lon, lat) samples.
 /// `pts` must not be empty.
 fn road_summary(pts: &[(f64, f64)]) -> (LonLat, f64) {
     let mid = pts[pts.len() / 2];
@@ -167,9 +171,32 @@ fn road_summary(pts: &[(f64, f64)]) -> (LonLat, f64) {
     )
 }
 
+/// Fixed-size list of sampled node ids: no heap allocation per way.
+#[derive(Clone, Copy)]
+struct Samples<const N: usize> {
+    ids: [i64; N],
+    len: u8,
+}
+
+impl<const N: usize> Samples<N> {
+    fn new(refs: &[i64]) -> Self {
+        let s = sample(refs, N);
+        let mut ids = [0; N];
+        ids[..s.len()].copy_from_slice(&s);
+        Samples {
+            ids,
+            len: s.len() as u8,
+        }
+    }
+
+    fn as_slice(&self) -> &[i64] {
+        &self.ids[..usize::from(self.len)]
+    }
+}
+
 /// A way waiting for its nodes. Only sampled node ids are kept, never tags.
 struct PendingArea {
-    ids: Vec<i64>,
+    ids: Samples<AREA_SAMPLES>,
     poi: Option<(Option<String>, u16)>,
     addr: Option<AddrStrings>,
 }
@@ -183,7 +210,9 @@ struct AddrStrings {
 }
 
 struct PendingRoad {
-    ids: Vec<i64>,
+    /// The way's middle node, `refs[n / 2]`: the representative point.
+    mid: i64,
+    ids: Samples<ROAD_SAMPLES>,
     name: String,
 }
 
@@ -232,7 +261,7 @@ impl Pass1 {
         });
         if poi.is_some() || addr.is_some() {
             self.areas.push(PendingArea {
-                ids: sample(&refs, AREA_SAMPLES),
+                ids: Samples::new(&refs),
                 poi,
                 addr,
             });
@@ -242,9 +271,10 @@ impl Pass1 {
                 .filter(|(k, _)| tags::is_way_key(k))
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            if let Some(name) = road_name(&t) {
+            if let (Some(name), false) = (road_name(&t), refs.is_empty()) {
                 self.roads.push(PendingRoad {
-                    ids: sample(&refs, ROAD_SAMPLES),
+                    mid: refs[refs.len() / 2],
+                    ids: Samples::new(&refs),
                     name,
                 });
             }
@@ -254,9 +284,9 @@ impl Pass1 {
 
 /// Reads search objects from a PBF. Pass 1 handles nodes directly and keeps,
 /// for ways, only their strings (when kept) and a bounded sample of node ids:
-/// up to 16 for areas (centroid) and 8 for roads (middle point and an
-/// approximate length, a lower bound along the sampled points). Pass 2
-/// resolves those ids. Objects outside `bounds` are dropped. Errors never
+/// up to 16 for areas (centroid) and 16 for roads plus the exact middle node
+/// (`refs[n / 2]`), all in fixed-size arrays. Road length is an approximation
+/// over the samples, used only to rank ways. Pass 2 resolves those ids. Objects outside `bounds` are dropped. Errors never
 /// include names or coordinates.
 pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> {
     let open = || ElementReader::from_path(pbf).map_err(|e| format!("cannot read PBF: {e}"));
@@ -281,8 +311,12 @@ pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> 
 
     let mut needed: Vec<i64> = areas
         .iter()
-        .flat_map(|a| a.ids.iter())
-        .chain(roads.iter().flat_map(|r| r.ids.iter()))
+        .flat_map(|a| a.ids.as_slice())
+        .chain(
+            roads
+                .iter()
+                .flat_map(|r| r.ids.as_slice().iter().chain([&r.mid])),
+        )
         .copied()
         .collect();
     needed.sort_unstable();
@@ -307,7 +341,7 @@ pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> 
     };
 
     for a in areas {
-        let pts = resolve(&a.ids);
+        let pts = resolve(a.ids.as_slice());
         if pts.is_empty() {
             continue;
         }
@@ -337,11 +371,14 @@ pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> 
         }
     }
     for r in roads {
-        let pts = resolve(&r.ids);
+        let pts = resolve(r.ids.as_slice());
         if pts.is_empty() {
             continue;
         }
-        let (pos, length_m) = road_summary(&pts);
+        let (mut pos, length_m) = road_summary(&pts);
+        if let Some(&(lon, lat)) = resolve(&[r.mid]).first() {
+            pos = LonLat { lon, lat };
+        }
         if bounds.contains(pos.lon, pos.lat) {
             out.roads.push(OsmRoad {
                 name: r.name,
@@ -472,6 +509,20 @@ mod tests {
         assert_eq!(s.len(), 8);
         assert_eq!((s[0], s[7]), (0, 99));
         assert_eq!(sample(&ids[..3], 8), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn samples_are_fixed_size_and_mid_is_exact() {
+        let refs: Vec<i64> = (100..300).collect();
+        let s = Samples::<ROAD_SAMPLES>::new(&refs);
+        assert_eq!(s.as_slice().len(), ROAD_SAMPLES);
+        assert_eq!(refs[refs.len() / 2], 200);
+        let mut p = Pass1::default();
+        p.way(
+            refs.clone(),
+            [("highway", "residential"), ("name", "Rue A")].into_iter(),
+        );
+        assert_eq!(p.roads[0].mid, 200);
     }
 
     #[test]
