@@ -2,4 +2,15 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="app_name">Brumie</string>
+    <string name="pack_load">Load a map pack</string>
+    <string name="pack_change">Change map pack</string>
+    <string name="pack_checking">Checking the map pack…</string>
+    <string name="pack_official">Signed by Brumie, verified</string>
+    <string name="pack_dev">Signed with development key</string>
+    <string name="pack_dates">Built %1$s · OSM %2$s · BAN %3$s</string>
+    <string name="err_io">Could not read the file.</string>
+    <string name="err_not_a_pack">This file is not a Brumie map pack.</string>
+    <string name="err_untrusted">Rejected: signed with an unknown key.</string>
+    <string name="err_tampered">Rejected: the file was modified or damaged.</string>
+    <string name="err_corrupt">Rejected: the file is damaged.</string>
 </resources>

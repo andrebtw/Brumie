@@ -49,6 +49,8 @@ dependencies {
     // UniFFI's Kotlin bindings call the Rust library through JNA (Apache-2.0).
     implementation(libs.jna) { artifact { type = "aar" } }
 
+    testImplementation(libs.junit)
+
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.ext.junit)
 }

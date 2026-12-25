@@ -2,4 +2,15 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="app_name">Brumie</string>
+    <string name="pack_load">Charger une carte</string>
+    <string name="pack_change">Changer de carte</string>
+    <string name="pack_checking">Vérification de la carte…</string>
+    <string name="pack_official">Signée par Brumie, vérifiée</string>
+    <string name="pack_dev">Signée avec la clé de développement</string>
+    <string name="pack_dates">Créée le %1$s · OSM %2$s · BAN %3$s</string>
+    <string name="err_io">Impossible de lire le fichier.</string>
+    <string name="err_not_a_pack">Ce fichier n’est pas une carte Brumie.</string>
+    <string name="err_untrusted">Refusée : signée avec une clé inconnue.</string>
+    <string name="err_tampered">Refusée : le fichier a été modifié ou endommagé.</string>
+    <string name="err_corrupt">Refusée : le fichier est endommagé.</string>
 </resources>
