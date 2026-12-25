@@ -21,23 +21,25 @@
 //!
 //! Arrival is terminal: within [`ARRIVE_M`] of the end with the fix within
 //! `max(`[`OFF_ROUTE_MIN_M`]`, accuracy)` of the route, or matched at the
-//! very end with the fix within [`ARRIVE_PAST_M`] of the end point. Only a
-//! fix that is not away (below) can arrive.
+//! very end with the fix within [`ARRIVE_PAST_M`] of the end point. The
+//! second rule holds even for a fix that is away (below): a car stopped or
+//! turned just past the destination has arrived.
 //!
 //! # Off route
 //!
 //! A fix is **away** when it is farther than `max(`[`OFF_ROUTE_MIN_M`]`,
 //! accuracy)` from its match and its heading is unknown (speed under
 //! [`HEADING_MIN_SPEED_MPS`] or no bearing) or more than
-//! [`OFF_ROUTE_HEADING_DEG`] from the matched segment's bearing. An away fix
-//! leaves the match where it was. [`OFF_ROUTE_FIXES`] away fixes in a row
-//! queue a [`NavJobKind::Reroute`] and set [`NavStatus::Rerouting`]; a fix
-//! that is not away resets the count, and while rerouting (or off route
-//! after a failed reroute) sets [`NavStatus::OnRoute`] again and cancels the
-//! reroute. Held fixes neither count nor reset. After a failed reroute
-//! ([`NavStatus::OffRoute`]) the first away fix at least
-//! [`REROUTE_RETRY_MS`] after the last fix before the failure queues a new
-//! one.
+//! [`OFF_ROUTE_HEADING_DEG`] from the matched segment's bearing, and it does
+//! not arrive past the end. An away fix leaves the match where it was.
+//! [`OFF_ROUTE_FIXES`] away fixes in a row queue a [`NavJobKind::Reroute`]
+//! and set [`NavStatus::Rerouting`]; only that job's result (its generation
+//! and `seq`) is accepted. A fix that is not away resets the count, and
+//! while rerouting (or off route after a failed reroute) sets
+//! [`NavStatus::OnRoute`] again and cancels the reroute. Held fixes neither
+//! count nor reset. After a failed reroute ([`NavStatus::OffRoute`]) the
+//! first away fix at least [`REROUTE_RETRY_MS`] after the last fix before
+//! the failure queues a new one.
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -181,8 +183,9 @@ pub struct NavSession {
     last_match_ms: u64,
     /// Away fixes in a row.
     away_fixes: u8,
-    /// A reroute of this generation was queued and has no result yet.
-    reroute_outstanding: bool,
+    /// The `seq` of the reroute of this generation that was queued and has
+    /// no result yet.
+    reroute_outstanding: Option<u32>,
     /// After a failed reroute: no new one before this fix time.
     retry_at_ms: Option<u64>,
     jobs: Jobs,
@@ -210,7 +213,7 @@ impl NavSession {
             last_fix_ms: None,
             last_match_ms: 0,
             away_fixes: 0,
-            reroute_outstanding: false,
+            reroute_outstanding: None,
             retry_at_ms: None,
             jobs: Jobs::new(),
         };
@@ -246,7 +249,10 @@ impl NavSession {
         let near = p.distance_m <= OFF_ROUTE_MIN_M.max(f64::from(fix.accuracy_m));
         let along_route =
             heading.is_some_and(|h| line::angle_between(h, p.bearing_deg) <= OFF_ROUTE_HEADING_DEG);
-        if !near && !along_route {
+        // Matched at the very end and close to it: arrives even when away
+        // (stopped, or turned into a car park).
+        let past_end = p.along_m >= self.line.length_m() && p.distance_m <= ARRIVE_PAST_M;
+        if !near && !along_route && !past_end {
             self.away(fix, heading);
             return self.state;
         }
@@ -256,7 +262,7 @@ impl NavSession {
             NavStatus::Rerouting | NavStatus::OffRoute
         ) {
             self.state.status = NavStatus::OnRoute;
-            self.reroute_outstanding = false;
+            self.reroute_outstanding = None;
             self.retry_at_ms = None;
             self.jobs.cancel_reroute();
         }
@@ -267,9 +273,7 @@ impl NavSession {
             along_m: p.along_m,
         });
         self.set_progress(p.along_m, p.segment);
-        let at_end = p.along_m >= self.line.length_m();
-        if (near && self.state.remaining_m <= ARRIVE_M) || (at_end && p.distance_m <= ARRIVE_PAST_M)
-        {
+        if (near && self.state.remaining_m <= ARRIVE_M) || past_end {
             self.state.status = NavStatus::Arrived;
         }
         self.state
@@ -284,19 +288,25 @@ impl NavSession {
         self.jobs.take(out);
     }
 
-    /// Takes the result of the outstanding reroute of `generation`. `Ok`
+    /// Takes the result of the outstanding reroute: the [`NavJob`] of
+    /// `generation` and `seq`. `Ok`
     /// replaces the route (generation + 1, matching starts again at the
     /// route's start, [`NavStatus::OnRoute`]). `Err` sets
     /// [`NavStatus::OffRoute`]; a later away fix retries (see the module
-    /// docs). A result for another generation, or with no reroute
-    /// outstanding (none queued, already answered, or cancelled by a fix
-    /// back on the route), changes nothing. Returns whether the route was
-    /// replaced.
-    pub fn accept_reroute(&mut self, generation: u32, result: Result<Route, RouteError>) -> bool {
-        if generation != self.generation || !self.reroute_outstanding {
+    /// docs). A result for another generation or another job, or with no
+    /// reroute outstanding (none queued, already answered, or cancelled by
+    /// a fix back on the route), changes nothing. Returns whether the route
+    /// was replaced.
+    pub fn accept_reroute(
+        &mut self,
+        generation: u32,
+        seq: u32,
+        result: Result<Route, RouteError>,
+    ) -> bool {
+        if generation != self.generation || self.reroute_outstanding != Some(seq) {
             return false;
         }
-        self.reroute_outstanding = false;
+        self.reroute_outstanding = None;
         match result {
             Ok(route) => {
                 self.switch_route(route);
@@ -338,15 +348,15 @@ impl NavSession {
         if !due {
             return;
         }
-        self.jobs.push(NavJob {
-            generation: self.generation,
-            kind: NavJobKind::Reroute {
+        let seq = self.jobs.push(
+            self.generation,
+            NavJobKind::Reroute {
                 from: fix.pos,
                 bearing_deg: heading,
                 options: self.trip.options,
             },
-        });
-        self.reroute_outstanding = true;
+        );
+        self.reroute_outstanding = Some(seq);
         self.retry_at_ms = None;
         self.state.status = NavStatus::Rerouting;
     }
@@ -360,7 +370,7 @@ impl NavSession {
         self.state.status = NavStatus::OnRoute;
         self.state.matched = None;
         self.away_fixes = 0;
-        self.reroute_outstanding = false;
+        self.reroute_outstanding = None;
         self.retry_at_ms = None;
         self.jobs.keep_generation(self.generation);
         self.set_progress(0.0, 0);
@@ -844,6 +854,13 @@ mod tests {
         jobs
     }
 
+    /// Takes the pending jobs: exactly one `Reroute`; returns its `seq`.
+    fn one_reroute(s: &mut NavSession) -> u32 {
+        let jobs = take_reroutes(s);
+        assert_eq!(jobs.len(), 1, "one reroute");
+        jobs[0].seq
+    }
+
     /// A fix `side_m` to the right of the route at `along_m`, heading
     /// `turn_deg` clockwise from the route's bearing there, at `t` seconds.
     /// Accuracy 5 m.
@@ -1043,10 +1060,10 @@ mod tests {
     fn reroute_result_switches_route() {
         let mut s = l_session();
         let t = go_off_route(&mut s, 0.0);
-        assert_eq!(take_reroutes(&mut s).len(), 1);
+        let seq = one_reroute(&mut s);
         let g = s.generation();
         let r2 = out_and_back(500);
-        assert!(s.accept_reroute(g, Ok(r2.clone())));
+        assert!(s.accept_reroute(g, seq, Ok(r2.clone())));
         assert_eq!(s.generation(), g + 1);
         let st = s.state();
         assert_eq!(st.generation, g + 1);
@@ -1070,27 +1087,31 @@ mod tests {
     fn stale_reroute_is_ignored() {
         // Nothing outstanding.
         let mut s = l_session();
-        assert!(!s.accept_reroute(0, Ok(l_route())));
-        assert!(!s.accept_reroute(0, Err(RouteError::NoRoute)));
+        assert!(!s.accept_reroute(0, 0, Ok(l_route())));
+        assert!(!s.accept_reroute(0, 0, Err(RouteError::NoRoute)));
         assert_eq!(s.generation(), 0);
         assert_eq!(s.state().status, NavStatus::OnRoute);
         // Off route on generation 0, switched to generation 1, off again.
         let t = go_off_route(&mut s, 0.0);
-        assert!(s.accept_reroute(0, Ok(out_and_back(500))));
+        let seq = one_reroute(&mut s);
+        assert!(s.accept_reroute(0, seq, Ok(out_and_back(500))));
         let t = go_off_route(&mut s, t + 1.0);
         let jobs = take_reroutes(&mut s);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].generation, 1);
-        // A result for generation 0 is refused.
-        assert!(!s.accept_reroute(0, Ok(l_route())));
-        assert!(!s.accept_reroute(0, Err(RouteError::NoRoute)));
+        let seq = jobs[0].seq;
+        // A result for generation 0, or for another job, is refused.
+        assert!(!s.accept_reroute(0, seq, Ok(l_route())));
+        assert!(!s.accept_reroute(0, seq, Err(RouteError::NoRoute)));
+        assert!(!s.accept_reroute(1, seq.wrapping_add(1), Ok(l_route())));
+        assert!(!s.accept_reroute(1, seq.wrapping_sub(1), Err(RouteError::NoRoute)));
         assert_eq!(s.generation(), 1);
         assert_eq!(s.state().status, NavStatus::Rerouting);
         // The first for generation 1 is taken, a second is refused.
-        assert!(s.accept_reroute(1, Ok(l_route())));
+        assert!(s.accept_reroute(1, seq, Ok(l_route())));
         assert_eq!(s.generation(), 2);
-        assert!(!s.accept_reroute(1, Ok(out_and_back(500))));
-        assert!(!s.accept_reroute(1, Err(RouteError::NoRoute)));
+        assert!(!s.accept_reroute(1, seq, Ok(out_and_back(500))));
+        assert!(!s.accept_reroute(1, seq, Err(RouteError::NoRoute)));
         assert_eq!(s.generation(), 2);
         assert_eq!(s.state().status, NavStatus::OnRoute);
         assert!(*s.route() == l_route(), "the route is the accepted one");
@@ -1102,10 +1123,10 @@ mod tests {
     fn failed_reroute_retries_after_5_s() {
         let mut s = l_session();
         let t = go_off_route(&mut s, 0.0);
-        assert_eq!(take_reroutes(&mut s).len(), 1);
+        let seq = one_reroute(&mut s);
         let g = s.generation();
         assert!(
-            !s.accept_reroute(g, Err(RouteError::NoRoute)),
+            !s.accept_reroute(g, seq, Err(RouteError::NoRoute)),
             "a failed reroute replaces nothing"
         );
         assert_eq!(s.state().status, NavStatus::OffRoute);
@@ -1120,7 +1141,9 @@ mod tests {
         let jobs = take_reroutes(&mut s);
         assert_eq!(jobs.len(), 1, "5 s after the failure");
         assert_eq!(jobs[0].generation, g);
-        assert!(s.accept_reroute(g, Ok(out_and_back(500))));
+        assert!(jobs[0].seq != seq, "a new request");
+        assert!(!s.accept_reroute(g, seq, Ok(out_and_back(500))));
+        assert!(s.accept_reroute(g, jobs[0].seq, Ok(out_and_back(500))));
         assert_eq!(s.generation(), g + 1);
     }
 
@@ -1131,7 +1154,7 @@ mod tests {
             let mut s = l_session();
             let t = go_off_route(&mut s, 0.0);
             if taken {
-                assert_eq!(take_reroutes(&mut s).len(), 1);
+                one_reroute(&mut s);
             }
             let g = s.generation();
             let f = fix_on(s.route(), 400.0, 3.0, 14.0, None, t + 1.0);
@@ -1139,7 +1162,13 @@ mod tests {
             assert_eq!(st.status, NavStatus::OnRoute, "taken {taken}");
             assert!((along_of(&st) - 400.0).abs() < 5.0, "{}", along_of(&st));
             assert!(take_reroutes(&mut s).is_empty(), "taken {taken}");
-            assert!(!s.accept_reroute(g, Ok(out_and_back(500))), "taken {taken}");
+            // Whatever its seq (only a few jobs were queued).
+            for seq in 0..8 {
+                assert!(
+                    !s.accept_reroute(g, seq, Ok(out_and_back(500))),
+                    "taken {taken}, seq {seq}"
+                );
+            }
             assert_eq!(s.generation(), g);
             assert!(*s.route() == l_route(), "the route is kept");
             // The away count starts again: two away fixes stay on route.
@@ -1152,13 +1181,73 @@ mod tests {
         // Back from OffRoute (after a failed reroute) too.
         let mut s = l_session();
         let t = go_off_route(&mut s, 0.0);
-        assert!(!s.accept_reroute(0, Err(RouteError::NoRoute)));
+        let seq = one_reroute(&mut s);
+        assert!(!s.accept_reroute(0, seq, Err(RouteError::NoRoute)));
         assert_eq!(s.state().status, NavStatus::OffRoute);
         let f = fix_on(s.route(), 400.0, 3.0, 14.0, None, t + 1.0);
         assert_eq!(s.update(&f).status, NavStatus::OnRoute);
         // No retry once back.
         let f = off_fix(s.route(), 414.0, 80.0, 90.0, 14.0, t + 10.0);
         assert_eq!(s.update(&f).status, NavStatus::OnRoute);
+        assert!(take_reroutes(&mut s).is_empty());
+    }
+
+    #[test]
+    fn late_result_of_a_cancelled_reroute_is_refused() {
+        let mut s = l_session();
+        let t = go_off_route(&mut s, 0.0);
+        let g = s.generation();
+        let a = one_reroute(&mut s);
+        // Back on the route: A is cancelled. Away again: B, same generation.
+        let f = fix_on(s.route(), 400.0, 3.0, 14.0, None, t + 1.0);
+        assert_eq!(s.update(&f).status, NavStatus::OnRoute);
+        for i in 1..=3 {
+            let along = 400.0 + 14.0 * f64::from(i);
+            let f = off_fix(s.route(), along, 80.0, 90.0, 14.0, t + 1.0 + f64::from(i));
+            s.update(&f);
+        }
+        assert_eq!(s.state().status, NavStatus::Rerouting);
+        let b = one_reroute(&mut s);
+        assert_eq!(s.generation(), g);
+        assert!(a != b, "B is a new request");
+        // A's late results change nothing.
+        assert!(!s.accept_reroute(g, a, Ok(out_and_back(500))));
+        assert!(!s.accept_reroute(g, a, Err(RouteError::NoRoute)));
+        assert_eq!(s.state().status, NavStatus::Rerouting);
+        assert_eq!(s.generation(), g);
+        assert!(*s.route() == l_route(), "the route is kept");
+        // B's result is taken.
+        let r2 = out_and_back(500);
+        assert!(s.accept_reroute(g, b, Ok(r2.clone())));
+        assert_eq!(s.generation(), g + 1);
+        assert!(*s.route() == r2, "B's route");
+    }
+
+    /// Drives the L route to 45 m before its end at 20 m/s; returns the
+    /// time of the last fix and the route's length.
+    fn near_the_end(s: &mut NavSession) -> (f64, f64) {
+        let st = drive(s, &[0.0, 300.0, 600.0, 900.0, 1200.0, 1455.0], 20.0);
+        assert_eq!(st.status, NavStatus::OnRoute, "45 m before the end");
+        (1455.0 / 20.0, s.route().length_m)
+    }
+
+    #[test]
+    fn arrives_stopped_past_the_end() {
+        let mut s = l_session();
+        let (t, end) = near_the_end(&mut s);
+        // Stopped 60 m past the end: away (no heading), yet arrived.
+        let f = fix_on(s.route(), end + 60.0, 0.0, 0.0, None, t + 10.0);
+        assert_eq!(s.update(&f).status, NavStatus::Arrived);
+        assert!(take_reroutes(&mut s).is_empty());
+    }
+
+    #[test]
+    fn arrives_turned_past_the_end() {
+        let mut s = l_session();
+        let (t, end) = near_the_end(&mut s);
+        // 70 m past the end, turned 90° into a side road at 3 m/s.
+        let f = off_fix(s.route(), end + 70.0, 0.0, 90.0, 3.0, t + 30.0);
+        assert_eq!(s.update(&f).status, NavStatus::Arrived);
         assert!(take_reroutes(&mut s).is_empty());
     }
 
@@ -1185,6 +1274,7 @@ mod tests {
         assert!(!leaks(&text, m.pos), "a position leaked");
         let job = NavJob {
             generation: 3,
+            seq: 7,
             kind: NavJobKind::Reroute {
                 from: f.pos,
                 bearing_deg: Some(90.0),
