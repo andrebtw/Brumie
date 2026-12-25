@@ -93,6 +93,7 @@ impl Synthetic {
             zoom: f64::from(SYNTH_TILE.z),
             width: 256,
             height: 256,
+            pixel_ratio: 1.0,
         }
     }
 }
@@ -259,6 +260,7 @@ fn clermont(pack_bytes: &[u8]) -> (PackTiles<'_>, Camera) {
         zoom: 15.0,
         width: 512,
         height: 512,
+        pixel_ratio: 1.0,
     };
     (PackTiles(tiles), camera)
 }

@@ -10,13 +10,22 @@ pub const MAX_CAMERA_ZOOM: f64 = 20.0;
 /// Hard bound on the number of tiles [`Camera::visible_tiles`] returns.
 pub const MAX_VISIBLE_TILES: usize = 256;
 
-/// A 2D map camera. Zoom 0 shows the whole world in 256 px.
+/// Smallest accepted [`Camera::pixel_ratio`].
+pub const MIN_PIXEL_RATIO: f64 = 0.5;
+/// Largest accepted [`Camera::pixel_ratio`].
+pub const MAX_PIXEL_RATIO: f64 = 4.0;
+
+/// A 2D map camera. Zoom 0 shows the whole world in 256 logical px, that is
+/// `256 * pixel_ratio` screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub center: WorldPoint,
     pub zoom: f64,
     pub width: u32,
     pub height: u32,
+    /// Screen pixels per logical pixel (display density). Use
+    /// [`Camera::effective_pixel_ratio`] to read it: bad values count as 1.
+    pub pixel_ratio: f64,
 }
 
 /// A tile to draw and the tile to fetch for it.
@@ -42,9 +51,20 @@ fn clamp_unit(v: f64) -> f64 {
 }
 
 impl Camera {
+    /// The pixel ratio used in every computation: 1.0 if not finite or not
+    /// positive, otherwise clamped to `0.5..=4.0`.
+    pub fn effective_pixel_ratio(&self) -> f64 {
+        let r = self.pixel_ratio;
+        if r.is_finite() && r > 0.0 {
+            r.clamp(MIN_PIXEL_RATIO, MAX_PIXEL_RATIO)
+        } else {
+            1.0
+        }
+    }
+
     /// Screen pixels per world unit.
     fn scale(&self) -> f64 {
-        256.0 * libm::exp2(clamp_zoom(self.zoom))
+        256.0 * self.effective_pixel_ratio() * libm::exp2(clamp_zoom(self.zoom))
     }
 
     fn center_clamped(&self) -> WorldPoint {
@@ -169,6 +189,7 @@ mod tests {
             zoom,
             width: w,
             height: h,
+            pixel_ratio: 1.0,
         }
     }
 
@@ -179,6 +200,7 @@ mod tests {
             zoom: 7.0,
             width: 800,
             height: 600,
+            pixel_ratio: 1.0,
         };
         assert_eq!(c.world_to_screen(c.center), [400.0, 300.0]);
     }
@@ -232,6 +254,7 @@ mod tests {
             zoom: 10.0,
             width: 4000,
             height: 4000,
+            pixel_ratio: 1.0,
         }
     }
 
@@ -257,6 +280,64 @@ mod tests {
         assert!(t.iter().any(|r| r.draw == c));
     }
 
+    fn with_ratio(mut c: Camera, r: f64) -> Camera {
+        c.pixel_ratio = r;
+        c
+    }
+
+    #[test]
+    fn pixel_ratio_scales_screen_distances() {
+        let c1 = cam(10.0, 800, 600);
+        let c2 = with_ratio(c1, 2.0);
+        let w = WorldPoint {
+            x: 0.5 + 0.001,
+            y: 0.5 - 0.0005,
+        };
+        let (a, b) = (c1.world_to_screen(w), c2.world_to_screen(w));
+        assert!(((b[0] - 400.0) - 2.0 * (a[0] - 400.0)).abs() < 1e-3);
+        assert!(((b[1] - 300.0) - 2.0 * (a[1] - 300.0)).abs() < 1e-3);
+        let back = c2.screen_to_world(b);
+        assert!((back.x - w.x).abs() < 1e-9 && (back.y - w.y).abs() < 1e-9);
+        // A 100 px drag moves the center half as far at ratio 2.
+        let (mut p1, mut p2) = (c1, c2);
+        p1.pan_pixels(100.0, 0.0);
+        p2.pan_pixels(100.0, 0.0);
+        assert!(((0.5 - p2.center.x) * 2.0 - (0.5 - p1.center.x)).abs() < 1e-12);
+        // zoom_at keeps the anchor fixed at ratio 2 too.
+        let mut z = c2;
+        let before = z.screen_to_world([100.0, 50.0]);
+        z.zoom_at(2.0, [100.0, 50.0]);
+        let after = z.screen_to_world([100.0, 50.0]);
+        assert!((before.x - after.x).abs() < 1e-9 && (before.y - after.y).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pixel_ratio_keeps_tile_count() {
+        let a = cam(12.0, 1024, 720).visible_tiles(0, 14);
+        let b = with_ratio(cam(12.0, 2048, 1440), 2.0).visible_tiles(0, 14);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bad_pixel_ratio_is_one() {
+        let base = cam(11.3, 800, 600);
+        let p = [123.0, 45.0];
+        for r in [f64::NAN, 0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
+            let c = with_ratio(base, r);
+            assert_eq!(c.effective_pixel_ratio(), 1.0);
+            assert_eq!(c.screen_to_world(p), base.screen_to_world(p));
+            assert_eq!(c.visible_tiles(0, 14), base.visible_tiles(0, 14));
+        }
+    }
+
+    #[test]
+    fn pixel_ratio_is_clamped() {
+        let base = cam(11.0, 800, 600);
+        assert_eq!(with_ratio(base, 0.1).effective_pixel_ratio(), 0.5);
+        assert_eq!(with_ratio(base, 9.0).effective_pixel_ratio(), 4.0);
+        assert_eq!(with_ratio(base, 2.8).effective_pixel_ratio(), 2.8);
+    }
+
     #[test]
     fn extreme_state_does_not_panic() {
         let c = Camera {
@@ -267,6 +348,7 @@ mod tests {
             zoom: f64::INFINITY,
             width: 0,
             height: 0,
+            pixel_ratio: 1.0,
         };
         assert!(!c.visible_tiles(5, 2).is_empty());
         let mut c = c;

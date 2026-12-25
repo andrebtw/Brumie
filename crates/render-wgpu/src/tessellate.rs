@@ -328,7 +328,7 @@ fn overlay_runs(
     if !(line.width_px.is_finite() && line.width_px > 0.0) {
         return runs;
     }
-    let width = f64::from(line.width_px.min(OVERLAY_MAX_WIDTH_PX));
+    let width = f64::from(line.width_px.min(OVERLAY_MAX_WIDTH_PX)) * camera.effective_pixel_ratio();
     let m = width / 2.0 + OVERLAY_CLIP_MARGIN_PX;
     let rect = [
         -m,
@@ -425,7 +425,8 @@ pub fn tessellate_overlay(lines: &[OverlayLine], camera: &Camera) -> TileMesh {
     let mut buf: VertexBuffers<Vertex, u32> = VertexBuffers::new();
     let mut stroke = StrokeTessellator::new();
     for (line, runs) in lines.iter().zip(&screen) {
-        let width = line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX);
+        let width =
+            line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX) * camera.effective_pixel_ratio() as f32;
         if runs.is_empty() || !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -968,7 +969,25 @@ mod tests {
             zoom: 12.0,
             width: 256,
             height: 256,
+            pixel_ratio: 1.0,
         }
+    }
+
+    #[test]
+    fn overlay_width_follows_pixel_ratio() {
+        let spread = |ratio: f64| {
+            let camera = Camera {
+                pixel_ratio: ratio,
+                ..cam256()
+            };
+            let l = line_px(&camera, &[[20.0, 100.0], [200.0, 100.0]], 6.0);
+            let m = tessellate_overlay(&[l], &camera);
+            let ys = m.vertices.iter().map(|v| v.pos[1]);
+            ys.clone().fold(f32::MIN, f32::max) - ys.fold(f32::MAX, f32::min)
+        };
+        assert!((spread(1.0) - 6.0).abs() < 0.2, "{}", spread(1.0));
+        assert!((spread(2.0) - 12.0).abs() < 0.2, "{}", spread(2.0));
+        assert_eq!(spread(f64::NAN), spread(1.0));
     }
 
     fn line_px(camera: &Camera, pts: &[[f32; 2]], width_px: f32) -> OverlayLine {

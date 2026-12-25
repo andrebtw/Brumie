@@ -62,6 +62,7 @@ impl App {
                 zoom,
                 width: 1,
                 height: 1,
+                pixel_ratio: 1.0,
             },
             pack,
             day: Style::day(),
@@ -175,6 +176,7 @@ impl App {
         let target = (frame.texture.width(), frame.texture.height());
         self.camera.width = target.0;
         self.camera.height = target.1;
+        self.camera.pixel_ratio = g.window.scale_factor();
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
