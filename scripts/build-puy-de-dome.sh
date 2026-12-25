@@ -6,6 +6,8 @@
 #   MAXZOOM   optional Planetiler max zoom
 #   PACK_ID   pack id                      (default: puy-de-dome)
 #   OSM_DATE  yyyymmdd                     (default: mtime of the downloaded extract)
+# BAN addresses for the départements the bounds touch are fetched into
+# data/ban/ (skipped when present); the BAN date is the mtime of the newest file.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -17,6 +19,11 @@ OUT="${OUT:-data/puy-de-dome.brumiepack}"
 PACK_ID="${PACK_ID:-puy-de-dome}"
 OSM_DATE="${OSM_DATE:-$(date -u -r "$PBF" +%Y%m%d)}"
 
+# Départements the Puy-de-Dôme rectangle touches.
+scripts/fetch-ban.sh 03 15 19 23 42 43 63
+BAN_FILES=(data/ban/adresses-*.csv.gz)
+BAN_DATE="$(date -u -r "$(ls -t "${BAN_FILES[@]}" | head -n 1)" +%Y%m%d)"
+
 if [ ! -f keys/dev.secret ]; then
     cargo run -p brumie-packer --release -- keygen --out keys --name dev
 fi
@@ -27,6 +34,8 @@ args=(build
     --planetiler "$JAR"
     --pack-id "$PACK_ID"
     --osm-date "$OSM_DATE"
+    --ban "${BAN_FILES[@]}"
+    --ban-date "$BAN_DATE"
     --key keys/dev.secret
     --key-id 0
     --out "$OUT")

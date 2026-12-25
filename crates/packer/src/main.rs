@@ -4,6 +4,7 @@
 mod planetiler;
 
 use brumie_packer::osm::{self, Bounds};
+use brumie_packer::{ban, search::build_search};
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,11 +16,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use brumie_core::pack::{Pack, PackInfo, PublicKey, SectionKind, write_pack};
 use brumie_core::pmtiles::{Compression, PmTiles};
 use brumie_core::routing::RoutingSection;
+use brumie_core::search::SearchIndex;
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 
 const ATTRIBUTION: &str = "© OpenStreetMap contributors";
+/// Attribution of a pack whose Search section uses BAN addresses.
+const ATTRIBUTION_BAN: &str = "© OpenStreetMap contributors · Base Adresse Nationale";
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -49,8 +53,41 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build the Routing section and run Planetiler on an OSM extract (same
-    /// bounds), then wrap both into a signed pack.
+    /// Build a Search section from BAN address files and an OSM extract.
+    Search {
+        #[arg(long)]
+        pbf: PathBuf,
+        /// minlon,minlat,maxlon,maxlat
+        #[arg(long, allow_hyphen_values = true)]
+        bounds: String,
+        /// BAN address files (adresses-XX.csv.gz).
+        #[arg(long, num_args = 1.., required = true)]
+        ban: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Add or replace the Search section of a signed pack and re-sign it.
+    /// The input pack must verify with the public key of --key.
+    AddSearch {
+        #[arg(long)]
+        pack: PathBuf,
+        /// Search section (output of the `search` subcommand).
+        #[arg(long)]
+        search: PathBuf,
+        /// BAN extract date, yyyymmdd.
+        #[arg(long)]
+        ban_date: String,
+        /// Secret key file (32 raw bytes).
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        key_id: u8,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build the Routing section (and the Search section with --ban) and run
+    /// Planetiler on an OSM extract (same bounds), then wrap them into a
+    /// signed pack.
     Build {
         #[arg(long)]
         pbf: PathBuf,
@@ -62,6 +99,12 @@ enum Cmd {
         /// Optional maximum zoom passed to Planetiler.
         #[arg(long)]
         maxzoom: Option<u8>,
+        /// BAN address files (adresses-XX.csv.gz): adds a Search section.
+        #[arg(long, num_args = 1.., requires = "ban_date")]
+        ban: Vec<PathBuf>,
+        /// BAN extract date, yyyymmdd (with --ban).
+        #[arg(long, requires = "ban")]
+        ban_date: Option<String>,
         #[command(flatten)]
         wrap: WrapCommon,
     },
@@ -90,6 +133,12 @@ struct WrapArgs {
     /// Optional Routing section (output of the `routing` subcommand).
     #[arg(long)]
     routing: Option<PathBuf>,
+    /// Optional Search section (output of the `search` subcommand).
+    #[arg(long, requires = "ban_date")]
+    search: Option<PathBuf>,
+    /// BAN extract date, yyyymmdd (with --search).
+    #[arg(long, requires = "search")]
+    ban_date: Option<String>,
     #[command(flatten)]
     common: WrapCommon,
 }
@@ -108,23 +157,50 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Keygen { out, name } => keygen(&out, &name),
         Cmd::Wrap(a) => {
-            let routing = match &a.routing {
-                Some(p) => {
-                    Some(fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
-                }
-                None => None,
+            let read = |p: &Option<PathBuf>| match p {
+                Some(p) => fs::read(p)
+                    .map(Some)
+                    .map_err(|e| format!("cannot read {}: {e}", p.display())),
+                None => Ok(None),
             };
-            wrap(&a.pmtiles, routing.as_deref(), &a.common)
+            let routing = read(&a.routing)?;
+            let search = read(&a.search)?;
+            let ban_date = a.ban_date.as_deref().map(parse_ban_date).transpose()?;
+            let search = search.as_deref().zip(ban_date);
+            wrap(&a.pmtiles, routing.as_deref(), search, &a.common)
         }
         Cmd::Routing { pbf, bounds, out } => routing(&pbf, &bounds, &out),
+        Cmd::Search {
+            pbf,
+            bounds,
+            ban,
+            out,
+        } => {
+            let section = build_search_section(&pbf, &bounds, &ban)?;
+            fs::write(&out, &section)
+                .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+            println!("wrote {} ({} bytes)", out.display(), section.len());
+            Ok(())
+        }
+        Cmd::AddSearch {
+            pack,
+            search,
+            ban_date,
+            key,
+            key_id,
+            out,
+        } => add_search(&pack, &search, &ban_date, &key, key_id, &out),
         Cmd::Build {
             pbf,
             bounds,
             planetiler,
             maxzoom,
+            ban,
+            ban_date,
             wrap: w,
         } => {
             parse_osm_date(&w.osm_date)?;
+            let ban_date = ban_date.as_deref().map(parse_ban_date).transpose()?;
             validate_bounds(&bounds)?;
             read_secret(&w.key)?;
             let parent = match w.out.parent() {
@@ -141,6 +217,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 section.len(),
                 started.elapsed().as_secs_f64()
             );
+            let search = match ban_date {
+                Some(date) => {
+                    let started = Instant::now();
+                    let s = build_search_section(&pbf, &bounds, &ban)?;
+                    println!(
+                        "search step: {} bytes in {:.1} s",
+                        s.len(),
+                        started.elapsed().as_secs_f64()
+                    );
+                    Some((s, date))
+                }
+                None => None,
+            };
             let tmp = w.out.with_extension("tmp.pmtiles");
             let job = planetiler::Job {
                 jar: &planetiler,
@@ -149,7 +238,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 output: &tmp,
                 maxzoom,
             };
-            let built = planetiler::run(&job).and_then(|()| wrap(&tmp, Some(&section), &w));
+            let search = search.as_ref().map(|(s, d)| (s.as_slice(), *d));
+            let built = planetiler::run(&job).and_then(|()| wrap(&tmp, Some(&section), search, &w));
             let _ = fs::remove_file(&tmp);
             built
         }
@@ -213,6 +303,45 @@ fn build_routing(pbf: &Path, bounds: &str) -> Result<Vec<u8>, String> {
     Ok(section)
 }
 
+/// Reads the BAN files and the PBF within `bounds` and builds the Search
+/// section in memory. Prints counts and durations only.
+fn build_search_section(
+    pbf: &Path,
+    bounds: &str,
+    ban_files: &[PathBuf],
+) -> Result<Vec<u8>, String> {
+    let bounds = Bounds::parse(bounds)?;
+    let started = Instant::now();
+    let mut rows = Vec::new();
+    let mut malformed = 0;
+    for f in ban_files {
+        malformed += ban::read(f, bounds, &mut rows)?;
+    }
+    println!(
+        "read {} BAN rows from {} files ({malformed} malformed skipped) in {:.1} s",
+        rows.len(),
+        ban_files.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let data = osm::places::load_search(pbf, bounds)?;
+    println!(
+        "read {} POIs, {} places, {} addresses, {} roads in {:.1} s",
+        data.pois.len(),
+        data.places.len(),
+        data.addresses.len(),
+        data.roads.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let (section, stats) = build_search(&rows, &data);
+    println!(
+        "built search: {stats} in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(section)
+}
+
 fn read_secret(path: &Path) -> Result<SigningKey, String> {
     let secret = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let secret: [u8; 32] = secret
@@ -221,12 +350,26 @@ fn read_secret(path: &Path) -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&secret))
 }
 
-fn parse_osm_date(s: &str) -> Result<u32, String> {
+fn parse_date(s: &str, flag: &str) -> Result<u32, String> {
+    let err = || format!("{flag} must be 8 digits (yyyymmdd)");
     if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("--osm-date must be 8 digits (yyyymmdd)".into());
+        return Err(err());
     }
-    s.parse()
-        .map_err(|_| "--osm-date must be 8 digits (yyyymmdd)".into())
+    s.parse().map_err(|_| err())
+}
+
+fn parse_osm_date(s: &str) -> Result<u32, String> {
+    parse_date(s, "--osm-date")
+}
+
+fn parse_ban_date(s: &str) -> Result<u32, String> {
+    parse_date(s, "--ban-date")
+}
+
+fn check_search(section: &[u8]) -> Result<(), String> {
+    SearchIndex::open(section)
+        .map(|_| ())
+        .map_err(|e| format!("not a search section ({e})"))
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
@@ -252,7 +395,14 @@ fn today_yyyymmdd() -> Result<u32, String> {
     Ok(y as u32 * 10_000 + m * 100 + d)
 }
 
-fn wrap(pmtiles: &Path, routing: Option<&[u8]>, c: &WrapCommon) -> Result<(), String> {
+/// Wraps a PMTiles file and optional Routing and Search sections (the latter
+/// with its BAN date) into a signed pack.
+fn wrap(
+    pmtiles: &Path,
+    routing: Option<&[u8]>,
+    search: Option<(&[u8], u32)>,
+    c: &WrapCommon,
+) -> Result<(), String> {
     let osm_date = parse_osm_date(&c.osm_date)?;
     let data = fs::read(pmtiles).map_err(|e| format!("cannot read {}: {e}", pmtiles.display()))?;
     let pm = PmTiles::open(&data).map_err(|e| format!("not a PMTiles file ({e:?})"))?;
@@ -269,6 +419,9 @@ fn wrap(pmtiles: &Path, routing: Option<&[u8]>, c: &WrapCommon) -> Result<(), St
     if let Some(r) = routing {
         RoutingSection::open(r).map_err(|e| format!("not a routing section ({e:?})"))?;
     }
+    if let Some((s, _)) = search {
+        check_search(s)?;
+    }
 
     let key = read_secret(&c.key)?;
 
@@ -276,28 +429,88 @@ fn wrap(pmtiles: &Path, routing: Option<&[u8]>, c: &WrapCommon) -> Result<(), St
         pack_id: c.pack_id.clone(),
         build_date: today_yyyymmdd()?,
         osm_date,
-        ban_date: 0,
-        attribution: ATTRIBUTION.to_string(),
+        ban_date: search.map_or(0, |(_, d)| d),
+        attribution: if search.is_some() {
+            ATTRIBUTION_BAN
+        } else {
+            ATTRIBUTION
+        }
+        .to_string(),
     };
     let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, &data)];
     if let Some(r) = routing {
         sections.push((SectionKind::Routing, r));
     }
-    let pack = write_pack(&info, &sections, c.key_id, &key);
-    fs::write(&c.out, &pack).map_err(|e| format!("cannot write {}: {e}", c.out.display()))?;
+    if let Some((s, _)) = search {
+        sections.push((SectionKind::Search, s));
+    }
+    sign_and_check(&info, &sections, c.key_id, &key, &c.out)
+}
 
-    // Self-check: re-read the file and verify it with the matching public key.
-    let written = fs::read(&c.out).map_err(|e| format!("cannot re-read pack: {e}"))?;
-    let trusted = [(c.key_id, PublicKey(key.verifying_key().to_bytes()))];
+/// Writes the signed pack to `out`, re-reads it and verifies it with the
+/// matching public key. On failure the file is removed.
+fn sign_and_check(
+    info: &PackInfo,
+    sections: &[(SectionKind, &[u8])],
+    key_id: u8,
+    key: &SigningKey,
+    out: &Path,
+) -> Result<(), String> {
+    let pack = write_pack(info, sections, key_id, key);
+    fs::write(out, &pack).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+
+    let written = fs::read(out).map_err(|e| format!("cannot re-read pack: {e}"))?;
+    let trusted = [(key_id, PublicKey(key.verifying_key().to_bytes()))];
     let check = Pack::open(&written, &trusted)
         .and_then(|p| p.verify_sections())
         .map_err(|e| format!("self-check failed: {e}"));
     if check.is_err() {
-        let _ = fs::remove_file(&c.out);
+        let _ = fs::remove_file(out);
     }
     check?;
-    println!("wrote {} ({} bytes)", c.out.display(), written.len());
+    println!("wrote {} ({} bytes)", out.display(), written.len());
     Ok(())
+}
+
+/// Copies every section of a verified pack but Search, adds the new Search
+/// section, sets the BAN date and attribution and re-signs.
+fn add_search(
+    pack: &Path,
+    search: &Path,
+    ban_date: &str,
+    key: &Path,
+    key_id: u8,
+    out: &Path,
+) -> Result<(), String> {
+    let ban_date = parse_ban_date(ban_date)?;
+    if out.exists() && fs::canonicalize(out).ok() == fs::canonicalize(pack).ok() {
+        return Err("--out must differ from --pack".into());
+    }
+    let key = read_secret(key)?;
+    let bytes = fs::read(pack).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
+    let trusted = [(key_id, PublicKey(key.verifying_key().to_bytes()))];
+    let input = Pack::open(&bytes, &trusted)
+        .and_then(|p| p.verify_sections().map(|()| p))
+        .map_err(|e| format!("input pack does not verify with --key and --key-id: {e}"))?;
+    let section = fs::read(search).map_err(|e| format!("cannot read {}: {e}", search.display()))?;
+    check_search(&section)?;
+
+    let m = input.manifest();
+    let mut sections: Vec<(SectionKind, &[u8])> = m
+        .sections
+        .iter()
+        .filter(|s| s.kind != SectionKind::Search)
+        .filter_map(|s| input.section(s.kind).map(|d| (s.kind, d)))
+        .collect();
+    sections.push((SectionKind::Search, &section));
+    let info = PackInfo {
+        pack_id: m.pack_id.clone(),
+        build_date: today_yyyymmdd()?,
+        osm_date: m.osm_date,
+        ban_date,
+        attribution: ATTRIBUTION_BAN.to_string(),
+    };
+    sign_and_check(&info, &sections, key_id, &key, out)
 }
 
 #[cfg(test)]

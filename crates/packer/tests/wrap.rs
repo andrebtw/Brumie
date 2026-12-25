@@ -351,3 +351,216 @@ fn wrap_rejects_non_routing_section() {
     assert!(!dir.join("o.brumiepack").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A pack with MapTiles and Routing sections signed with `secret` (key id 0),
+/// and a Search section file.
+fn add_search_inputs(dir: &Path) -> (PathBuf, [u8; 32], PathBuf, PathBuf) {
+    use brumie_core::routing::testgraph::TestGraph;
+    use brumie_packer::ban::BanRow;
+    use brumie_packer::osm::places::OsmSearchData;
+    let (secret, pubkey, pm) = routing_inputs(dir);
+    let mut t = TestGraph::new();
+    let a = t.node(2.1, 48.1);
+    let b = t.node(2.102, 48.1);
+    t.way(a, b);
+    let routing = dir.join("routing.bin");
+    std::fs::write(&routing, t.build()).unwrap();
+    assert!(
+        wrap_with_routing(dir, &secret, &pm, &routing)
+            .status
+            .success()
+    );
+    let row = BanRow {
+        numero: 10,
+        rep: String::new(),
+        nom_voie: "Rue Blatin".into(),
+        code_postal: "63000".into(),
+        code_insee: "63113".into(),
+        nom_commune: "Clermont-Ferrand".into(),
+        lon: 2.1,
+        lat: 48.1,
+        nom_ld: String::new(),
+    };
+    let (section, _) = brumie_packer::search::build_search(&[row], &OsmSearchData::default());
+    let search = dir.join("search.bin");
+    std::fs::write(&search, section).unwrap();
+    (secret, pubkey, dir.join("o.brumiepack"), search)
+}
+
+fn add_search(pack: &Path, search: &Path, secret: &Path, out: &Path) -> Output {
+    packer(&[
+        "add-search",
+        "--pack",
+        s(pack),
+        "--search",
+        s(search),
+        "--ban-date",
+        "20261220",
+        "--key",
+        s(secret),
+        "--key-id",
+        "0",
+        "--out",
+        s(out),
+    ])
+}
+
+#[test]
+fn add_search_keeps_other_sections() {
+    let dir = temp_dir("addsearch");
+    let (secret, pubkey, pack_in, search) = add_search_inputs(&dir);
+    let out_path = dir.join("with-search.brumiepack");
+    let out = add_search(&pack_in, &search, &secret, &out_path);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let trusted = [(0, PublicKey(pubkey))];
+    let before = std::fs::read(&pack_in).unwrap();
+    let before = Pack::open(&before, &trusted).expect("open input");
+    let after = std::fs::read(&out_path).unwrap();
+    let after = Pack::open(&after, &trusted).expect("open output");
+    after.verify_sections().expect("verify");
+    for k in [SectionKind::MapTiles, SectionKind::Routing] {
+        assert_eq!(after.section(k), before.section(k), "{k} unchanged");
+    }
+    assert_eq!(
+        after.section(SectionKind::Search).unwrap(),
+        &std::fs::read(&search).unwrap()[..]
+    );
+    let m = after.manifest();
+    assert_eq!(m.pack_id, "test");
+    assert_eq!(m.osm_date, 20261201);
+    assert_eq!(m.ban_date, 20261220);
+    assert_eq!(
+        m.attribution,
+        "© OpenStreetMap contributors · Base Adresse Nationale"
+    );
+
+    // Running it again on the new pack replaces the Search section.
+    let again = dir.join("again.brumiepack");
+    assert!(
+        add_search(&out_path, &search, &secret, &again)
+            .status
+            .success()
+    );
+    let bytes = std::fs::read(&again).unwrap();
+    let p = Pack::open(&bytes, &trusted).expect("open again");
+    assert_eq!(p.manifest().sections.len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_search_rejects_pack_signed_with_other_key() {
+    let dir = temp_dir("addsearch-key");
+    let (_, _, pack_in, search) = add_search_inputs(&dir);
+    let keys = dir.join("other");
+    assert!(
+        packer(&["keygen", "--out", s(&keys), "--name", "o"])
+            .status
+            .success()
+    );
+    let out_path = dir.join("with-search.brumiepack");
+    let out = add_search(&pack_in, &search, &keys.join("o.secret"), &out_path);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("does not verify"), "{err}");
+    assert!(!out_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_search_rejects_non_search_section() {
+    let dir = temp_dir("addsearch-bad");
+    let (secret, _, pack_in, search) = add_search_inputs(&dir);
+    std::fs::write(&search, b"not a search section").unwrap();
+    let out_path = dir.join("with-search.brumiepack");
+    let out = add_search(&pack_in, &search, &secret, &out_path);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a search section"), "{err}");
+    assert!(!out_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrap_search_sets_ban_attribution() {
+    let dir = temp_dir("wrapsearch");
+    let (secret, pubkey, _, search) = add_search_inputs(&dir);
+    let out_path = dir.join("w.brumiepack");
+    let out = packer(&[
+        "wrap",
+        "--pmtiles",
+        s(&dir.join("in.pmtiles")),
+        "--search",
+        s(&search),
+        "--ban-date",
+        "20261220",
+        "--pack-id",
+        "test",
+        "--osm-date",
+        "20261201",
+        "--key",
+        s(&secret),
+        "--key-id",
+        "0",
+        "--out",
+        s(&out_path),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&out_path).unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(pubkey))]).expect("open");
+    pack.verify_sections().expect("verify");
+    assert_eq!(
+        pack.section(SectionKind::Search).unwrap(),
+        &std::fs::read(&search).unwrap()[..]
+    );
+    assert_eq!(pack.manifest().ban_date, 20261220);
+    assert_eq!(
+        pack.manifest().attribution,
+        "© OpenStreetMap contributors · Base Adresse Nationale"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ban_and_ban_date_go_together() {
+    let common = [
+        "--pbf",
+        "x.pbf",
+        "--bounds=2,45,3,46",
+        "--planetiler",
+        "x.jar",
+        "--pack-id",
+        "x",
+        "--osm-date",
+        "20261201",
+        "--key",
+        "missing.secret",
+        "--key-id",
+        "0",
+        "--out",
+        "o.brumiepack",
+    ];
+    for extra in [&["--ban", "a.csv.gz"][..], &["--ban-date", "20261220"][..]] {
+        let mut args = vec!["build"];
+        args.extend(common);
+        args.extend(extra);
+        let out = packer(&args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("required"), "{err}");
+    }
+    // Both given: gets past argument parsing and fails on the key.
+    let mut args = vec!["build"];
+    args.extend(common);
+    args.extend(["--ban", "a.csv.gz", "b.csv.gz", "--ban-date", "20261220"]);
+    let err = String::from_utf8_lossy(&packer(&args).stderr).into_owned();
+    assert!(err.contains("missing.secret"), "{err}");
+}
