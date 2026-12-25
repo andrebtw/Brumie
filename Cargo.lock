@@ -326,7 +326,13 @@ version = "0.0.0"
 dependencies = [
  "brumie-core",
  "brumie-host",
+ "brumie-render-wgpu",
+ "jni",
+ "ndk",
+ "pollster",
+ "raw-window-handle",
  "uniffi",
+ "wgpu",
 ]
 
 [[package]]

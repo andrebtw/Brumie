@@ -185,8 +185,16 @@ impl App {
         } else {
             &self.day
         };
-        g.map
-            .render(&g.device, &g.queue, &view, &self.camera, style, &self.pack);
+        // The viewer prepares every visible tile at once (no budget).
+        g.map.render(
+            &g.device,
+            &g.queue,
+            &view,
+            &self.camera,
+            style,
+            &self.pack,
+            usize::MAX,
+        );
         g.overlay.draw(
             &g.device,
             &g.queue,

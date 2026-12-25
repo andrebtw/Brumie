@@ -321,3 +321,36 @@ fn night_background_is_graphite() {
     let i = (20 * cam.width as usize + 200) * 4;
     assert_eq!(img[i..i + 4], [0x11, 0x14, 0x18, 0xff]);
 }
+
+#[test]
+fn tile_budget_spreads_work() {
+    // One new tile per frame: the first frame leaves tiles pending, later
+    // frames finish them, and the last frame is the unbudgeted frame.
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    let style = Style::day();
+    let Some(full) = render_to_rgba(&camera, &style, &tiles) else {
+        eprintln!("SKIPPED tile_budget_spreads_work: no wgpu adapter available");
+        return;
+    };
+    let frames = brumie_render_wgpu::render_budgeted_frames(&camera, &style, &tiles, 1, 64)
+        .expect("adapter available above");
+    assert!(
+        frames[0].pending_tiles > 0,
+        "first frame prepared every tile"
+    );
+    let last = frames.last().unwrap();
+    assert_eq!(last.pending_tiles, 0, "tiles still pending after 64 frames");
+    assert!(frames.len() > 1);
+    // Pending tiles only go down.
+    assert!(
+        frames
+            .windows(2)
+            .all(|w| w[1].pending_tiles < w[0].pending_tiles)
+    );
+    assert!(last.rgba == full, "final frame differs from the full frame");
+    // The most central tile comes first: the center pixel is already final.
+    let (w, h) = (camera.width as usize, camera.height as usize);
+    let i = ((h / 2) * w + w / 2) * 4;
+    assert_eq!(frames[0].rgba[i..i + 4], full[i..i + 4]);
+}

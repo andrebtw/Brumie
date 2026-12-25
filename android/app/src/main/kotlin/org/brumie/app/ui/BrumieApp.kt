@@ -36,9 +36,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.brumie.app.R
+import org.brumie.app.map.MapScreen
 import org.brumie.app.pack.PackStore
 import org.brumie.app.pack.messageRes
 import org.brumie.ffi.PackHandle
+import org.brumie.ffi.PackInfo
 import org.brumie.ffi.PackOpenException
 import org.brumie.ffi.openPack
 
@@ -101,21 +103,34 @@ fun BrumieApp() {
         is PackState.Ready -> if (progress != null) {
             PackScreen(progress, null, onPick = pick)
         } else {
-            MapPlaceholder(s.handle, error, onDismissError = { error = null }, onChange = pick)
+            MapWithOverlays(s.handle, error, onDismissError = { error = null }, onChange = pick)
         }
         PackState.None -> PackScreen(progress, error, onPick = pick)
     }
 }
 
-/** Stand-in for the map until Task 8: status chip top-left, attribution bottom-right. */
+/** The map, full screen, under the status chip (top-left) and the attribution (bottom-right). */
 @Composable
-private fun MapPlaceholder(
+private fun MapWithOverlays(
     handle: PackHandle,
     @StringRes error: Int?,
     onDismissError: () -> Unit,
     onChange: () -> Unit,
 ) {
     val info = remember(handle) { handle.info() }
+    Box(Modifier.fillMaxSize()) {
+        MapScreen(handle, Modifier.fillMaxSize())
+        MapOverlays(info, error, onDismissError, onChange)
+    }
+}
+
+@Composable
+private fun MapOverlays(
+    info: PackInfo,
+    @StringRes error: Int?,
+    onDismissError: () -> Unit,
+    onChange: () -> Unit,
+) {
     Box(Modifier.fillMaxSize().safeDrawingPadding()) {
         Box(Modifier.align(Alignment.TopStart).padding(8.dp)) {
             Column {

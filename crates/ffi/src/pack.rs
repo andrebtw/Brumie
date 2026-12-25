@@ -99,6 +99,13 @@ pub fn open_pack(path: String) -> Result<Arc<PackHandle>, PackOpenError> {
     Ok(Arc::new(PackHandle { pack }))
 }
 
+impl PackHandle {
+    /// The opened pack, for the map view.
+    pub(crate) fn loaded(&self) -> &LoadedPack {
+        &self.pack
+    }
+}
+
 #[uniffi::export]
 impl PackHandle {
     /// Identity, dates, attribution and signer of the pack.

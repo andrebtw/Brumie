@@ -22,6 +22,14 @@ use wgpu::util::DeviceExt;
 /// MSAA sample count of the map pass.
 const SAMPLE_COUNT: u32 = 4;
 
+/// What one [`MapRenderer::render`] call left for later frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderOutcome {
+    /// Visible tiles not prepared yet because of the frame's tile budget.
+    /// Draw another frame while this is not 0.
+    pub pending_tiles: usize,
+}
+
 /// Where the renderer gets decompressed MVT tiles from.
 pub trait TileSource {
     fn tile(&self, id: TileId) -> Option<Vec<u8>>;
@@ -220,6 +228,11 @@ impl MapRenderer {
         }
     }
 
+    /// The target format given to [`MapRenderer::new`].
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
     /// Sets the lines drawn above the map, in order (the last one is on top).
     /// They are re-tessellated in screen space on every frame.
     pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
@@ -373,6 +386,13 @@ impl MapRenderer {
 
     /// Draws one frame into `target`, which must be `camera.width` ×
     /// `camera.height` pixels in the format given to [`MapRenderer::new`].
+    ///
+    /// Prepares (decodes, tessellates, uploads) at most `max_new_tiles`
+    /// uncached tiles, the most central first; the other visible tiles that
+    /// are not cached yet are left out of this frame and counted in
+    /// [`RenderOutcome::pending_tiles`]. `usize::MAX` prepares every visible
+    /// tile at once.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -381,9 +401,10 @@ impl MapRenderer {
         camera: &Camera,
         style: &Style,
         source: &dyn TileSource,
-    ) {
+        max_new_tiles: usize,
+    ) -> RenderOutcome {
         if camera.width == 0 || camera.height == 0 {
-            return;
+            return RenderOutcome::default();
         }
         let generation = self.style.update(style);
         let zs = style_zoom(camera.zoom);
@@ -392,9 +413,14 @@ impl MapRenderer {
         let (w, h) = (camera.width, camera.height);
         let srgb = self.format != self.format.remove_srgb_suffix();
 
-        // Prepare missing tiles. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
-        // are visible and they are the most recently used, so preparing one
-        // never evicts another visible tile.
+        // Prepare missing tiles, at most `max_new_tiles` of them. `requests`
+        // is sorted nearest the camera center first, so the budget goes to
+        // the most central tiles; the rest wait for later frames. At most
+        // MAX_VISIBLE_TILES == MAX_CACHED_TILES are visible and they are the
+        // most recently used, so preparing one never evicts another visible
+        // tile.
+        let mut budget = max_new_tiles;
+        let mut pending_tiles = 0;
         for req in &requests {
             let key = CacheKey {
                 tile: req.source,
@@ -402,6 +428,11 @@ impl MapRenderer {
                 style_zoom: zs,
             };
             if self.cache.get(&key).is_none() {
+                if budget == 0 {
+                    pending_tiles += 1;
+                    continue;
+                }
+                budget -= 1;
                 let gpu = Self::prepare(device, source, req.source, style, zs);
                 self.cache.insert(key, gpu);
             }
@@ -501,6 +532,7 @@ impl MapRenderer {
             pass.set_scissor_rect(0, 0, w, h);
         }
         queue.submit([encoder.finish()]);
+        RenderOutcome { pending_tiles }
     }
 }
 
@@ -603,6 +635,74 @@ fn render_headless(
     source: &dyn TileSource,
     lines: Vec<OverlayLine>,
 ) -> Option<Vec<u8>> {
+    with_headless_device(backend, |device, queue| {
+        let target = HeadlessTarget::new(device, camera);
+        let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        renderer.set_overlay_lines(lines);
+        renderer.render(
+            device,
+            queue,
+            &target.view,
+            &target.camera,
+            style,
+            source,
+            usize::MAX,
+        );
+        target.read(device, queue)
+    })
+}
+
+/// One frame of [`render_budgeted_frames`].
+pub struct BudgetedFrame {
+    /// [`RenderOutcome::pending_tiles`] of this frame.
+    pub pending_tiles: usize,
+    /// The frame as tightly packed RGBA8.
+    pub rgba: Vec<u8>,
+}
+
+/// Test helper: renders frames of one camera with one renderer on the
+/// headless Vulkan fallback device, preparing at most `max_new_tiles` tiles
+/// per frame, until no tile is pending or `max_frames` frames were drawn.
+/// `None` if no adapter is available.
+pub fn render_budgeted_frames(
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    max_new_tiles: usize,
+    max_frames: usize,
+) -> Option<Vec<BudgetedFrame>> {
+    with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
+        let target = HeadlessTarget::new(device, camera);
+        let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        let mut frames = Vec::new();
+        while frames.len() < max_frames {
+            let outcome = renderer.render(
+                device,
+                queue,
+                &target.view,
+                &target.camera,
+                style,
+                source,
+                max_new_tiles,
+            );
+            frames.push(BudgetedFrame {
+                pending_tiles: outcome.pending_tiles,
+                rgba: target.read(device, queue),
+            });
+            if outcome.pending_tiles == 0 {
+                break;
+            }
+        }
+        frames
+    })
+}
+
+/// Runs `f` with the shared headless device of `backend`. `None` if there is
+/// no such device.
+fn with_headless_device<T>(
+    backend: HeadlessBackend,
+    f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> T,
+) -> Option<T> {
     let cell = match backend {
         HeadlessBackend::Vulkan => &HEADLESS_VULKAN,
         HeadlessBackend::Gl => &HEADLESS_GL,
@@ -611,75 +711,94 @@ fn render_headless(
         .get_or_init(|| headless_device(backend).map(Mutex::new))
         .as_ref()?;
     let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let (device, queue) = (&guard.0, &guard.1);
-    let (w, h) = (camera.width.max(1), camera.height.max(1));
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("brumie headless target"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = texture.create_view(&Default::default());
-    let mut renderer = MapRenderer::new(device, format);
-    renderer.set_overlay_lines(lines);
-    let cam = Camera {
-        width: w,
-        height: h,
-        ..*camera
-    };
-    renderer.render(device, queue, &view, &cam, style, source);
+    Some(f(&guard.0, &guard.1))
+}
 
-    let row = w * 4;
-    let padded =
-        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("brumie readback"),
-        size: u64::from(padded) * u64::from(h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(h),
+/// An offscreen RGBA8 target the size of a camera (at least 1 × 1).
+struct HeadlessTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// The camera resized to the target.
+    camera: Camera,
+}
+
+impl HeadlessTarget {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    fn new(device: &wgpu::Device, camera: &Camera) -> Self {
+        let (w, h) = (camera.width.max(1), camera.height.max(1));
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brumie headless target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
             },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map readback buffer"));
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("wait for GPU");
-    let data = slice.get_mapped_range().expect("mapped readback");
-    let mut out = Vec::with_capacity((row * h) as usize);
-    for r in 0..h as usize {
-        let start = r * padded as usize;
-        out.extend_from_slice(&data[start..start + row as usize]);
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        HeadlessTarget {
+            texture,
+            view,
+            camera: Camera {
+                width: w,
+                height: h,
+                ..*camera
+            },
+        }
     }
-    drop(data);
-    readback.unmap();
-    Some(out)
+
+    /// Copies the target back as tightly packed RGBA8.
+    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+        let (w, h) = (self.camera.width, self.camera.height);
+        let row = w * 4;
+        let padded =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("brumie readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map readback buffer"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wait for GPU");
+        let data = slice.get_mapped_range().expect("mapped readback");
+        let mut out = Vec::with_capacity((row * h) as usize);
+        for r in 0..h as usize {
+            let start = r * padded as usize;
+            out.extend_from_slice(&data[start..start + row as usize]);
+        }
+        drop(data);
+        readback.unmap();
+        out
+    }
 }
 
 #[cfg(test)]

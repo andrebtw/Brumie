@@ -24,4 +24,13 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 brumie-core = { path = "../core" }
 brumie-host = { path = "../host" }
+brumie-render-wgpu = { path = "../render-wgpu" }
+pollster = "0.4"
 uniffi = "0.33"
+wgpu = "31"
+
+# The JNI entry point that turns an Android `Surface` into a native window.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk = { version = "0.9", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
