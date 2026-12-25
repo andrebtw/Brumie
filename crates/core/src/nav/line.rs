@@ -92,6 +92,15 @@ impl RouteLine {
         self.cum.last().copied().unwrap_or(0.0)
     }
 
+    /// Bearing of the first segment that has a length; `None` when none
+    /// has.
+    pub(crate) fn start_bearing(&self) -> Option<f32> {
+        self.cum
+            .windows(2)
+            .position(|w| w[1] > w[0])
+            .and_then(|i| self.bearing.get(i).copied())
+    }
+
     /// Metres from the start to shape point `i` (the end for an index past
     /// it).
     pub(crate) fn along_of_index(&self, i: u32) -> f64 {

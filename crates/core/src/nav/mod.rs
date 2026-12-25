@@ -36,21 +36,53 @@
 //! and set [`NavStatus::Rerouting`]; only that job's result (its generation
 //! and `seq`) is accepted. A fix that is not away resets the count, and
 //! while rerouting (or off route after a failed reroute) sets
-//! [`NavStatus::OnRoute`] again and cancels the reroute. Held fixes neither
+//! [`NavStatus::OnRoute`] again and cancels the reroute, unless the toll
+//! toggle asked for it (see below). Held fixes neither
 //! count nor reset. After a failed reroute ([`NavStatus::OffRoute`]) the
 //! first away fix at least [`REROUTE_RETRY_MS`] after the last fix before
 //! the failure queues a new one.
+//!
+//! # Wrong exits
+//!
+//! The **pending junction** is the first decision maneuver
+//! ([`is_decision`]) ahead of the match. Once it is within
+//! `max(`[`PRECOMPUTE_MIN_M`]`, speed × `[`PRECOMPUTE_LEAD_S`]`)`, a
+//! [`NavJobKind::Junction`] is queued, once per junction and generation; the
+//! next junction's job waits until the match has passed it. The host routes
+//! from each of its [`wrong_exits`] and hands the routes to
+//! [`NavSession::accept_ready`]. Ready routes (at most [`MAX_WRONG_EXITS`],
+//! all for one junction) are dropped once the match is [`READY_MATCH_M`] past
+//! their junction, and on any route switch.
+//!
+//! **Instant switch.** On every fix with a known heading, before the away
+//! test, the fix is projected on each ready route's first [`READY_MATCH_M`].
+//! It switches to that route when the projection is at least 10 m along,
+//! within `max(25 m, accuracy)`, the heading within
+//! [`OFF_ROUTE_HEADING_DEG`] of the segment there, and the fix is nearer to
+//! it than to the route by `max(`[`SWITCH_MARGIN_M`]`, accuracy / 2)`. A car
+//! stopped at the junction has no heading, so it never switches.
+//!
+//! # Toll toggle
+//!
+//! At the start and after every route switch, a [`NavJobKind::TollAlternative`]
+//! asks for the same trip from the route's start with the toll toggle
+//! flipped. [`NavSession::toggle_tolls`] switches to it at once when it is
+//! kept; without it, the toggle queues a reroute from the last fix that a fix
+//! on the route does not cancel.
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::geo::LonLat;
-use crate::routing::{Route, RouteError, RouteOptions, RouteType};
+use crate::routing::{GraphId, Route, RouteError, RouteOptions, RouteType};
+use line::Projection;
 
 mod jobs;
+mod junction;
 mod line;
 
 use jobs::Jobs;
 pub use jobs::{MAX_PENDING_JOBS, NavJob, NavJobKind};
+pub use junction::{MAX_WRONG_EXITS, is_decision, wrong_exits};
 use line::RouteLine;
 
 /// Fixes with a worse reported accuracy (metres) are held.
@@ -70,6 +102,17 @@ pub const OFF_ROUTE_HEADING_DEG: f32 = 45.0;
 pub const OFF_ROUTE_FIXES: u8 = 3;
 /// After a failed reroute, wait this long (fix time) before the next.
 pub const REROUTE_RETRY_MS: u64 = 5_000;
+/// The pending junction's wrong exits are routed this many seconds ahead
+/// of it at the fix's speed...
+pub const PRECOMPUTE_LEAD_S: f64 = 15.0;
+/// ...or this many metres, when more.
+pub const PRECOMPUTE_MIN_M: f64 = 150.0;
+/// Ready routes are matched over their first this many metres, and dropped
+/// once the match is this far past their junction.
+pub const READY_MATCH_M: f64 = 200.0;
+/// A fix must be this much nearer a ready route than the route (or half its
+/// accuracy, when more) to switch.
+pub const SWITCH_MARGIN_M: f64 = 10.0;
 
 /// How far behind the last match the window starts.
 const WINDOW_BACK_M: f64 = 30.0;
@@ -80,6 +123,10 @@ const WINDOW_AHEAD_M: f64 = 300.0;
 const WINDOW_MAX_AHEAD_M: f64 = 5000.0;
 /// Speed assumed for the window when the fix gives none.
 const UNKNOWN_SPEED_MPS: f64 = 30.0;
+/// A fix switches to a ready route only this far along it...
+const READY_MIN_ALONG_M: f64 = 10.0;
+/// ...and this close to it (or its accuracy, when more).
+const READY_NEAR_M: f64 = 25.0;
 
 /// A GPS fix. A speed or bearing that is NaN is unknown. `time_ms` is
 /// monotonic (not wall-clock time).
@@ -167,6 +214,8 @@ pub struct NavState {
     pub remaining_s: f64,
     /// +1 on every route switch.
     pub generation: u32,
+    /// Routes ready from the pending junction's wrong exits (the toll
+    /// alternative is not counted).
     pub ready_routes: u8,
 }
 
@@ -186,9 +235,34 @@ pub struct NavSession {
     /// The `seq` of the reroute of this generation that was queued and has
     /// no result yet.
     reroute_outstanding: Option<u32>,
+    /// The outstanding reroute was asked by the toll toggle: a fix on the
+    /// route does not cancel it.
+    reroute_forced: bool,
     /// After a failed reroute: no new one before this fix time.
     retry_at_ms: Option<u64>,
+    /// The last fix that was not held: position and trusted heading. One
+    /// value, never a list.
+    last_pos: Option<(LonLat, Option<f32>)>,
+    /// The first decision maneuver ahead of the match.
+    pending_junction: Option<u32>,
+    /// The maneuver whose `Junction` job this generation queued last.
+    junction_queued: Option<u32>,
+    /// Routes from the wrong exits of one junction, at most
+    /// [`MAX_WRONG_EXITS`] (room allocated once).
+    ready: Vec<Ready>,
+    /// The `seq` of the queued `TollAlternative` with no result yet.
+    toll_outstanding: Option<u32>,
+    /// The trip with the toll toggle flipped, ready to switch to.
+    toll_alt: Option<Route>,
     jobs: Jobs,
+}
+
+/// A route from a wrong exit, with its line built for matching.
+struct Ready {
+    maneuver: u32,
+    exit: GraphId,
+    route: Route,
+    line: RouteLine,
 }
 
 impl NavSession {
@@ -214,10 +288,19 @@ impl NavSession {
             last_match_ms: 0,
             away_fixes: 0,
             reroute_outstanding: None,
+            reroute_forced: false,
             retry_at_ms: None,
+            last_pos: None,
+            pending_junction: None,
+            junction_queued: None,
+            ready: Vec::with_capacity(MAX_WRONG_EXITS),
+            toll_outstanding: None,
+            toll_alt: None,
             jobs: Jobs::new(),
         };
         s.set_progress(0.0, 0);
+        s.pending_junction = s.next_decision(0.0);
+        s.queue_toll_alternative();
         s
     }
 
@@ -235,6 +318,7 @@ impl NavSession {
         };
         let heading = (fix.speed_mps >= HEADING_MIN_SPEED_MPS && fix.bearing_deg.is_finite())
             .then_some(fix.bearing_deg);
+        self.last_pos = Some((fix.pos, heading));
         let (from_m, to_m) = match self.state.matched {
             None => (0.0, WINDOW_MAX_AHEAD_M),
             Some(m) => {
@@ -243,7 +327,14 @@ impl NavSession {
                 (m.along_m - WINDOW_BACK_M, m.along_m + ahead)
             }
         };
-        let Some(p) = self.line.project(fix.pos, from_m, to_m, heading) else {
+        let p = self.line.project(fix.pos, from_m, to_m, heading);
+        if let Some(h) = heading {
+            let route_m = p.map_or(f64::INFINITY, |p| p.distance_m);
+            if self.switch_to_ready(fix, h, route_m) {
+                return self.state;
+            }
+        }
+        let Some(p) = p else {
             return self.state;
         };
         let near = p.distance_m <= OFF_ROUTE_MIN_M.max(f64::from(fix.accuracy_m));
@@ -257,14 +348,17 @@ impl NavSession {
             return self.state;
         }
         self.away_fixes = 0;
-        if matches!(
-            self.state.status,
-            NavStatus::Rerouting | NavStatus::OffRoute
-        ) {
+        if !self.reroute_forced
+            && matches!(
+                self.state.status,
+                NavStatus::Rerouting | NavStatus::OffRoute
+            )
+        {
             self.state.status = NavStatus::OnRoute;
             self.reroute_outstanding = None;
             self.retry_at_ms = None;
-            self.jobs.cancel_reroute();
+            self.jobs
+                .cancel(|k| matches!(k, NavJobKind::Reroute { .. }));
         }
         self.last_match_ms = fix.time_ms;
         self.state.matched = Some(MatchedPos {
@@ -275,6 +369,8 @@ impl NavSession {
         self.set_progress(p.along_m, p.segment);
         if (near && self.state.remaining_m <= ARRIVE_M) || past_end {
             self.state.status = NavStatus::Arrived;
+        } else {
+            self.junction_work(p.along_m, speed);
         }
         self.state
     }
@@ -307,6 +403,7 @@ impl NavSession {
             return false;
         }
         self.reroute_outstanding = None;
+        self.reroute_forced = false;
         match result {
             Ok(route) => {
                 self.switch_route(route);
@@ -336,6 +433,128 @@ impl NavSession {
         self.generation
     }
 
+    /// Takes the route from wrong exit `exit` of maneuver `maneuver`. Kept
+    /// when `generation` is current, `maneuver` is the pending junction (see
+    /// the module docs) and `result` is `Ok`; a route for another junction
+    /// is dropped first, one for the same exit replaced. Refused when
+    /// [`MAX_WRONG_EXITS`] routes of the junction are kept already, and
+    /// while a reroute asked by the toll toggle is outstanding (the route was
+    /// asked with the old options). Returns whether it was kept.
+    pub fn accept_ready(
+        &mut self,
+        generation: u32,
+        maneuver: u32,
+        exit: GraphId,
+        result: Result<Route, RouteError>,
+    ) -> bool {
+        if generation != self.generation
+            || self.pending_junction != Some(maneuver)
+            || self.reroute_forced
+        {
+            return false;
+        }
+        let Ok(route) = result else {
+            return false;
+        };
+        if self.ready.first().is_some_and(|r| r.maneuver != maneuver) {
+            self.ready.clear();
+        }
+        let line = RouteLine::new(&route.shape);
+        let ready = Ready {
+            maneuver,
+            exit,
+            route,
+            line,
+        };
+        if let Some(slot) = self.ready.iter_mut().find(|r| r.exit == exit) {
+            *slot = ready;
+        } else if self.ready.len() < MAX_WRONG_EXITS {
+            self.ready.push(ready);
+        } else {
+            return false;
+        }
+        self.set_ready_count();
+        true
+    }
+
+    /// Takes the result of the outstanding `TollAlternative` (its
+    /// `generation` and `seq`): an `Ok` is kept for
+    /// [`Self::toggle_tolls`]. Anything else changes nothing. Returns
+    /// whether it was kept.
+    pub fn accept_toll_alternative(
+        &mut self,
+        generation: u32,
+        seq: u32,
+        result: Result<Route, RouteError>,
+    ) -> bool {
+        if generation != self.generation || self.toll_outstanding != Some(seq) {
+            return false;
+        }
+        self.toll_outstanding = None;
+        match result {
+            Ok(route) => {
+                self.toll_alt = Some(route);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Flips the trip's toll toggle. With the alternative kept, switches to
+    /// it at once (as a reroute's result does) and returns true. Without,
+    /// queues a reroute with the new options from the last fix (the route's
+    /// start before any), sets [`NavStatus::Rerouting`] until its result
+    /// ([`Self::accept_reroute`]) and returns false; a fix on the route does
+    /// not cancel that reroute. After arrival, only flips the toggle.
+    pub fn toggle_tolls(&mut self) -> bool {
+        let options = &mut self.trip.options;
+        options.tolls_allowed = !options.tolls_allowed;
+        if self.state.status == NavStatus::Arrived {
+            return false;
+        }
+        if let Some(alt) = self.toll_alt.take() {
+            self.switch_route(alt);
+            return true;
+        }
+        // Whatever comes back for the old options is refused.
+        self.toll_outstanding = None;
+        self.jobs.cancel(|k| {
+            matches!(
+                k,
+                NavJobKind::TollAlternative { .. } | NavJobKind::Junction { .. }
+            )
+        });
+        self.ready.clear();
+        self.set_ready_count();
+        self.junction_queued = None;
+        let start = self
+            .route
+            .shape
+            .first()
+            .map(|&p| (p, self.line.start_bearing()));
+        let Some((from, bearing_deg)) = self.last_pos.or(start) else {
+            return false;
+        };
+        let seq = self.jobs.push(
+            self.generation,
+            NavJobKind::Reroute {
+                from,
+                bearing_deg,
+                options: self.trip.options,
+            },
+        );
+        self.reroute_outstanding = Some(seq);
+        self.reroute_forced = true;
+        self.retry_at_ms = None;
+        self.state.status = NavStatus::Rerouting;
+        false
+    }
+
+    /// The trip's options (the toll toggle included).
+    pub fn options(&self) -> RouteOptions {
+        self.trip.options
+    }
+
     /// Counts an away fix: queues a reroute after [`OFF_ROUTE_FIXES`] in a
     /// row, or after [`REROUTE_RETRY_MS`] when a reroute failed.
     fn away(&mut self, fix: &Fix, heading: Option<f32>) {
@@ -362,18 +581,139 @@ impl NavSession {
     }
 
     /// Replaces the route: generation + 1, no match yet, counters reset,
-    /// [`NavStatus::OnRoute`], jobs of older generations dropped.
+    /// [`NavStatus::OnRoute`], jobs of older generations, ready routes and
+    /// the toll alternative dropped, a new `TollAlternative` queued.
     fn switch_route(&mut self, route: Route) {
-        self.line = RouteLine::new(&route.shape);
+        let line = RouteLine::new(&route.shape);
+        self.switch_to(route, line);
+    }
+
+    /// [`Self::switch_route`] with the line already built (allocates
+    /// nothing but the job).
+    fn switch_to(&mut self, route: Route, line: RouteLine) {
+        self.line = line;
         self.route = route;
         self.generation = self.generation.wrapping_add(1);
         self.state.status = NavStatus::OnRoute;
         self.state.matched = None;
         self.away_fixes = 0;
         self.reroute_outstanding = None;
+        self.reroute_forced = false;
         self.retry_at_ms = None;
         self.jobs.keep_generation(self.generation);
+        self.ready.clear();
+        self.set_ready_count();
+        self.junction_queued = None;
+        self.toll_alt = None;
         self.set_progress(0.0, 0);
+        self.pending_junction = self.next_decision(0.0);
+        self.queue_toll_alternative();
+    }
+
+    /// The instant switch (see the module docs): switches to the ready route
+    /// that `fix`, heading `heading`, is on and returns true. `route_m` is
+    /// the fix's distance to the route.
+    fn switch_to_ready(&mut self, fix: &Fix, heading: f32, route_m: f64) -> bool {
+        let accuracy = f64::from(fix.accuracy_m);
+        let near = READY_NEAR_M.max(accuracy);
+        let margin = SWITCH_MARGIN_M.max(accuracy / 2.0);
+        let mut best: Option<(usize, Projection)> = None;
+        for (i, r) in self.ready.iter().enumerate() {
+            let Some(q) = r.line.project(fix.pos, 0.0, READY_MATCH_M, Some(heading)) else {
+                continue;
+            };
+            let on_it = q.along_m >= READY_MIN_ALONG_M
+                && q.distance_m <= near
+                && line::angle_between(heading, q.bearing_deg) <= OFF_ROUTE_HEADING_DEG
+                && route_m - q.distance_m >= margin;
+            if on_it
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, b)| q.distance_m < b.distance_m)
+            {
+                best = Some((i, q));
+            }
+        }
+        let Some((i, q)) = best else {
+            return false;
+        };
+        let r = self.ready.swap_remove(i);
+        self.switch_to(r.route, r.line);
+        self.last_match_ms = fix.time_ms;
+        self.state.matched = Some(MatchedPos {
+            pos: q.point,
+            shape_index: q.segment,
+            along_m: q.along_m,
+        });
+        self.set_progress(q.along_m, q.segment);
+        self.pending_junction = self.next_decision(q.along_m);
+        true
+    }
+
+    /// After a match `along_m` metres along: drops ready routes past their
+    /// junction, moves the pending junction and queues its job when near.
+    fn junction_work(&mut self, along_m: f64, speed_mps: f64) {
+        if let Some(r) = self.ready.first()
+            && along_m >= self.maneuver_along(r.maneuver) + READY_MATCH_M
+        {
+            self.ready.clear();
+            self.set_ready_count();
+        }
+        self.pending_junction = self.next_decision(along_m);
+        // Routed now, a junction's routes would have the toggle's old options.
+        if self.reroute_forced {
+            return;
+        }
+        let Some(m) = self.pending_junction else {
+            return;
+        };
+        let lead = PRECOMPUTE_MIN_M.max(speed_mps * PRECOMPUTE_LEAD_S);
+        if self.junction_queued != Some(m) && self.maneuver_along(m) - along_m <= lead {
+            self.jobs
+                .push(self.generation, NavJobKind::Junction { maneuver: m });
+            self.junction_queued = Some(m);
+        }
+    }
+
+    /// The first decision maneuver after `along_m` metres.
+    fn next_decision(&self, along_m: f64) -> Option<u32> {
+        let line = &self.line;
+        let ms = &self.route.maneuvers;
+        let next = ms.partition_point(|m| line.along_of_index(m.shape_index) <= along_m);
+        let i = (next..ms.len()).find(|&i| is_decision(ms[i].kind))?;
+        u32::try_from(i).ok()
+    }
+
+    /// Metres from the start to maneuver `m` (the end when out of range).
+    fn maneuver_along(&self, m: u32) -> f64 {
+        let shape_index = usize::try_from(m)
+            .ok()
+            .and_then(|i| self.route.maneuvers.get(i))
+            .map_or(u32::MAX, |m| m.shape_index);
+        self.line.along_of_index(shape_index)
+    }
+
+    /// Queues the trip with the toll toggle flipped, from the route's start.
+    fn queue_toll_alternative(&mut self) {
+        self.toll_outstanding = None;
+        let Some(&from) = self.route.shape.first() else {
+            return;
+        };
+        let mut options = self.trip.options;
+        options.tolls_allowed = !options.tolls_allowed;
+        let seq = self.jobs.push(
+            self.generation,
+            NavJobKind::TollAlternative {
+                from,
+                bearing_deg: self.line.start_bearing(),
+                options,
+            },
+        );
+        self.toll_outstanding = Some(seq);
+    }
+
+    fn set_ready_count(&mut self) {
+        self.state.ready_routes = u8::try_from(self.ready.len()).unwrap_or(u8::MAX);
     }
 
     /// Next maneuver, speed limit and what is left, from a match `along_m`
@@ -426,7 +766,7 @@ mod tests {
     use crate::geo::LonLat;
     use crate::routing::testgraph::{TestGraph, offset};
     use crate::routing::{
-        Graph, ManeuverKind, Route, RouteError, RouteOptions, RouteRequest, RouteType,
+        Graph, GraphId, ManeuverKind, Route, RouteError, RouteOptions, RouteRequest, RouteType,
         RoutingSection, SearchScratch, route, route_from_edge,
     };
     use alloc::vec::Vec;
@@ -1284,5 +1624,412 @@ mod tests {
         let text = alloc::format!("{job:?}");
         assert!(text.contains("<hidden>") && text.contains("Reroute"));
         assert!(!leaks(&text, f.pos), "a position leaked");
+    }
+
+    /// Takes every pending job.
+    fn take_all(s: &mut NavSession) -> Vec<NavJob> {
+        let mut jobs = Vec::new();
+        s.take_jobs(&mut jobs);
+        jobs
+    }
+
+    /// The maneuvers of the `Junction` jobs among `jobs`.
+    fn junctions(jobs: &[NavJob]) -> Vec<u32> {
+        jobs.iter()
+            .filter_map(|j| match j.kind {
+                NavJobKind::Junction { maneuver } => Some(maneuver),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `TollAlternative` jobs among `jobs`: (generation, seq, from,
+    /// bearing, options).
+    fn tolls(jobs: &[NavJob]) -> Vec<(u32, u32, LonLat, Option<f32>, RouteOptions)> {
+        jobs.iter()
+            .filter_map(|j| match j.kind {
+                NavJobKind::TollAlternative {
+                    from,
+                    bearing_deg,
+                    options,
+                } => Some((j.generation, j.seq, from, bearing_deg, options)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn junction_job_at_15_s_or_150_m() {
+        // The right turn is 1000 m along. 20 m/s: 300 m lead; 5 m/s: 150 m.
+        for (speed, alongs) in [
+            (20.0, &[0.0, 200.0, 400.0, 600.0, 680.0, 710.0][..]),
+            (5.0, &[0.0, 200.0, 400.0, 600.0, 800.0, 840.0, 855.0][..]),
+        ] {
+            let mut s = l_session();
+            take_all(&mut s);
+            for (i, &along) in alongs.iter().enumerate() {
+                drive(&mut s, &[along], speed);
+                let got = junctions(&take_all(&mut s));
+                let want: &[u32] = if i + 1 == alongs.len() { &[1] } else { &[] };
+                assert_eq!(got, want, "{speed} m/s, {} m before", 1000.0 - along);
+            }
+        }
+    }
+
+    /// A staircase: 1 km east, right, 100 m south, left, 1 km east. Stubs
+    /// carry on east at the first turn and south at the second.
+    fn staircase() -> Route {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let j1 = t.node_at(at(1000.0, 0.0));
+        let j2 = t.node_at(at(1000.0, -100.0));
+        let d = t.node_at(at(2000.0, -100.0));
+        let s1 = t.node_at(at(1100.0, 0.0));
+        let s2 = t.node_at(at(1000.0, -200.0));
+        t.way(a, j1);
+        t.way(j1, j2);
+        t.way(j2, d);
+        t.way(j1, s1);
+        t.way(j2, s2);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(0.0, 3.0),
+            destination: at(1900.0, -97.0),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        let r = route(&sec, &req, &mut SearchScratch::new()).expect("a route");
+        let kinds: Vec<ManeuverKind> = r.maneuvers.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ManeuverKind::Depart,
+                ManeuverKind::Right,
+                ManeuverKind::Left,
+                ManeuverKind::Arrive
+            ]
+        );
+        r
+    }
+
+    #[test]
+    fn one_junction_at_a_time() {
+        let mut s = NavSession::new(staircase(), trip(at(1900.0, -100.0)));
+        take_all(&mut s);
+        // 14 m/s: 210 m lead. At 900 m both turns (1000 m, 1100 m) are
+        // within it; only the first is queued.
+        let steps: [(f64, &[u32]); 7] = [
+            (0.0, &[]),
+            (300.0, &[]),
+            (600.0, &[]),
+            (900.0, &[1]),
+            (920.0, &[]),
+            (950.0, &[]),
+            (1020.0, &[2]),
+        ];
+        for (along, want) in steps {
+            drive(&mut s, &[along], 14.0);
+            assert_eq!(junctions(&take_all(&mut s)), want, "at {along} m");
+        }
+        drive(&mut s, &[1050.0, 1090.0], 14.0);
+        assert!(junctions(&take_all(&mut s)).is_empty(), "the second, once");
+    }
+
+    /// A block: A (0, 0) east to J (1000, 0); at J the route turns right to
+    /// S (1000, -600), and roads carry on east to E (1500, 0) and north to
+    /// (1000, 500). E, SE (1500, -600) and S close the block. The route ends
+    /// 100 m north of S.
+    fn block() -> (Vec<u8>, Route) {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let j = t.node_at(at(1000.0, 0.0));
+        let e = t.node_at(at(1500.0, 0.0));
+        let n = t.node_at(at(1000.0, 500.0));
+        let s = t.node_at(at(1000.0, -600.0));
+        let se = t.node_at(at(1500.0, -600.0));
+        t.way(a, j);
+        t.way(j, e);
+        t.way(j, n);
+        t.way(j, s);
+        t.way(e, se);
+        t.way(se, s);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(0.0, 3.0),
+            destination: block_dest(),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        let r = route(&sec, &req, &mut SearchScratch::new()).expect("a route");
+        assert_eq!(r.maneuvers[1].kind, ManeuverKind::Right);
+        (bytes, r)
+    }
+
+    fn block_dest() -> LonLat {
+        at(1003.0, -500.0)
+    }
+
+    /// The block's wrong exit east at the turn and the route from it.
+    fn east_exit(bytes: &[u8], r: &Route) -> (GraphId, Route) {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let exits = wrong_exits(&mut g, r, 1);
+        let exit = exits
+            .into_iter()
+            .find(|&e| {
+                let end = g.edge(e).unwrap().end;
+                let p = g.node(end).unwrap().pos;
+                (p.lon - at(1500.0, 0.0).lon).abs() < 1e-6
+                    && (p.lat - at(1500.0, 0.0).lat).abs() < 1e-6
+            })
+            .expect("the east exit");
+        let ready = route_from_edge(
+            &sec,
+            exit,
+            block_dest(),
+            RouteType::Fastest,
+            RouteOptions::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("a route from the exit");
+        (exit, ready)
+    }
+
+    /// A block session driven to 100 m before the turn at 12 m/s, with the
+    /// east exit's route ready. Returns the session, the ready route and
+    /// the time of the last fix.
+    fn block_ready() -> (NavSession, Route, f64) {
+        let (bytes, r) = block();
+        let (exit, ready) = east_exit(&bytes, &r);
+        let mut s = NavSession::new(r, trip(block_dest()));
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0], 12.0);
+        assert_eq!(junctions(&take_all(&mut s)), [1]);
+        let g = s.generation();
+        assert!(s.accept_ready(g, 1, exit, Ok(ready.clone())));
+        assert_eq!(s.state().ready_routes, 1);
+        (s, ready, 900.0 / 12.0)
+    }
+
+    /// A fix `east_m` east of the turn, on the east exit (1 m north of it).
+    fn on_east_exit(east_m: f64, speed: f32, bearing_deg: f32, t: f64) -> Fix {
+        Fix {
+            pos: at(1000.0 + east_m, 1.0),
+            speed_mps: speed,
+            bearing_deg,
+            accuracy_m: 5.0,
+            time_ms: (t * 1000.0) as u64,
+        }
+    }
+
+    #[test]
+    fn wrong_exit_switches_on_first_fix() {
+        let (mut s, ready, t) = block_ready();
+        let g = s.generation();
+        let f = on_east_exit(30.0, 12.0, 90.0, t + 130.0 / 12.0);
+        let st = s.update(&f);
+        assert_eq!(s.generation(), g + 1);
+        assert_eq!(st.generation, g + 1);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        assert!(*s.route() == ready, "the ready route");
+        assert!((along_of(&st) - 30.0).abs() < 5.0, "{}", along_of(&st));
+        assert_eq!(st.ready_routes, 0);
+        let jobs = take_all(&mut s);
+        assert!(
+            !jobs
+                .iter()
+                .any(|j| matches!(j.kind, NavJobKind::Reroute { .. })),
+            "no reroute"
+        );
+        let toll = tolls(&jobs);
+        assert_eq!(toll.len(), 1, "a toll alternative for the new route");
+        assert_eq!(toll[0].0, g + 1);
+        // The next fix follows the new route.
+        let f = on_east_exit(60.0, 12.0, 90.0, t + 160.0 / 12.0);
+        let st = s.update(&f);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        assert!((along_of(&st) - 60.0).abs() < 5.0, "{}", along_of(&st));
+    }
+
+    #[test]
+    fn stopped_at_junction_never_switches() {
+        let (mut s, _, t) = block_ready();
+        let g = s.generation();
+        let mut t = t + 100.0 / 12.0;
+        // Stopped at the red light, the GPS drifting along the wrong exit:
+        // no speed, or no bearing.
+        for (i, (east_m, speed, bearing)) in [
+            (15.0, 0.0, 90.0),
+            (18.0, 0.0, f32::NAN),
+            (20.0, 1.0, 90.0),
+            (22.0, 12.0, f32::NAN),
+            (15.0, f32::NAN, 90.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t += 10.0;
+            let st = s.update(&on_east_exit(east_m, speed, bearing, t));
+            assert_eq!(st.status, NavStatus::OnRoute, "fix {i}");
+            assert_eq!(st.generation, g, "fix {i}");
+            assert_eq!(st.ready_routes, 1, "fix {i}");
+        }
+        let jobs = take_all(&mut s);
+        assert!(
+            !jobs
+                .iter()
+                .any(|j| matches!(j.kind, NavJobKind::Reroute { .. })),
+            "no reroute"
+        );
+        // Moving off along it: switches.
+        let st = s.update(&on_east_exit(35.0, 8.0, 90.0, t + 3.0));
+        assert_eq!(st.generation, g + 1);
+    }
+
+    #[test]
+    fn ready_routes_dropped_after_junction() {
+        let (mut s, _, _) = block_ready();
+        let g = s.generation();
+        let st = drive(&mut s, &[1000.0, 1100.0], 12.0);
+        assert_eq!(st.ready_routes, 1, "100 m past the turn");
+        let st = drive(&mut s, &[1210.0], 12.0);
+        assert_eq!(st.ready_routes, 0, "over 200 m past the turn");
+        assert_eq!(st.generation, g);
+        assert_eq!(st.status, NavStatus::OnRoute);
+    }
+
+    #[test]
+    fn stale_ready_is_ignored() {
+        let (bytes, r) = block();
+        let (exit, ready) = east_exit(&bytes, &r);
+        let mut s = NavSession::new(r.clone(), trip(block_dest()));
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0], 12.0);
+        let g = s.generation();
+        assert!(
+            !s.accept_ready(g + 1, 1, exit, Ok(ready.clone())),
+            "a later generation"
+        );
+        assert!(!s.accept_ready(g.wrapping_sub(1), 1, exit, Ok(ready.clone())));
+        assert!(!s.accept_ready(g, 0, exit, Ok(ready.clone())), "Depart");
+        assert!(!s.accept_ready(g, 2, exit, Ok(ready.clone())), "Arrive");
+        assert!(
+            !s.accept_ready(g, 1, exit, Err(RouteError::NoRoute)),
+            "an error"
+        );
+        assert_eq!(s.state().ready_routes, 0);
+        // After a route switch, the old generation's result is refused.
+        let mut s = NavSession::new(r.clone(), trip(block_dest()));
+        go_off_route(&mut s, 0.0);
+        let seq = one_reroute(&mut s);
+        assert!(s.accept_reroute(0, seq, Ok(r)));
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0], 12.0);
+        assert!(
+            !s.accept_ready(0, 1, exit, Ok(ready.clone())),
+            "generation 0"
+        );
+        assert!(s.accept_ready(1, 1, exit, Ok(ready)), "generation 1");
+    }
+
+    #[test]
+    fn toll_toggle_switches_at_once() {
+        let mut s = l_session();
+        let toll = tolls(&take_all(&mut s));
+        assert_eq!(toll.len(), 1, "a toll alternative at the start");
+        let (g, seq, from, bearing, options) = toll[0];
+        assert_eq!(g, 0);
+        assert!(from == s.route().shape[0], "from the route's start");
+        let b = bearing.expect("the first segment's bearing");
+        assert!((b - 90.0).abs() < 1.0, "{b}");
+        assert!(!options.tolls_allowed, "tolls flipped");
+        assert_eq!(options.highways_allowed, s.options().highways_allowed);
+        let alt = out_and_back(500);
+        assert!(!s.accept_toll_alternative(0, seq.wrapping_add(1), Ok(alt.clone())));
+        assert!(!s.accept_toll_alternative(1, seq, Ok(alt.clone())));
+        assert!(s.accept_toll_alternative(0, seq, Ok(alt.clone())));
+        drive(&mut s, &[0.0, 100.0], 14.0);
+        assert!(s.toggle_tolls());
+        assert!(*s.route() == alt, "switched to the alternative");
+        assert_eq!(s.generation(), 1);
+        assert!(!s.options().tolls_allowed);
+        assert!(!s.trip().options.tolls_allowed);
+        let st = s.state();
+        assert_eq!(st.status, NavStatus::OnRoute);
+        assert_eq!(st.generation, 1);
+        let jobs = take_all(&mut s);
+        let toll = tolls(&jobs);
+        assert_eq!(toll.len(), 1, "a new toll alternative");
+        assert_eq!(toll[0].0, 1);
+        assert!(toll[0].4.tolls_allowed, "flipped back");
+        assert!(
+            !jobs
+                .iter()
+                .any(|j| matches!(j.kind, NavJobKind::Reroute { .. }))
+        );
+        // The alternative was used: toggling back has none yet.
+        assert!(!s.toggle_tolls());
+        assert!(s.options().tolls_allowed);
+    }
+
+    #[test]
+    fn toll_toggle_without_alternative_reroutes() {
+        // Before any fix: from the route's start.
+        let mut s = l_session();
+        assert!(!s.toggle_tolls());
+        assert_eq!(s.state().status, NavStatus::Rerouting);
+        let jobs = take_reroutes(&mut s);
+        assert_eq!(jobs.len(), 1);
+        let NavJobKind::Reroute {
+            from, bearing_deg, ..
+        } = jobs[0].kind
+        else {
+            unreachable!("filtered on Reroute")
+        };
+        assert!(from == s.route().shape[0], "from the route's start");
+        assert!(bearing_deg.is_some_and(|b| (b - 90.0).abs() < 1.0));
+
+        let mut s = l_session();
+        let toll = tolls(&take_all(&mut s));
+        let toll_seq = toll[0].1;
+        let t = drive_300(&mut s, 0.0);
+        let last = fix_on(s.route(), 300.0, 3.0, 14.0, None, t);
+        assert!(!s.toggle_tolls());
+        assert_eq!(s.state().status, NavStatus::Rerouting);
+        assert!(!s.options().tolls_allowed);
+        let jobs = take_all(&mut s);
+        assert!(tolls(&jobs).is_empty(), "the old alternative is dropped");
+        let reroutes: Vec<&NavJob> = jobs
+            .iter()
+            .filter(|j| matches!(j.kind, NavJobKind::Reroute { .. }))
+            .collect();
+        assert_eq!(reroutes.len(), 1);
+        let NavJobKind::Reroute {
+            from,
+            bearing_deg,
+            options,
+        } = reroutes[0].kind
+        else {
+            unreachable!("filtered on Reroute")
+        };
+        let seq = reroutes[0].seq;
+        assert_eq!(reroutes[0].generation, 0);
+        assert!(from == last.pos, "from the last fix");
+        assert_eq!(bearing_deg, Some(last.bearing_deg));
+        assert!(!options.tolls_allowed, "the new options");
+        // A late alternative for the old options is refused.
+        assert!(!s.accept_toll_alternative(0, toll_seq, Ok(out_and_back(500))));
+        // On the route still: the forced reroute stays.
+        let st = drive(&mut s, &[400.0], 14.0);
+        assert_eq!(st.status, NavStatus::Rerouting);
+        assert!((along_of(&st) - 400.0).abs() < 5.0, "{}", along_of(&st));
+        let r2 = out_and_back(500);
+        assert!(s.accept_reroute(0, seq, Ok(r2.clone())));
+        assert!(*s.route() == r2, "the rerouted route");
+        assert_eq!(s.generation(), 1);
+        assert_eq!(s.state().status, NavStatus::OnRoute);
+        let toll = tolls(&take_all(&mut s));
+        assert_eq!(toll.len(), 1);
+        assert_eq!(toll[0].0, 1);
+        assert!(toll[0].4.tolls_allowed, "flipped from the new options");
     }
 }

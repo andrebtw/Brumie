@@ -618,7 +618,7 @@ pub(super) fn bearing(a: LonLat, b: LonLat) -> f32 {
     libm::atan2(dx, dy).to_degrees() as f32
 }
 
-pub(super) fn first_bearing(info: &EdgeInfo) -> Option<f32> {
+pub(crate) fn first_bearing(info: &EdgeInfo) -> Option<f32> {
     let mut it = info.shape();
     let (a, b) = (it.next()?, it.next()?);
     Some(bearing(a, b))

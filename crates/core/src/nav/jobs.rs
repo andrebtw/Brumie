@@ -109,10 +109,9 @@ impl Jobs {
         seq
     }
 
-    /// Drops the pending `Reroute`, if any.
-    pub(crate) fn cancel_reroute(&mut self) {
-        self.0
-            .retain(|j| !matches!(j.kind, NavJobKind::Reroute { .. }));
+    /// Drops the pending jobs whose kind matches `f`.
+    pub(crate) fn cancel(&mut self, f: impl Fn(&NavJobKind) -> bool) {
+        self.0.retain(|j| !f(&j.kind));
     }
 
     /// Drops the jobs of any generation but `generation`.
@@ -155,7 +154,7 @@ mod tests {
         assert!(jobs.0[0] == want, "the newer reroute replaced it");
         jobs.keep_generation(1);
         assert_eq!(jobs.0.len(), 1);
-        jobs.cancel_reroute();
+        jobs.cancel(|k| matches!(k, NavJobKind::Reroute { .. }));
         assert!(jobs.0.is_empty());
         jobs.1 = u32::MAX;
         assert_eq!(jobs.push(1, reroute(3.0)), u32::MAX);
