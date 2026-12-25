@@ -300,6 +300,18 @@ fn typed_text(text: &str) -> Option<&str> {
     (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
 }
 
+/// True when a key press is acted on. Held-key repeats count only for
+/// Backspace, Up and Down while the search box is open; everything else
+/// (route toggles, Enter, Esc, typed text) acts once per press.
+fn accepts_key(repeat: bool, search_open: bool, named: Option<SearchKey>) -> bool {
+    !repeat
+        || (search_open
+            && matches!(
+                named,
+                Some(SearchKey::Backspace | SearchKey::Up | SearchKey::Down)
+            ))
+}
+
 /// What a key press does.
 #[derive(Debug, PartialEq)]
 enum KeyAction<'a> {
@@ -410,9 +422,7 @@ impl ApplicationHandler for App {
                 self.camera.zoom_at(levels.exp2(), at);
                 self.request_redraw();
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let named = match &event.logical_key {
                     Key::Named(NamedKey::Backspace) => Some(SearchKey::Backspace),
                     Key::Named(NamedKey::ArrowUp) => Some(SearchKey::Up),
@@ -421,6 +431,9 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => Some(SearchKey::Escape),
                     _ => None,
                 };
+                if !accepts_key(event.repeat, self.search.is_open(), named) {
+                    return;
+                }
                 // Characters come from the logical key; Space and other
                 // named keys carry their text in `event.text`.
                 let text = match &event.logical_key {
@@ -483,6 +496,36 @@ mod tests {
         ] {
             assert_eq!(route_key(true, Some(k), Some("\r")), KeyAction::Search(k));
             assert_eq!(route_key(true, Some(k), None), KeyAction::Search(k));
+        }
+    }
+
+    #[test]
+    fn only_editing_keys_repeat_in_the_open_box() {
+        let all = [
+            None,
+            Some(SearchKey::Backspace),
+            Some(SearchKey::Up),
+            Some(SearchKey::Down),
+            Some(SearchKey::Enter),
+            Some(SearchKey::Escape),
+        ];
+        // First presses always count.
+        for open in [true, false] {
+            for k in all {
+                assert!(accepts_key(false, open, k), "{open} {k:?}");
+            }
+        }
+        // Held Backspace, Up and Down repeat while the box is open.
+        for k in [SearchKey::Backspace, SearchKey::Up, SearchKey::Down] {
+            assert!(accepts_key(true, true, Some(k)), "{k:?}");
+        }
+        // Held Enter, Escape and text do not, nor anything while closed
+        // (route toggles must not repeat).
+        for k in [None, Some(SearchKey::Enter), Some(SearchKey::Escape)] {
+            assert!(!accepts_key(true, true, k), "{k:?}");
+        }
+        for k in all {
+            assert!(!accepts_key(true, false, k), "closed {k:?}");
         }
     }
 
