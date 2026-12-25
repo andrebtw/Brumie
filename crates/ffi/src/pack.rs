@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Opening signed packs from the phone apps.
+//!
+//! Errors carry no strings: they never echo a path, an OS message or file
+//! content across the FFI, and the app localizes them.
+
+use brumie_core::pack::{PackError, PublicKey};
+use brumie_host::{LoadError, LoadedPack, load_pack};
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Keys trusted on top of core's `TRUSTED_KEYS`. Debug builds (feature
+/// `dev-key`) add the development key, id 0; release builds add none.
+#[cfg(feature = "dev-key")]
+const EXTRA_KEYS: &[(u8, PublicKey)] =
+    &[(0, PublicKey(*include_bytes!("../../../testdata/dev.pub")))];
+#[cfg(not(feature = "dev-key"))]
+const EXTRA_KEYS: &[(u8, PublicKey)] = &[];
+
+/// An opened, fully verified pack.
+#[derive(uniffi::Object)]
+pub struct PackHandle {
+    pack: LoadedPack,
+}
+
+/// Who signed a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Signature {
+    Official,
+    Development,
+}
+
+/// What the app shows about a pack. Dates are `YYYYMMDD`; `ban_date` is 0
+/// when the pack has no address data.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PackInfo {
+    pub pack_id: String,
+    pub build_date: u32,
+    pub osm_date: u32,
+    pub ban_date: u32,
+    pub attribution: String,
+    pub signature: Signature,
+}
+
+/// Why a pack could not be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Error)]
+pub enum PackOpenError {
+    /// The file could not be read.
+    Io,
+    /// The file is not a Brumie pack, or a version this app cannot read.
+    NotAPack,
+    /// The pack is signed by a key this build does not trust.
+    UntrustedKey,
+    /// The signature or a section hash does not match: the file was modified.
+    Tampered,
+    /// The pack is cut short or malformed.
+    Corrupt,
+}
+
+impl fmt::Display for PackOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PackOpenError::Io => "pack file cannot be read",
+            PackOpenError::NotAPack => "not a supported pack",
+            PackOpenError::UntrustedKey => "pack signed by an untrusted key",
+            PackOpenError::Tampered => "pack was modified",
+            PackOpenError::Corrupt => "pack is corrupt",
+        })
+    }
+}
+
+impl std::error::Error for PackOpenError {}
+
+impl From<LoadError> for PackOpenError {
+    fn from(e: LoadError) -> Self {
+        // Exhaustive on purpose: a new error variant must be mapped by hand.
+        match e {
+            LoadError::Io(_) => PackOpenError::Io,
+            LoadError::Pack(p) => match p {
+                PackError::BadMagic | PackError::UnsupportedVersion(_) => PackOpenError::NotAPack,
+                PackError::UnknownKey(_) => PackOpenError::UntrustedKey,
+                PackError::BadSignature | PackError::SectionHashMismatch(_) => {
+                    PackOpenError::Tampered
+                }
+                PackError::Truncated | PackError::BadManifest | PackError::SectionOutOfBounds => {
+                    PackOpenError::Corrupt
+                }
+            },
+            LoadError::NoMapSection | LoadError::BadMapSection(_) => PackOpenError::Corrupt,
+        }
+    }
+}
+
+/// Opens and verifies the pack at `path`.
+#[uniffi::export]
+pub fn open_pack(path: String) -> Result<Arc<PackHandle>, PackOpenError> {
+    let pack = load_pack(Path::new(&path), EXTRA_KEYS)?;
+    Ok(Arc::new(PackHandle { pack }))
+}
+
+#[uniffi::export]
+impl PackHandle {
+    /// Identity, dates, attribution and signer of the pack.
+    pub fn info(&self) -> PackInfo {
+        let m = self.pack.manifest();
+        PackInfo {
+            pack_id: m.pack_id.clone(),
+            build_date: m.build_date,
+            osm_date: m.osm_date,
+            ban_date: m.ban_date,
+            attribution: m.attribution.clone(),
+            signature: if self.pack.key_id() == 0 {
+                Signature::Development
+            } else {
+                Signature::Official
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/clermont.brumiepack")
+    }
+
+    /// Writes `bytes` to a fresh temporary file and opens it as a pack.
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Arc<PackHandle>, PackOpenError> {
+        let dir = std::env::temp_dir().join(format!("brumie-ffi-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.brumiepack");
+        std::fs::write(&path, bytes).unwrap();
+        let result = open_pack(path.to_str().unwrap().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    fn open_fixture() -> Result<Arc<PackHandle>, PackOpenError> {
+        open_pack(fixture().to_str().unwrap().to_string())
+    }
+
+    #[cfg(feature = "dev-key")]
+    #[test]
+    fn opens_fixture_with_dev_key() {
+        let info = open_fixture().expect("opens").info();
+        assert_eq!(info.pack_id, "clermont");
+        assert_eq!(info.signature, Signature::Development);
+        assert!(info.attribution.contains("© OpenMapTiles"));
+    }
+
+    #[cfg(not(feature = "dev-key"))]
+    #[test]
+    fn rejects_dev_key_without_feature() {
+        assert_eq!(open_fixture().err(), Some(PackOpenError::UntrustedKey));
+    }
+
+    #[test]
+    fn rejects_missing_file() {
+        let r = open_pack("/nonexistent/none.brumiepack".to_string());
+        assert_eq!(r.err(), Some(PackOpenError::Io));
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        let r = open_bytes("garbage", &[0u8; 1024]);
+        assert_eq!(r.err(), Some(PackOpenError::NotAPack));
+    }
+
+    // Core looks up the signing key before checking bounds, so without the
+    // development key a truncated fixture is only ever `UntrustedKey`.
+    #[cfg(feature = "dev-key")]
+    #[test]
+    fn rejects_truncated() {
+        let bytes = std::fs::read(fixture()).unwrap();
+        let r = open_bytes("truncated", &bytes[..bytes.len() / 2]);
+        let e = r.err().expect("must fail");
+        assert!(
+            matches!(e, PackOpenError::Corrupt | PackOpenError::Tampered),
+            "{e:?}"
+        );
+    }
+
+    #[cfg(feature = "dev-key")]
+    #[test]
+    fn rejects_tampered() {
+        let mut bytes = std::fs::read(fixture()).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        let r = open_bytes("tampered", &bytes);
+        assert_eq!(r.err(), Some(PackOpenError::Tampered));
+    }
+}

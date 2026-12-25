@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-ffi"
+version = "0.0.0"
+description = "UniFFI bindings of the Brumie core for the phone apps"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Trust the development key (id 0). Debug APKs only, never release.
+dev-key = []
+# Builds the host-side `uniffi-bindgen` binary.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+brumie-core = { path = "../core" }
+brumie-host = { path = "../host" }
+uniffi = "0.33"

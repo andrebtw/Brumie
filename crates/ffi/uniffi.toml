@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[bindings.kotlin]
+package_name = "org.brumie.ffi"
