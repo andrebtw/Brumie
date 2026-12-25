@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Second PBF reader, for search only: POIs with a category, `place=*` nodes,
+//! `addr:*` objects and one representative point per named car-routable road.
+//! Relations (multipolygon POIs) are skipped in v0.1.
+
+use std::path::Path;
+
+use brumie_core::geo::LonLat;
+use brumie_core::search::CATEGORIES;
+use osmpbf::{Element, ElementReader};
+
+use super::{Bounds, Tags, tags};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OsmPoi {
+    pub name: Option<String>,
+    pub category: u16,
+    pub pos: LonLat,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OsmPlace {
+    pub name: String,
+    pub place: String,
+    pub pos: LonLat,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OsmAddress {
+    pub housenumber: String,
+    pub street: String,
+    pub city: Option<String>,
+    pub postcode: Option<String>,
+    pub pos: LonLat,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OsmRoad {
+    pub name: String,
+    pub pos: LonLat,
+    pub length_m: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OsmSearchData {
+    pub pois: Vec<OsmPoi>,
+    pub places: Vec<OsmPlace>,
+    pub addresses: Vec<OsmAddress>,
+    pub roads: Vec<OsmRoad>,
+}
+
+/// Search-relevant tag values of one element, borrowed from the PBF block.
+#[derive(Default)]
+struct Fields<'a> {
+    name: Option<&'a str>,
+    /// Index into `CATEGORIES` of the first category the tags match.
+    category: Option<usize>,
+    place: Option<&'a str>,
+    housenumber: Option<&'a str>,
+    street: Option<&'a str>,
+    city: Option<&'a str>,
+    postcode: Option<&'a str>,
+}
+
+/// `place` values kept: communes (city, town, village) and localities.
+const PLACE_KINDS: [&str; 9] = [
+    "city",
+    "town",
+    "village",
+    "suburb",
+    "quarter",
+    "neighbourhood",
+    "hamlet",
+    "isolated_dwelling",
+    "locality",
+];
+
+/// Cap on node ids kept per area (POI or address): the centroid uses them.
+const AREA_SAMPLES: usize = 16;
+/// Cap on node ids kept per road: middle point and approximate length.
+const ROAD_SAMPLES: usize = 8;
+
+fn scan<'a>(it: impl Iterator<Item = (&'a str, &'a str)>) -> Fields<'a> {
+    let mut f = Fields::default();
+    for (k, v) in it {
+        match k {
+            "name" => f.name = Some(v),
+            "place" => f.place = Some(v),
+            "addr:housenumber" => f.housenumber = Some(v),
+            "addr:street" => f.street = Some(v),
+            "addr:city" => f.city = Some(v),
+            "addr:postcode" => f.postcode = Some(v),
+            _ => {}
+        }
+        if let Some(i) = CATEGORIES.iter().position(|c| c.osm.contains(&(k, v))) {
+            f.category = Some(f.category.map_or(i, |old| old.min(i)));
+        }
+    }
+    f
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| !s.is_empty())
+}
+
+/// Name (if any) and category id of a POI. Unnamed ones only when the
+/// category is findable without a name.
+fn poi_of(f: &Fields) -> Option<(Option<String>, u16)> {
+    let c = &CATEGORIES[f.category?];
+    let name = non_empty(f.name);
+    if name.is_none() && !c.findable_unnamed {
+        return None;
+    }
+    Some((name.map(str::to_string), c.id))
+}
+
+/// Name and `place` value of a kept place node.
+fn place_of(f: &Fields) -> Option<(String, String)> {
+    let p = f.place.filter(|p| PLACE_KINDS.contains(p))?;
+    Some((non_empty(f.name)?.to_string(), p.to_string()))
+}
+
+fn address_of(f: &Fields, pos: LonLat) -> Option<OsmAddress> {
+    Some(OsmAddress {
+        housenumber: non_empty(f.housenumber)?.to_string(),
+        street: non_empty(f.street)?.to_string(),
+        city: non_empty(f.city).map(str::to_string),
+        postcode: non_empty(f.postcode).map(str::to_string),
+        pos,
+    })
+}
+
+/// Name of a named car-routable road, from its (filtered) way tags.
+fn road_name(t: &Tags) -> Option<String> {
+    let w = tags::parse_way(t)?;
+    (!w.name.is_empty()).then_some(w.name)
+}
+
+/// At most `cap` ids, evenly spaced, always including the first and last.
+fn sample(ids: &[i64], cap: usize) -> Vec<i64> {
+    let n = ids.len();
+    if n <= cap || cap < 2 {
+        return ids.iter().take(cap.max(n.min(1))).copied().collect();
+    }
+    (0..cap).map(|i| ids[i * (n - 1) / (cap - 1)]).collect()
+}
+
+fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (la1, la2) = (a.1.to_radians(), b.1.to_radians());
+    let dlat = la2 - la1;
+    let dlon = (b.0 - a.0).to_radians();
+    let h = (dlat / 2.0).sin().powi(2) + la1.cos() * la2.cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * h.sqrt().asin()
+}
+
+/// Middle point and polyline length of resolved (lon, lat) samples.
+/// `pts` must not be empty.
+fn road_summary(pts: &[(f64, f64)]) -> (LonLat, f64) {
+    let mid = pts[pts.len() / 2];
+    let len = pts.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+    (
+        LonLat {
+            lon: mid.0,
+            lat: mid.1,
+        },
+        len,
+    )
+}
+
+/// A way waiting for its nodes. Only sampled node ids are kept, never tags.
+struct PendingArea {
+    ids: Vec<i64>,
+    poi: Option<(Option<String>, u16)>,
+    addr: Option<AddrStrings>,
+}
+
+/// Owned address strings (without a position yet).
+struct AddrStrings {
+    housenumber: String,
+    street: String,
+    city: Option<String>,
+    postcode: Option<String>,
+}
+
+struct PendingRoad {
+    ids: Vec<i64>,
+    name: String,
+}
+
+#[derive(Default)]
+struct Pass1 {
+    out: OsmSearchData,
+    areas: Vec<PendingArea>,
+    roads: Vec<PendingRoad>,
+    bounds: Option<Bounds>,
+}
+
+impl Pass1 {
+    fn node<'a>(&mut self, lon: f64, lat: f64, tags: impl Iterator<Item = (&'a str, &'a str)>) {
+        let Some(b) = self.bounds else { return };
+        if !b.contains(lon, lat) {
+            return;
+        }
+        let f = scan(tags);
+        if f.category.is_none() && f.place.is_none() && f.housenumber.is_none() {
+            return;
+        }
+        let pos = LonLat { lon, lat };
+        if let Some((name, category)) = poi_of(&f) {
+            self.out.pois.push(OsmPoi {
+                name,
+                category,
+                pos,
+            });
+        }
+        if let Some((name, place)) = place_of(&f) {
+            self.out.places.push(OsmPlace { name, place, pos });
+        }
+        if let Some(a) = address_of(&f, pos) {
+            self.out.addresses.push(a);
+        }
+    }
+
+    fn way<'a>(&mut self, refs: Vec<i64>, tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) {
+        let f = scan(tags.clone());
+        let poi = poi_of(&f);
+        let addr = address_of(&f, LonLat { lon: 0.0, lat: 0.0 }).map(|a| AddrStrings {
+            housenumber: a.housenumber,
+            street: a.street,
+            city: a.city,
+            postcode: a.postcode,
+        });
+        if poi.is_some() || addr.is_some() {
+            self.areas.push(PendingArea {
+                ids: sample(&refs, AREA_SAMPLES),
+                poi,
+                addr,
+            });
+        }
+        if tags.clone().any(|(k, _)| k == "highway") {
+            let t: Tags = tags
+                .filter(|(k, _)| tags::is_way_key(k))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            if let Some(name) = road_name(&t) {
+                self.roads.push(PendingRoad {
+                    ids: sample(&refs, ROAD_SAMPLES),
+                    name,
+                });
+            }
+        }
+    }
+}
+
+/// Reads search objects from a PBF. Pass 1 handles nodes directly and keeps,
+/// for ways, only their strings (when kept) and a bounded sample of node ids:
+/// up to 16 for areas (centroid) and 8 for roads (middle point and an
+/// approximate length, a lower bound along the sampled points). Pass 2
+/// resolves those ids. Objects outside `bounds` are dropped. Errors never
+/// include names or coordinates.
+pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> {
+    let open = || ElementReader::from_path(pbf).map_err(|e| format!("cannot read PBF: {e}"));
+    let mut p = Pass1 {
+        bounds: Some(bounds),
+        ..Pass1::default()
+    };
+    open()?
+        .for_each(|el| match el {
+            Element::Node(n) => p.node(n.lon(), n.lat(), n.tags()),
+            Element::DenseNode(n) => p.node(n.lon(), n.lat(), n.tags()),
+            Element::Way(w) => p.way(w.refs().collect(), w.tags()),
+            Element::Relation(_) => {}
+        })
+        .map_err(|e| format!("cannot read PBF: {e}"))?;
+    let Pass1 {
+        mut out,
+        areas,
+        roads,
+        ..
+    } = p;
+
+    let mut needed: Vec<i64> = areas
+        .iter()
+        .flat_map(|a| a.ids.iter())
+        .chain(roads.iter().flat_map(|r| r.ids.iter()))
+        .copied()
+        .collect();
+    needed.sort_unstable();
+    needed.dedup();
+    let mut coords: Vec<Option<(f64, f64)>> = vec![None; needed.len()];
+    let mut set = |id: i64, lon: f64, lat: f64| {
+        if let Ok(i) = needed.binary_search(&id) {
+            coords[i] = Some((lon, lat));
+        }
+    };
+    open()?
+        .for_each(|el| match el {
+            Element::Node(n) => set(n.id(), n.lon(), n.lat()),
+            Element::DenseNode(n) => set(n.id(), n.lon(), n.lat()),
+            _ => {}
+        })
+        .map_err(|e| format!("cannot read PBF: {e}"))?;
+    let resolve = |ids: &[i64]| -> Vec<(f64, f64)> {
+        ids.iter()
+            .filter_map(|id| needed.binary_search(id).ok().and_then(|i| coords[i]))
+            .collect()
+    };
+
+    for a in areas {
+        let pts = resolve(&a.ids);
+        if pts.is_empty() {
+            continue;
+        }
+        let n = pts.len() as f64;
+        let pos = LonLat {
+            lon: pts.iter().map(|p| p.0).sum::<f64>() / n,
+            lat: pts.iter().map(|p| p.1).sum::<f64>() / n,
+        };
+        if !bounds.contains(pos.lon, pos.lat) {
+            continue;
+        }
+        if let Some((name, category)) = a.poi {
+            out.pois.push(OsmPoi {
+                name,
+                category,
+                pos,
+            });
+        }
+        if let Some(x) = a.addr {
+            out.addresses.push(OsmAddress {
+                housenumber: x.housenumber,
+                street: x.street,
+                city: x.city,
+                postcode: x.postcode,
+                pos,
+            });
+        }
+    }
+    for r in roads {
+        let pts = resolve(&r.ids);
+        if pts.is_empty() {
+            continue;
+        }
+        let (pos, length_m) = road_summary(&pts);
+        if bounds.contains(pos.lon, pos.lat) {
+            out.roads.push(OsmRoad {
+                name: r.name,
+                pos,
+                length_m,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cat(key: &str, val: &str) -> u16 {
+        CATEGORIES
+            .iter()
+            .find(|c| c.osm.contains(&(key, val)))
+            .unwrap()
+            .id
+    }
+
+    fn t(p: &[(&str, &str)]) -> Vec<(String, String)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn fields<'a>(p: &[(&'a str, &'a str)]) -> Fields<'a> {
+        scan(p.iter().copied())
+    }
+
+    #[test]
+    fn poi_category_from_tags() {
+        let (name, c) = poi_of(&fields(&[("shop", "bakery"), ("name", "Chez Paul")])).unwrap();
+        assert_eq!(name.as_deref(), Some("Chez Paul"));
+        assert_eq!(c, cat("shop", "bakery"));
+        assert!(poi_of(&fields(&[("shop", "bakery")])).is_none());
+        let (name, c) = poi_of(&fields(&[("amenity", "fuel")])).unwrap();
+        assert_eq!(name, None);
+        assert_eq!(c, cat("amenity", "fuel"));
+        assert!(poi_of(&fields(&[("name", "X")])).is_none());
+        assert!(poi_of(&fields(&[("shop", "nonexistent"), ("name", "X")])).is_none());
+    }
+
+    #[test]
+    fn first_category_in_table_order_wins() {
+        let a = cat("amenity", "fuel");
+        let b = cat("shop", "bakery");
+        let first = a.min(b);
+        let c = poi_of(&fields(&[
+            ("shop", "bakery"),
+            ("amenity", "fuel"),
+            ("name", "X"),
+        ]))
+        .unwrap()
+        .1;
+        assert_eq!(c, first);
+    }
+
+    #[test]
+    fn place_kinds() {
+        let p = |v| place_of(&fields(&[("place", v), ("name", "Lieu")]));
+        for k in [
+            "city",
+            "town",
+            "village",
+            "suburb",
+            "quarter",
+            "neighbourhood",
+            "hamlet",
+            "isolated_dwelling",
+            "locality",
+        ] {
+            assert_eq!(p(k), Some(("Lieu".to_string(), k.to_string())));
+        }
+        for k in ["county", "state", "island", "farm", "square"] {
+            assert!(p(k).is_none());
+        }
+        assert!(place_of(&fields(&[("place", "town")])).is_none());
+    }
+
+    #[test]
+    fn address_from_tags() {
+        let p = LonLat {
+            lon: 3.0,
+            lat: 45.0,
+        };
+        let a = address_of(
+            &fields(&[
+                ("addr:housenumber", "12"),
+                ("addr:street", "Rue Blatin"),
+                ("addr:city", "Clermont-Ferrand"),
+                ("addr:postcode", "63000"),
+            ]),
+            p,
+        )
+        .unwrap();
+        assert_eq!(a.housenumber, "12");
+        assert_eq!(a.street, "Rue Blatin");
+        assert_eq!(a.city.as_deref(), Some("Clermont-Ferrand"));
+        assert_eq!(a.postcode.as_deref(), Some("63000"));
+        assert!(address_of(&fields(&[("addr:housenumber", "12")]), p).is_none());
+        assert!(address_of(&fields(&[("addr:street", "X")]), p).is_none());
+        assert!(
+            address_of(
+                &fields(&[("addr:housenumber", "1"), ("addr:place", "Lieu")]),
+                p
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn named_road_only_car_routable() {
+        assert_eq!(
+            road_name(&t(&[("highway", "residential"), ("name", "Rue A")])).as_deref(),
+            Some("Rue A")
+        );
+        assert!(road_name(&t(&[("highway", "footway"), ("name", "Rue A")])).is_none());
+        assert!(road_name(&t(&[("highway", "residential")])).is_none());
+    }
+
+    #[test]
+    fn sampling_keeps_ends_and_caps() {
+        let ids: Vec<i64> = (0..100).collect();
+        let s = sample(&ids, 8);
+        assert_eq!(s.len(), 8);
+        assert_eq!((s[0], s[7]), (0, 99));
+        assert_eq!(sample(&ids[..3], 8), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn road_point_and_length() {
+        let pts = [(0.0, 45.0), (0.001, 45.0), (0.002, 45.0)];
+        let (pos, len) = road_summary(&pts);
+        assert_eq!(pos.lon, 0.001);
+        assert!((len - 157.5).abs() < 1.0, "{len}");
+    }
+}

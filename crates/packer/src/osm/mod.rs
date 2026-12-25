@@ -2,6 +2,7 @@
 //! OSM input for the packer: PBF reading, tag rules and graph extraction.
 
 pub mod graph;
+pub mod places;
 pub mod read;
 pub mod tags;
 
