@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "brumie-host"
+version = "0.0.0"
+description = "Shared pack loading (memory-mapped, verified) for Brumie hosts"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+brumie-core = { path = "../core" }
+brumie-render-wgpu = { path = "../render-wgpu" }
+memmap2 = "0.9"

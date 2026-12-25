@@ -248,6 +248,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brumie-host"
+version = "0.0.0"
+dependencies = [
+ "brumie-core",
+ "brumie-render-wgpu",
+ "memmap2 0.9.12",
+]
+
+[[package]]
 name = "brumie-packer"
 version = "0.0.0"
 dependencies = [
@@ -276,10 +285,10 @@ name = "brumie-viewer"
 version = "0.0.0"
 dependencies = [
  "brumie-core",
+ "brumie-host",
  "brumie-render-wgpu",
  "clap",
  "cosmic-text",
- "memmap2 0.9.12",
  "pollster",
  "wgpu",
  "winit",

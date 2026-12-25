@@ -5,7 +5,6 @@
 mod adapter;
 mod app;
 mod overlay;
-mod pack_source;
 mod routing_ui;
 mod search_ui;
 
@@ -29,10 +28,10 @@ struct Cli {
 fn run(cli: Cli) -> Result<(), String> {
     let mut extra = Vec::new();
     if let (Some(path), Some(id)) = (&cli.key, cli.key_id) {
-        extra.push((id, pack_source::read_public_key(path)?));
+        extra.push((id, brumie_host::read_public_key(path)?));
     }
     // A rejected pack never opens a window.
-    let pack = pack_source::load_pack(&cli.pack, &extra)?;
+    let pack = brumie_host::load_pack(&cli.pack, &extra).map_err(|e| e.to_string())?;
     app::App::new(pack).run()
 }
 

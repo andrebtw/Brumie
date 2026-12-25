@@ -4,13 +4,13 @@
 //! Nothing here prints or logs map positions (project rule 1).
 
 use crate::overlay::{Overlay, attribution_text, status_line};
-use crate::pack_source::LoadedPack;
 use crate::routing_ui::{RouteUi, UiKey};
 use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
 use brumie_core::geo::{project, unproject};
 use brumie_core::routing::RoutingSource;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
+use brumie_host::LoadedPack;
 use brumie_render_wgpu::MapRenderer;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;

@@ -295,9 +295,9 @@ impl RouteUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack_source::{load_pack, read_public_key};
     use brumie_core::routing::testgraph::{TestGraph, offset};
     use brumie_core::routing::{RoadClass, RoutingSection};
+    use brumie_host::{load_pack, read_public_key};
     use std::path::{Path, PathBuf};
 
     const JAUDE: LonLat = LonLat {
@@ -315,7 +315,7 @@ mod tests {
             .join(name)
     }
 
-    fn fixture_ui() -> (crate::pack_source::LoadedPack, RouteUi) {
+    fn fixture_ui() -> (brumie_host::LoadedPack, RouteUi) {
         let key = (0, read_public_key(&testdata("dev.pub")).unwrap());
         let pack = load_pack(&testdata("clermont.brumiepack"), &[key]).expect("loads");
         (pack, RouteUi::new())

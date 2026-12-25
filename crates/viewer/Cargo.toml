@@ -13,10 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 brumie-core = { path = "../core" }
+brumie-host = { path = "../host" }
 brumie-render-wgpu = { path = "../render-wgpu" }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
-memmap2 = "0.9"
 pollster = "0.4"
 wgpu = "31"
 winit = "0.30"

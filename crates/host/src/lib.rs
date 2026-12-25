@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opens a signed pack from disk and serves its map tiles.
+//! Opens a signed pack from disk and serves its map tiles. Shared by the
+//! desktop viewer and the Android FFI crate.
 
 use brumie_core::geo::{TileId, WorldPoint, project};
 use brumie_core::keys::TRUSTED_KEYS;
-use brumie_core::pack::{Manifest, Pack, PublicKey, SectionKind};
+use brumie_core::pack::{Manifest, Pack, PackError, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::routing::RoutingSection;
 use brumie_core::search::SearchIndex;
 use brumie_render_wgpu::TileSource;
 use memmap2::Mmap;
+use std::fmt;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
@@ -25,6 +27,35 @@ pub struct LoadedPack {
     center: WorldPoint,
     center_zoom: u8,
     zoom_range: (u8, u8),
+    key_id: u8,
+}
+
+/// Why a pack could not be loaded. `Io` carries the OS error only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    Io(String),
+    Pack(PackError),
+    NoMapSection,
+    BadMapSection(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoadError::Io(e) => f.write_str(e),
+            LoadError::Pack(e) => write!(f, "{e}"),
+            LoadError::NoMapSection => f.write_str("pack has no map section"),
+            LoadError::BadMapSection(e) => write!(f, "map section is invalid: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<PackError> for LoadError {
+    fn from(e: PackError) -> Self {
+        LoadError::Pack(e)
+    }
 }
 
 impl LoadedPack {
@@ -55,6 +86,11 @@ impl LoadedPack {
         SearchIndex::open(self.mmap.get(range)?).ok()
     }
 
+    /// Id of the key that signed this pack (0 = development key).
+    pub fn key_id(&self) -> u8 {
+        self.key_id
+    }
+
     fn pmtiles(&self) -> Option<PmTiles<'_>> {
         PmTiles::open(&self.mmap[self.tiles.clone()]).ok()
     }
@@ -79,33 +115,31 @@ pub fn read_public_key(path: &Path) -> Result<PublicKey, String> {
 }
 
 /// Maps, opens and fully verifies a pack. Only `TRUSTED_KEYS` are trusted,
-/// plus `extra_keys` (development keys given on the command line). The `Err`
-/// string is the reason to show the user.
-pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPack, String> {
-    let file = File::open(path).map_err(|e| format!("cannot open pack: {e}"))?;
+/// plus `extra_keys` (development keys given on the command line). `LoadError`'s
+/// `Display` is the reason to show the user.
+pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPack, LoadError> {
+    let file = File::open(path).map_err(|e| LoadError::Io(format!("cannot open pack: {e}")))?;
     // SAFETY: the map is read-only and private to this process. As with any
     // mmap, another process truncating the file while it is mapped could
     // fault; we accept that for a local desktop viewer. Section hashes are
     // checked below before any content is used.
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map pack: {e}"))?;
+    let mmap =
+        unsafe { Mmap::map(&file) }.map_err(|e| LoadError::Io(format!("cannot map pack: {e}")))?;
 
-    let (manifest, official, tiles, routing, search, header) = {
+    let (manifest, official, key_id, tiles, routing, search, header) = {
         let (pack, official) = match Pack::open(&mmap, TRUSTED_KEYS) {
             Ok(p) => (p, true),
             Err(first) => {
                 if extra_keys.is_empty() {
-                    return Err(first.to_string());
+                    return Err(first.into());
                 }
-                (
-                    Pack::open(&mmap, extra_keys).map_err(|e| e.to_string())?,
-                    false,
-                )
+                (Pack::open(&mmap, extra_keys)?, false)
             }
         };
-        pack.verify_sections().map_err(|e| e.to_string())?;
+        pack.verify_sections()?;
         let section = pack
             .section(SectionKind::MapTiles)
-            .ok_or_else(|| "pack has no map section".to_string())?;
+            .ok_or(LoadError::NoMapSection)?;
         let base = mmap.as_ptr() as usize;
         let start = (section.as_ptr() as usize).saturating_sub(base);
         let tiles = start..start + section.len();
@@ -117,12 +151,13 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
             let start = (r.as_ptr() as usize).saturating_sub(base);
             start..start + r.len()
         });
-        let pm = PmTiles::open(section).map_err(|e| format!("map section is invalid: {e}"))?;
+        let pm = PmTiles::open(section).map_err(|e| LoadError::BadMapSection(e.to_string()))?;
         let h = pm.header();
         (
             pack.manifest().clone(),
             // Key id 0 is the development key and is never official.
             official && pack.key_id() != 0,
+            pack.key_id(),
             tiles,
             routing,
             search,
@@ -139,6 +174,7 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
         center: project(header.0),
         center_zoom: header.1,
         zoom_range: (header.2, header.3),
+        key_id,
     })
 }
 
@@ -188,7 +224,7 @@ mod tests {
         let e = load_pack(&testdata("clermont.brumiepack"), &[])
             .err()
             .expect("must fail");
-        assert!(e.contains("unknown signing key 0"), "{e}");
+        assert!(e.to_string().contains("unknown signing key 0"), "{e}");
     }
 
     #[test]
@@ -199,12 +235,38 @@ mod tests {
         let mid = src.tiles.start + src.tiles.len() / 2;
         drop(src);
         bytes[mid] ^= 0xff;
-        let dir = std::env::temp_dir().join(format!("brumie-viewer-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("brumie-host-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tampered.brumiepack");
         std::fs::write(&path, &bytes).unwrap();
         let e = load_pack(&path, &[dev_key()]).err().expect("must fail");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains("does not match"), "{e}");
+        assert!(e.to_string().contains("does not match"), "{e}");
+    }
+
+    #[test]
+    fn fixture_key_id_is_dev() {
+        let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
+        assert_eq!(p.key_id(), 0);
+    }
+
+    #[test]
+    fn load_error_kinds() {
+        let missing = load_pack(Path::new("/nonexistent/none.brumiepack"), &[]);
+        assert!(matches!(missing, Err(LoadError::Io(_))));
+
+        let dir = std::env::temp_dir().join(format!("brumie-host-zeros-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zeros.brumiepack");
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let zeros = load_pack(&path, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(zeros, Err(LoadError::Pack(PackError::BadMagic))));
+
+        let untrusted = load_pack(&testdata("clermont.brumiepack"), &[]);
+        assert!(matches!(
+            untrusted,
+            Err(LoadError::Pack(PackError::UnknownKey(0)))
+        ));
     }
 }
