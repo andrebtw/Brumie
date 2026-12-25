@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import org.brumie.ffi.InternalException
 import org.brumie.ffi.MapException
 import org.brumie.ffi.MapView
 
@@ -43,12 +44,16 @@ class RenderThread(
     // Render thread only.
     private var choreographer: Choreographer? = null
     private var closed = false
+    private var gpuErrorsSeen = 0L
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         framePending.set(false)
         if (closed) return@FrameCallback
-        val more = map.renderFrame(frameTimeNanos)
+        var more = false
+        // A failed frame counts as "no more frames": wait for the next request.
+        guarded("renderFrame") { more = map.renderFrame(frameTimeNanos) }
         frameCallbacks.incrementAndGet()
+        logGpuErrors()
         if (more) {
             postFrameCallback()
         } else {
@@ -59,6 +64,34 @@ class RenderThread(
 
     /** Render thread: the hold after the last frame is over; idle unless a frame is coming. */
     private val idleCheck = Runnable { if (!closed && !framePending.get()) vote?.idle() }
+
+    /**
+     * Runs one map call. A Rust panic (`InternalException`) or a [MapException] must not end the
+     * render thread: log the call and the class name only (never the message, a panic message
+     * could carry anything) and go on. True when the call went through.
+     */
+    private inline fun guarded(call: String, block: () -> Unit): Boolean =
+        try {
+            block()
+            true
+        } catch (e: InternalException) {
+            Log.w(TAG, "$call failed: ${e::class.simpleName}")
+            false
+        } catch (e: MapException) {
+            Log.w(TAG, "$call failed: ${e::class.simpleName}")
+            false
+        }
+
+    /** Render thread: logs when the GPU reported errors since the last frame (kind and count). */
+    private fun logGpuErrors() {
+        var n = 0L
+        var kind: Any? = null
+        if (!guarded("gpuErrorCount") { n = map.gpuErrorCount().toLong(); kind = map.lastGpuError() }) return
+        if (n > gpuErrorsSeen) {
+            gpuErrorsSeen = n
+            Log.w(TAG, "GPU error: $kind (total $n)")
+        }
+    }
 
     /** Asks for one frame at the next vsync. Any thread. */
     fun requestFrame() {
@@ -77,7 +110,7 @@ class RenderThread(
         choreographer ?: Choreographer.getInstance().also { choreographer = it }
 
     fun setDark(dark: Boolean) {
-        handler.post { if (!closed) map.setDark(dark) }
+        handler.post { if (!closed) guarded("setDark") { map.setDark(dark) } }
         requestFrame()
     }
 
@@ -88,25 +121,22 @@ class RenderThread(
         val (width, height) = frame.width() to frame.height()
         handler.post {
             if (closed) return@post
-            try {
-                map.attachSurface(id.toULong(), width.toUInt(), height.toUInt())
-            } catch (e: MapException) {
-                // The kind only: errors carry nothing else.
-                Log.w(TAG, "attachSurface failed: ${e::class.simpleName}")
-            }
+            guarded("attachSurface") { map.attachSurface(id.toULong(), width.toUInt(), height.toUInt()) }
         }
         requestFrame()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        handler.post { if (!closed) map.resize(width.toUInt(), height.toUInt()) }
+        handler.post {
+            if (!closed) guarded("resize") { map.resize(width.toUInt(), height.toUInt()) }
+        }
         requestFrame()
     }
 
     /** The surface goes away when this returns: wait until the map has let go of it. */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         vote?.detach()
-        runAndWait { if (!closed) map.detachSurface() }
+        runAndWait { if (!closed) guarded("detachSurface") { map.detachSurface() } }
     }
 
     /** Detaches and closes the map on the render thread, then ends the thread. Main thread. */
@@ -116,8 +146,8 @@ class RenderThread(
                 closed = true
                 choreographer?.removeFrameCallback(frameCallback)
                 handler.removeCallbacks(idleCheck)
-                map.detachSurface()
-                map.close()
+                guarded("detachSurface") { map.detachSurface() }
+                guarded("close") { map.close() }
             }
         }
         thread.quitSafely()

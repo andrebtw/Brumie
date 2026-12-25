@@ -22,6 +22,7 @@
 //! Nothing here logs, and no error carries a string: the camera center never
 //! leaves this module.
 
+use crate::gpu_errors::{self, GpuErrorKind, GpuErrors};
 use crate::pack::PackHandle;
 use crate::stats::{FrameStats, FrameTimer};
 use brumie_core::style::Style;
@@ -195,6 +196,8 @@ struct Inner {
     /// steps the motion by 0 instead of by the idle gap.
     previous_frame_nanos: Option<i64>,
     failed_acquires: u32,
+    /// Errors the device reports on its own; shared with every device made.
+    gpu_errors: Arc<GpuErrors>,
     // Field order is drop order: the surface goes before the device.
     surface: Option<AttachedSurface>,
     gpu: Option<Gpu>,
@@ -285,6 +288,7 @@ impl MapView {
                 night: Style::night(),
                 previous_frame_nanos: None,
                 failed_acquires: 0,
+                gpu_errors: GpuErrors::new(),
                 surface: None,
                 gpu: None,
                 instance: None,
@@ -420,6 +424,17 @@ impl MapView {
         self.lock().camera.zoom
     }
 
+    /// GPU errors reported by the device since creation (all kinds). The
+    /// count only: nothing else about an error is kept.
+    pub fn gpu_error_count(&self) -> u64 {
+        self.lock().gpu_errors.count()
+    }
+
+    /// The kind of the latest GPU error, if any.
+    pub fn last_gpu_error(&self) -> Option<GpuErrorKind> {
+        self.lock().gpu_errors.last()
+    }
+
     /// Frames drawn to a surface since creation. Never waits for the
     /// render thread.
     pub fn frames_rendered(&self) -> u64 {
@@ -450,11 +465,7 @@ impl Inner {
                 }))
                 .map_err(|_| MapError::NoAdapter)?;
             let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("brumie map"),
-                    ..Default::default()
-                }))
-                .map_err(|_| MapError::NoAdapter)?;
+                request_device(&adapter, &self.gpu_errors).ok_or(MapError::NoAdapter)?;
             self.gpu = Some(Gpu {
                 adapter,
                 device,
@@ -497,8 +508,33 @@ impl Inner {
         Ok(())
     }
 
+    /// After an out-of-memory or internal GPU error: drops the renderer,
+    /// device and queue and makes new ones from the kept adapter, then
+    /// reconfigures the surface. If that fails the surface is dropped: no
+    /// frame until the next attach.
+    fn recover_device(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        gpu.renderer = None;
+        let Some((device, queue)) = request_device(&gpu.adapter, &self.gpu_errors) else {
+            self.surface = None;
+            self.gpu = None;
+            return;
+        };
+        gpu.device = device;
+        gpu.queue = queue;
+        if let Some(s) = self.surface.as_mut() {
+            gpu.renderer = Some(MapRenderer::new(&gpu.device, s.config.format));
+            s.configure(&gpu.device);
+        }
+    }
+
     /// Draws one frame into the attached surface, if any.
     fn draw(&mut self, source: &brumie_host::LoadedPack) -> Drawn {
+        if self.gpu_errors.take_fatal() {
+            self.recover_device();
+        }
         let (Some(s), Some(gpu)) = (self.surface.as_mut(), self.gpu.as_mut()) else {
             return Drawn::Nothing;
         };
@@ -547,6 +583,21 @@ impl Inner {
             pending: outcome.pending_tiles,
         }
     }
+}
+
+/// A device and queue from `adapter`, reporting uncaptured errors to
+/// `errors` instead of panicking.
+fn request_device(
+    adapter: &wgpu::Adapter,
+    errors: &Arc<GpuErrors>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("brumie map"),
+        ..Default::default()
+    }))
+    .ok()?;
+    gpu_errors::install(&device, errors.clone());
+    Some((device, queue))
 }
 
 /// Takes the native window `id` out of the process-wide registry.
@@ -670,6 +721,20 @@ mod tests {
         assert!(frames > 10, "the fling stopped after {frames} frames");
         assert_eq!(m.frames_rendered(), 0);
         assert!(!m.render_frame(t + 8_333_333));
+    }
+
+    #[test]
+    fn render_after_a_panic_under_the_lock() {
+        let m = map();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.lock();
+            panic!("test");
+        }));
+        assert!(r.is_err());
+        assert!(!m.render_frame(0));
+        assert!(m.camera_zoom().is_finite());
+        assert_eq!(m.gpu_error_count(), 0);
+        assert_eq!(m.last_gpu_error(), None);
     }
 
     /// A map whose camera has a size (no surface sets one on the desktop).

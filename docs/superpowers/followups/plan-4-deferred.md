@@ -17,10 +17,6 @@ comments. Everything below is still open. Delete an entry when it is fixed.
 
 ## Carry-over for Plan 4.2
 
-- **The one deferred item with real field impact:** a Rust panic or wgpu
-  uncaptured error on the render thread crashes the app. It becomes an
-  `InternalException` that nothing catches there. Install a non-panicking
-  `on_uncaptured_error` and catch `InternalException` (Task 8).
 - With the screen off, `idleCheck` may not run, so the 120 Hz vote stays
   raised until the screen is back on. No battery effect: the window is
   invisible meanwhile (Task 9, ruling R-K).
