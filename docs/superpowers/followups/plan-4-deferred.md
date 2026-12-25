@@ -1,0 +1,196 @@
+# Plan 4 follow-ups (measurements and deferred review findings)
+
+Plan 4.1 ("phone skeleton") measurements on the test phone, and review
+findings from its tasks that were left for later. Already fixed during the
+plan, so not listed: the check-apk false pass (Task 1), dark text on the dark
+window (Task 1, fixed by the Task 7 theme), dependency checks on the test
+classpaths (Task 1, ruling R-C), the dead end after a failed pack pick
+(Task 7), the 120 Hz vote held while the map is still, and the debug overlay
+polling in the background (Task 9, ef3880f). Everything below is still open.
+Delete an entry when it is fixed.
+
+## Test phone
+
+- Galaxy S23 (SM-S911B) on an **unofficial LineageOS** build (23.2, Android
+  16), with no Google Play Services. So the app already runs de-Googled
+  (CLAUDE.md rule 7). Reached over wireless adb (the VM has no USB
+  passthrough; the port changes on every reconnect).
+- System refresh settings: `peak_refresh_rate=120.0`,
+  `min_refresh_rate=120.0`. With that minimum, nothing below 120 Hz is
+  possible for any app (see the idle refresh below).
+
+## Measurements (Plan 4.1)
+
+Debug overlay: fps · p95 frame interval · p95 time in `renderFrame` ("cpu"),
+over the last 120 frames.
+
+| Case | fps | p95 interval | cpu p95 |
+|---|---|---|---|
+| Clermont fixture, launch while tiles load | 108–112 | 8.3 ms | 1.2–1.4 ms |
+| Clermont, pan + fling while new tiles load | 111 | **16.7 ms** | 1.3 ms |
+| Puy-de-Dôme, owner check (pan, fling, pinch, double tap) | 112 | 8.3 ms | 1.2 ms |
+| Puy-de-Dôme, adb swipe after the refresh fix | 118–120 | 8.3 ms | 1.5–5.2 ms |
+| Puy-de-Dôme, first seconds after launch (initial tile load) | **46** | **58.4 ms** | **21.6 ms** |
+
+- Pack transfer: the 109 MB Puy-de-Dôme pack took 47 s by `adb push` over
+  Wi-Fi. The in-app copy + signature check took about 0.5 s (owner).
+- Memory: app RSS about 336 MB with the Puy-de-Dôme pack mapped (owner
+  check; 322 MB in a later `top`). Most of that is the mapped file. The
+  memory budget (spec §8) is still to be set.
+- Idle: render thread about 0 % CPU, and screenshots 2 s apart are
+  identical (only the status-bar clock changes). Main thread while idle:
+  7.4 % in the owner check (overlay polling 4×/s through JNA), 0.9–1.1 %
+  after ef3880f (the overlay reads the stats only when a frame ran, and
+  only while resumed). The coroutine timer thread adds 0.5–0.7 %. Debug
+  builds only.
+- Panel refresh rate (`dumpsys SurfaceFlinger` activeMode / renderRate, and
+  the app's votes in `dumpsys display` / SurfaceFlinger layers):
+  - Baseline, launcher idle with Brumie in the background: 120 Hz (3
+    samples over 6 s), because of `min_refresh_rate=120`.
+  - Before the fix (ec431cd): 120 Hz idle and moving. The app window voted
+    120 Hz all the time (`preferredDisplayModeId`).
+  - After the fix (ef3880f), moving: 120 Hz. The app votes
+    `APP_REQUEST_BASE_MODE_REFRESH_RATE 120` and the SurfaceView layer
+    requests 120 Hz.
+  - After the fix, idle ≥ 2 s: no app vote at all (no `APP_REQUEST` vote,
+    window `NoPreference`, no SurfaceView rate). The panel still reads
+    120 Hz, set by the OS minimum, as the launcher baseline shows. With a
+    lower minimum in Settings → Display, the panel should drop on its own.
+    Not checked, since the phone's settings were left as they are.
+- Owner: "no stutters, it is buttery smooth". Screen off / on / unlock
+  brings the map back. Fling alone and pinch alone were not measured
+  separately; the owner reported no stutter across pan, fling, pinch and
+  double tap.
+
+## Stutter input for 7.3 (tiles)
+
+- p95 16.7 ms during pan + fling on Clermont while new tiles load
+  (`MAX_NEW_TILES_PER_FRAME = 2`): more than 5 % of frames take two vsyncs.
+- Puy-de-Dôme's first seconds: 46 fps, p95 58.4 ms, cpu p95 21.6 ms. Two
+  new tiles per frame cost up to about 20 ms there. A time budget per
+  frame (rather than a tile count) or preparing tiles off the render thread
+  would fix both.
+- Tiles at pixel ratio 2.75 are large (about 700–1400 px), so a missing
+  tile shows as a big background rectangle until it is prepared. There is no
+  parent-tile fallback.
+- `TOLERANCE_PX` flattening is in logical px, so about 2.8 device px at
+  ratio 2.75. The fix needs a cache-key change (Task 4).
+
+## Android / Gradle
+
+- `check-apk.sh` exits silently (no message) if the build-tools directory
+  is missing (`ls` under pipefail), and with an empty build-tools it
+  resolves a bare `aapt2` relative path (broken SDK only) (Task 1).
+- `checkNoProprietaryDeps` reads configurations lazily in a provider; not
+  configuration-cache friendly (Task 1).
+- R8 keep rules for JNA and `org.brumie.ffi` are needed once minify is
+  enabled (Task 6).
+- The `UniffiBindgen` task compiles brumie-host + wgpu for the host once
+  per variant (slow, RAM-heavy); a bindgen-only crate would be lighter. Its
+  `rustSources` input is redundant (Task 6).
+- `PackStore.install` doesn't close the opened handle if `Files.move`
+  throws. `Files.move` is not `ATOMIC_MOVE`, and a stale `incoming.tmp` is
+  not cleaned at startup (Task 7).
+- Install progress is written from the IO thread every 64 KB chunk;
+  throttle it or post it to the main thread (Task 7).
+- `PackStoreTest` gaps: a second good install replacing the first, a
+  stream throwing mid-copy deleting the tmp file, a stale tmp file
+  (Task 7).
+- JNI window registry: a window leaks when `surfaceCreated` runs after
+  `quit()` (bounded at 8 pending; past the cap the map is blank until
+  restart). Add `release(id)` or check `closed` before `acquire`
+  (Task 8).
+- A Rust panic or wgpu uncaptured error becomes an `InternalException`
+  that is not caught on the render thread and crashes the app. Install a
+  non-panicking `on_uncaptured_error` and catch `InternalException`
+  before release (Task 8).
+- `MapLifecycleTest` asserts neither that `cameraZoom` is unchanged nor
+  that a real re-attach happened (Task 8).
+- Gestures: a system cancel (`onCancelPointerInput`) is treated as a
+  release, so it can fling or count as a tap. There is no slop before a
+  pinch starts (Task 9).
+- The refresh vote ramps up at the first pointer down; the actual mode
+  switch latency was not measured (the phone's minimum is 120 Hz)
+  (Task 9, ruling R-K).
+
+## ffi / render
+
+- One repeated frame at fling start: after drag frames (which return
+  false), `previous_frame_nanos` is reset, so the fling's first step has
+  dt = 0. An 8 ms hitch when the release lands one frame after the last
+  move. A proper fix needs the time of the last touch event, not the last
+  frame (Task 9).
+- `animate_zoom_by` doesn't validate the anchor (NaN moves the center to
+  0.5, 0.5); `Motion::zoom_by` has the same gap, harmless because
+  `clamp_unit` maps NaN to 0.5 (Tasks 5, 9).
+- Input queue: the pan applied after a clamped zoom uses the requested
+  scale (sub-pixel error at the zoom limits). Worth a doc note (Task 9).
+- The "cpu" stat is wall time in `render_frame`, including any wait for a
+  swapchain texture (Fifo) (Task 9).
+- `tile_budget` test's center-pixel check may be trivially true (Task 8).
+- `host/src/lib.rs` mmap SAFETY comment still says "local desktop
+  viewer"; the file is now shared with Android (the app owns it in private
+  storage). The `LoadError::Io` doc comment should say "never include the
+  path" to guard future edits (Task 3).
+
+## core
+
+- `fling_travels_v_tau` uses exact f32 equality on dy (Task 5).
+- The viewer camera's `pixel_ratio` starts at 1.0 until the first redraw,
+  so input before the first frame uses ratio 1 (Task 4).
+
+## UI / design
+
+- Figtree is a variable font registered as a single `Font()`; bold needs
+  variation settings later (Task 1).
+- Error banner uses M3 `errorContainer` red (the design reserves red for
+  closures and restrictions), the Dismiss label has low contrast, and the
+  banner is not a live region (TalkBack). Settle in the 7.4 theme pass
+  (Task 7).
+- Error and progress state use `remember`, not `rememberSaveable`
+  (Task 7).
+- Status-bar icons are white in light mode (Task 8).
+- The frame stats overlay sits at the end of the "Change map pack" row,
+  under the status chip (the chip is about 87 % of the screen width) (Task 9).
+- `testdata/README.md` repeats the OpenMapTiles credit (lines 3–4 and 16)
+  (Task 2).
+
+## Rulings made during execution
+
+Decisions taken on the owner's behalf while running the plan, with the
+cost if each turns out wrong.
+
+- R-A: without a surface, `render_frame` still steps the motion and
+  returns whether it is active; it draws nothing. Cost: the render thread
+  may tick a few frames without a surface during a fling, harmless.
+- R-B: SDK cmdline-tools pinned at 22.0, because 23+ replaces `sdkmanager`
+  with "Android CLI", which collects usage metrics by default. Never
+  install `cmdline-tools;latest`. Cost: an older sdkmanager may not know
+  the newest package formats.
+- R-C: the no-proprietary-dependency check also covers the androidTest and
+  unit-test classpaths. Cost: tiny.
+- R-D: `rejects_truncated` runs only with `dev-key` (without it, core
+  checks the key id before bounds). Both test commands together cover all
+  six cases. Cost: none.
+- R-E: **owner to confirm.** junit 4.13.2 (EPL-1.0, not GPL-compatible)
+  arrives through androidx.test, in the test APK only, and is never
+  shipped in the app APK or by F-Droid. Accepted as test-only tooling.
+  Cost: the owner may want the license rule worded "shipped dependencies",
+  or a junit-free test runner.
+- R-F: Task 7 theme = Material 3 baseline light/dark schemes, dark
+  background #111418, no dynamic color. Cost: colors are retuned in 7.4
+  anyway.
+- R-G: the Task 7 phone check was driven over adb (uiautomator, per-app
+  locale), never by changing the owner's phone settings. Cost: none.
+- R-H: phone checks never lock the owner's phone (no KEYCODE_POWER: the PIN
+  can't be entered over adb). Screen off/on moved to the owner check.
+  Cost: one lifecycle path verified a task later.
+- R-I: gesture methods and `frame_stats` never take the render lock; they
+  use a separate input queue and stats mutex, so the UI thread never waits
+  for a vsync. Cost: a small refactor.
+- R-J: Task 9 landed as a code commit before the owner check and a docs
+  commit after it. Cost: one extra commit.
+- R-K: the 120 Hz request (window preferred mode + `Surface.setFrameRate`)
+  is raised only while the map moves (from the first pointer down) and
+  cleared 500 ms after the last frame. Cost: a mode switch may lag a few
+  frames at gesture start on phones whose minimum is lower.
