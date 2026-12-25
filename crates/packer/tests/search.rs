@@ -537,6 +537,44 @@ fn ban_names_start_uppercase() {
 }
 
 #[test]
+fn objects_take_commune_of_nearest_ban_address() {
+    // 50 m from Clermont's western BAN row, 550 m from Chamalières' centre
+    // (and 1.45 km from Clermont's): inside Clermont's addresses.
+    let inside = west(P, 1450.0);
+    // 1.1 km from the nearest BAN row (Clermont's): no row within 1 km, so
+    // the nearest commune centre (Chamalières) decides.
+    let beyond = west(north(P, 1100.0), 1400.0);
+    let pharmacy = category_id("pharmacie");
+    let poi = |name: &str, pos| OsmPoi {
+        name: Some(name.into()),
+        category: pharmacy,
+        pos,
+    };
+    let osm = OsmSearchData {
+        pois: vec![
+            poi("Pharmacie Inside", inside),
+            poi("Pharmacie Beyond", beyond),
+        ],
+        places: vec![place("Les Salins", "neighbourhood", inside)],
+        roads: vec![road("Rue Nouvelle", inside)],
+        addresses: vec![address("3", "Rue Neuve", inside)],
+    };
+    let (bytes, _) = build_search(&border_ban(), &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    for (kind, name, want) in [
+        (EntryKind::Place, "Pharmacie Inside", "Clermont-Ferrand"),
+        (EntryKind::Locality, "Les Salins", "Clermont-Ferrand"),
+        (EntryKind::Street, "Rue Nouvelle", "Clermont-Ferrand"),
+        (EntryKind::Street, "Rue Neuve", "Clermont-Ferrand"),
+        (EntryKind::Place, "Pharmacie Beyond", "Chamalières"),
+    ] {
+        let found = named(&idx, kind, name);
+        assert_eq!(found.len(), 1, "{name}");
+        assert_eq!(commune_name(&idx, &found[0].1), want, "{name}");
+    }
+}
+
+#[test]
 fn nom_ld_becomes_lieu_dit() {
     let mut rows = vec![
         clermont(1, "", "Route de Royat", north(P, 1000.0)),

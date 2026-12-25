@@ -5,10 +5,11 @@
 //!
 //! Order of work: communes (BAN, then OSM towns with no BAN twin), BAN
 //! streets and lieux-dits, OSM roads with no BAN twin, OSM addresses with no
-//! BAN twin within 200 m, localities, places. Objects without a BAN commune
-//! take the nearest commune entry; with no commune at all (no BAN row and no
-//! OSM town), OSM roads and addresses are skipped and localities and places
-//! have no commune. Stats carry counts only, never names or positions.
+//! BAN twin within 200 m, localities, places. OSM objects take the commune
+//! of the nearest BAN address row within 1 km, else the nearest commune
+//! entry ([`Locator`]); with no commune at all (no BAN row and no OSM town),
+//! OSM roads and addresses are skipped and localities and places have no
+//! commune. Stats carry counts only, never names or positions.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -34,6 +35,10 @@ const BAN_STREET_NEAR_M: f64 = 1_000.0;
 /// Cell size of the BAN street points index, in degrees.
 const NEAR_CELL_DEG: f64 = 0.02;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
+/// An OSM object takes the commune of the nearest BAN row within this.
+const BAN_ROW_NEAR_M: f64 = 1_000.0;
+/// Cell size of the BAN row grid, in degrees.
+const ROW_CELL_DEG: f64 = 0.01;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
 /// OSM `place` values that are communes.
@@ -384,12 +389,7 @@ impl BanNear {
     /// (ties: the lowest street index).
     fn nearest(&self, norm: &str, p: LonLat, max_m: f64) -> Option<usize> {
         let &id = self.names.get(norm)?;
-        let cell_rad = NEAR_CELL_DEG.to_radians();
-        // Cells are narrowest along longitude; a 1° margin bounds the
-        // latitude of any point within reach.
-        let lat_hi = (p.lat.abs() + 1.0).min(89.0).to_radians();
-        let kx = (max_m / (EARTH_RADIUS_M * cell_rad * lat_hi.cos())).ceil() as i32;
-        let ky = (max_m / (EARTH_RADIUS_M * cell_rad)).ceil() as i32;
+        let (kx, ky) = cell_reach(p, max_m, NEAR_CELL_DEG);
         let (cx, cy) = near_cell(p);
         let mut best: Option<(f64, usize)> = None;
         for x in cx - kx..=cx + kx {
@@ -406,15 +406,88 @@ impl BanNear {
     }
 }
 
+/// Grid cells to scan around a point so every point within `max_m` is
+/// covered, for cells of `cell_deg` degrees: (along longitude, along
+/// latitude). Cells are narrowest along longitude; a 1° margin bounds the
+/// latitude of any point within reach.
+fn cell_reach(p: LonLat, max_m: f64, cell_deg: f64) -> (i32, i32) {
+    let cell_rad = cell_deg.to_radians();
+    let lat_hi = (p.lat.abs() + 1.0).min(89.0).to_radians();
+    (
+        (max_m / (EARTH_RADIUS_M * cell_rad * lat_hi.cos())).ceil() as i32,
+        (max_m / (EARTH_RADIUS_M * cell_rad)).ceil() as i32,
+    )
+}
+
+fn row_cell(p: LonLat) -> (i32, i32) {
+    (
+        (p.lon / ROW_CELL_DEG).floor() as i32,
+        (p.lat / ROW_CELL_DEG).floor() as i32,
+    )
+}
+
+/// Finds the commune of an OSM object: the commune of the nearest BAN row
+/// within 1 km (BAN rows lie inside their commune, while a commune centre is
+/// one point that a neighbour's centre can beat, and a commune with a few
+/// stray rows in clipped bounds gets a centre far from its territory), else
+/// the nearest commune entry.
+struct Locator<'a> {
+    communes: &'a Communes,
+    /// BAN row positions with their commune index, by cell.
+    rows: HashMap<(i32, i32), Vec<(LonLat, u32)>>,
+}
+
+impl<'a> Locator<'a> {
+    fn new(communes: &'a Communes, ban: &[BanRow], by_insee: &HashMap<&str, usize>) -> Self {
+        let mut rows: HashMap<(i32, i32), Vec<(LonLat, u32)>> = HashMap::new();
+        for r in ban {
+            let ci = by_insee[r.code_insee.as_str()];
+            let ci = u32::try_from(ci).expect("too many communes");
+            let p = LonLat {
+                lon: r.lon,
+                lat: r.lat,
+            };
+            rows.entry(row_cell(p)).or_default().push((p, ci));
+        }
+        Locator { communes, rows }
+    }
+
+    /// The commune index for an object at `p`, `None` only with no commune.
+    fn commune(&self, p: LonLat) -> Option<usize> {
+        self.nearest_row(p, BAN_ROW_NEAR_M)
+            .or_else(|| self.communes.grid.nearest(p))
+    }
+
+    /// The commune of the BAN row nearest `p` within `max_m` (ties: the
+    /// lowest commune index).
+    fn nearest_row(&self, p: LonLat, max_m: f64) -> Option<usize> {
+        let (kx, ky) = cell_reach(p, max_m, ROW_CELL_DEG);
+        let (cx, cy) = row_cell(p);
+        let mut best: Option<(f64, u32)> = None;
+        for x in cx - kx..=cx + kx {
+            for y in cy - ky..=cy + ky {
+                for &(q, ci) in self.rows.get(&(x, y)).into_iter().flatten() {
+                    let d = distance_m(p, q);
+                    if d <= max_m && best.is_none_or(|b| (d, ci) < b) {
+                        best = Some((d, ci));
+                    }
+                }
+            }
+        }
+        best.map(|(_, ci)| ci as usize)
+    }
+}
+
 /// Builds a Search section from BAN rows and OSM search data.
 pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStats) {
     let mut stats = SearchStats::default();
     let (communes, by_insee) = communes(ban, osm, &mut stats);
+    let locator = Locator::new(&communes, ban, &by_insee);
     let mut streets = Streets::default();
     let twins = ban_streets(ban, &by_insee, &mut streets, &mut stats);
     let near = BanNear::new(&streets);
-    osm_roads(osm, &communes, &near, &mut streets, &mut stats);
-    osm_addresses(osm, &communes, &twins, &near, &mut streets, &mut stats);
+    osm_roads(osm, &locator, &near, &mut streets, &mut stats);
+    osm_addresses(osm, &locator, &twins, &near, &mut streets, &mut stats);
 
     let mut b = IndexBuilder::new();
     let ids: Vec<u32> = communes
@@ -467,7 +540,7 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
         if COMMUNE_PLACES.contains(&p.place.as_str()) || normalized(&p.name).is_empty() {
             continue;
         }
-        let ci = communes.grid.nearest(p.pos);
+        let ci = locator.commune(p.pos);
         let c = ci.map(|i| &communes.list[i]);
         b.add(BuildEntry {
             kind: EntryKind::Locality,
@@ -486,7 +559,7 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
         let Some(cat) = category(poi.category) else {
             continue;
         };
-        let ci = communes.grid.nearest(poi.pos);
+        let ci = locator.commune(poi.pos);
         let c = ci.map(|i| &communes.list[i]);
         b.add(BuildEntry {
             kind: EntryKind::Place,
@@ -707,19 +780,19 @@ fn ban_streets(
     twins
 }
 
-/// One street per (nearest commune, normalized name) of OSM roads with no
-/// BAN street of that name in that commune nor within 1 km in any commune,
-/// at the longest way's point.
+/// One street per (commune, normalized name) of OSM roads with no BAN street
+/// of that name in that commune nor within 1 km in any commune, at the
+/// longest way's point. The commune comes from the [`Locator`].
 fn osm_roads(
     osm: &OsmSearchData,
-    communes: &Communes,
+    locator: &Locator,
     near: &BanNear,
     streets: &mut Streets,
     stats: &mut SearchStats,
 ) {
     for road in &osm.roads {
         let norm = normalized(&road.name);
-        let Some(ci) = communes.grid.nearest(road.pos) else {
+        let Some(ci) = locator.commune(road.pos) else {
             return;
         };
         if norm.is_empty() {
@@ -750,13 +823,13 @@ fn osm_roads(
 }
 
 /// OSM addresses with no BAN twin within 200 m: into the same-named street
-/// of the nearest commune, else a street in the `addr:city` commune. Without
-/// a matching `addr:city`: into a same-named BAN street within 1 km in any
-/// commune, else a street of the nearest commune. Streets are created if
-/// needed.
+/// of the located commune ([`Locator`]), else a street in the `addr:city`
+/// commune. Without a matching `addr:city`: into a same-named BAN street
+/// within 1 km in any commune, else a street of the located commune.
+/// Streets are created if needed.
 fn osm_addresses(
     osm: &OsmSearchData,
-    communes: &Communes,
+    locator: &Locator,
     twins: &Twins,
     near: &BanNear,
     streets: &mut Streets,
@@ -777,16 +850,17 @@ fn osm_addresses(
             stats.osm_address_twins += 1;
             continue;
         }
-        let Some(nearest) = communes.grid.nearest(a.pos) else {
+        let Some(nearest) = locator.commune(a.pos) else {
             return;
         };
         let si = match streets.get(nearest, &norm) {
             Some(i) => i,
             None => {
-                let city = a
-                    .city
-                    .as_deref()
-                    .and_then(|city| communes.named_near(&normalized(city), a.pos, f64::INFINITY));
+                let city = a.city.as_deref().and_then(|city| {
+                    locator
+                        .communes
+                        .named_near(&normalized(city), a.pos, f64::INFINITY)
+                });
                 let ci = city.unwrap_or(nearest);
                 // Without a matching addr:city the nearest centre may be the
                 // wrong side of a border: prefer a same-named BAN street nearby.
@@ -892,6 +966,52 @@ mod tests {
             assert_eq!(distance_m(q, pts[got]), distance_m(q, pts[want]));
         }
         assert_eq!(Grid::default().nearest(ll(3.0, 45.0)), None);
+    }
+
+    #[test]
+    fn nearest_row_matches_linear_scan() {
+        let mut s = 777u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let insee = ["63113", "63075", "63308"];
+        let ban: Vec<BanRow> = (0..400)
+            .map(|i| BanRow {
+                numero: 1,
+                rep: String::new(),
+                nom_voie: "Rue".into(),
+                code_postal: "63000".into(),
+                code_insee: insee[i % 3].into(),
+                nom_commune: "C".into(),
+                lon: 3.0 + 0.1 * next(),
+                lat: 45.7 + 0.05 * next(),
+                nom_ld: String::new(),
+            })
+            .collect();
+        let by_insee: HashMap<&str, usize> =
+            insee.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+        let communes = Communes::default();
+        let loc = Locator::new(&communes, &ban, &by_insee);
+        for _ in 0..500 {
+            let q = ll(2.98 + 0.14 * next(), 45.68 + 0.09 * next());
+            let want = ban
+                .iter()
+                .map(|r| {
+                    (
+                        distance_m(q, ll(r.lon, r.lat)),
+                        by_insee[r.code_insee.as_str()],
+                    )
+                })
+                .filter(|&(d, _)| d <= BAN_ROW_NEAR_M)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, c)| c);
+            assert_eq!(loc.nearest_row(q, BAN_ROW_NEAR_M), want);
+        }
+        // No commune at all: no answer.
+        assert_eq!(loc.commune(ll(10.0, 10.0)), None);
     }
 
     #[test]
