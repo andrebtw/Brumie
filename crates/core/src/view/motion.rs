@@ -251,15 +251,24 @@ mod tests {
         }
     }
 
+    fn run_to_idle(m: &mut Motion, c: &mut Camera) {
+        for _ in 0..100 {
+            if !m.step(c, 0.05) {
+                break;
+            }
+        }
+        assert!(!m.is_active(), "motion did not terminate");
+    }
+
     #[test]
     fn zoom_clamps() {
         let mut c = cam(12.0);
         let mut m = Motion::idle();
         m.zoom_by(&c, 1e9, [400.0, 300.0]);
-        while m.step(&mut c, 0.05) {}
+        run_to_idle(&mut m, &mut c);
         assert_eq!(c.zoom, MAX_CAMERA_ZOOM);
         m.zoom_by(&c, 1e-9, [400.0, 300.0]);
-        while m.step(&mut c, 0.05) {}
+        run_to_idle(&mut m, &mut c);
         assert_eq!(c.zoom, 0.0);
     }
 
