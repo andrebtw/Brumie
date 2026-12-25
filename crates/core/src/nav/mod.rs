@@ -67,8 +67,13 @@
 //! At the start and after every route switch, a [`NavJobKind::TollAlternative`]
 //! asks for the same trip from the route's start with the toll toggle
 //! flipped. [`NavSession::toggle_tolls`] switches to it at once when it is
-//! kept; without it, the toggle queues a reroute from the last fix that a fix
-//! on the route does not cancel.
+//! kept and the last fix is on it (within `max(`[`OFF_ROUTE_MIN_M`]`,
+//! accuracy)` anywhere along it, heading within [`OFF_ROUTE_HEADING_DEG`]
+//! when known), matched where that fix is. Otherwise the toggle queues a
+//! reroute from the last fix that a fix on the route does not cancel. When
+//! that reroute fails, the toggle reverts: the options are restored, the car
+//! carries on along its route ([`NavStatus::OnRoute`]) and a new
+//! `TollAlternative` is queued.
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -240,9 +245,8 @@ pub struct NavSession {
     reroute_forced: bool,
     /// After a failed reroute: no new one before this fix time.
     retry_at_ms: Option<u64>,
-    /// The last fix that was not held: position and trusted heading. One
-    /// value, never a list.
-    last_pos: Option<(LonLat, Option<f32>)>,
+    /// The last fix that was not held. One value, never a list.
+    last_pos: Option<LastFix>,
     /// The first decision maneuver ahead of the match.
     pending_junction: Option<u32>,
     /// The maneuver whose `Junction` job this generation queued last.
@@ -255,6 +259,15 @@ pub struct NavSession {
     /// The trip with the toll toggle flipped, ready to switch to.
     toll_alt: Option<Route>,
     jobs: Jobs,
+}
+
+/// What the session keeps of the last fix that was not held.
+#[derive(Clone, Copy)]
+struct LastFix {
+    pos: LonLat,
+    /// The bearing when trusted (speed at least [`HEADING_MIN_SPEED_MPS`]).
+    heading: Option<f32>,
+    accuracy_m: f64,
 }
 
 /// A route from a wrong exit, with its line built for matching.
@@ -318,7 +331,11 @@ impl NavSession {
         };
         let heading = (fix.speed_mps >= HEADING_MIN_SPEED_MPS && fix.bearing_deg.is_finite())
             .then_some(fix.bearing_deg);
-        self.last_pos = Some((fix.pos, heading));
+        self.last_pos = Some(LastFix {
+            pos: fix.pos,
+            heading,
+            accuracy_m: f64::from(fix.accuracy_m),
+        });
         let (from_m, to_m) = match self.state.matched {
             None => (0.0, WINDOW_MAX_AHEAD_M),
             Some(m) => {
@@ -389,7 +406,9 @@ impl NavSession {
     /// replaces the route (generation + 1, matching starts again at the
     /// route's start, [`NavStatus::OnRoute`]). `Err` sets
     /// [`NavStatus::OffRoute`]; a later away fix retries (see the module
-    /// docs). A result for another generation or another job, or with no
+    /// docs). The `Err` of a reroute asked by [`Self::toggle_tolls`] reverts
+    /// the toggle instead: options restored, [`NavStatus::OnRoute`] on the
+    /// same route, a new `TollAlternative` queued. A result for another generation or another job, or with no
     /// reroute outstanding (none queued, already answered, or cancelled by
     /// a fix back on the route), changes nothing. Returns whether the route
     /// was replaced.
@@ -403,11 +422,20 @@ impl NavSession {
             return false;
         }
         self.reroute_outstanding = None;
-        self.reroute_forced = false;
+        let forced = core::mem::take(&mut self.reroute_forced);
         match result {
             Ok(route) => {
                 self.switch_route(route);
                 true
+            }
+            Err(_) if forced => {
+                // The toggle reverts: the car still follows this route.
+                let options = &mut self.trip.options;
+                options.tolls_allowed = !options.tolls_allowed;
+                self.state.status = NavStatus::OnRoute;
+                self.retry_at_ms = None;
+                self.queue_toll_alternative();
+                false
             }
             Err(_) => {
                 self.state.status = NavStatus::OffRoute;
@@ -500,12 +528,15 @@ impl NavSession {
         }
     }
 
-    /// Flips the trip's toll toggle. With the alternative kept, switches to
-    /// it at once (as a reroute's result does) and returns true. Without,
-    /// queues a reroute with the new options from the last fix (the route's
-    /// start before any), sets [`NavStatus::Rerouting`] until its result
+    /// Flips the trip's toll toggle. With the alternative kept and the car
+    /// on it (see the module docs; always before any fix), switches to it at
+    /// once (as a reroute's result does, but matched where the last fix is)
+    /// and returns true. Otherwise drops the alternative, queues a reroute
+    /// with the new options from the last fix (the route's start before
+    /// any), sets [`NavStatus::Rerouting`] until its result
     /// ([`Self::accept_reroute`]) and returns false; a fix on the route does
-    /// not cancel that reroute. After arrival, only flips the toggle.
+    /// not cancel that reroute, and its failure reverts the toggle. After
+    /// arrival, only flips the toggle.
     pub fn toggle_tolls(&mut self) -> bool {
         let options = &mut self.trip.options;
         options.tolls_allowed = !options.tolls_allowed;
@@ -513,8 +544,25 @@ impl NavSession {
             return false;
         }
         if let Some(alt) = self.toll_alt.take() {
-            self.switch_route(alt);
-            return true;
+            let line = RouteLine::new(&alt.shape);
+            let Some(last) = self.last_pos else {
+                // Before any fix the car is at the start of both.
+                self.switch_to(alt, line);
+                return true;
+            };
+            // The whole line: the car may be far along the trip.
+            let p = line.project(last.pos, 0.0, line.length_m(), last.heading);
+            let on_it = p.filter(|p| {
+                p.distance_m <= OFF_ROUTE_MIN_M.max(last.accuracy_m)
+                    && last.heading.is_none_or(|h| {
+                        line::angle_between(h, p.bearing_deg) <= OFF_ROUTE_HEADING_DEG
+                    })
+            });
+            if let Some(p) = on_it {
+                self.switch_to(alt, line);
+                self.match_at(&p, self.last_fix_ms.unwrap_or(0));
+                return true;
+            }
         }
         // Whatever comes back for the old options is refused.
         self.toll_outstanding = None;
@@ -532,7 +580,8 @@ impl NavSession {
             .shape
             .first()
             .map(|&p| (p, self.line.start_bearing()));
-        let Some((from, bearing_deg)) = self.last_pos.or(start) else {
+        let last = self.last_pos.map(|l| (l.pos, l.heading));
+        let Some((from, bearing_deg)) = last.or(start) else {
             return false;
         };
         let seq = self.jobs.push(
@@ -639,15 +688,21 @@ impl NavSession {
         };
         let r = self.ready.swap_remove(i);
         self.switch_to(r.route, r.line);
-        self.last_match_ms = fix.time_ms;
-        self.state.matched = Some(MatchedPos {
-            pos: q.point,
-            shape_index: q.segment,
-            along_m: q.along_m,
-        });
-        self.set_progress(q.along_m, q.segment);
-        self.pending_junction = self.next_decision(q.along_m);
+        self.match_at(&q, fix.time_ms);
         true
+    }
+
+    /// Matches the car at `p` on the route (just switched to) at fix time
+    /// `time_ms`: progress and pending junction from there.
+    fn match_at(&mut self, p: &Projection, time_ms: u64) {
+        self.last_match_ms = time_ms;
+        self.state.matched = Some(MatchedPos {
+            pos: p.point,
+            shape_index: p.segment,
+            along_m: p.along_m,
+        });
+        self.set_progress(p.along_m, p.segment);
+        self.pending_junction = self.next_decision(p.along_m);
     }
 
     /// After a match `along_m` metres along: drops ready routes past their
@@ -2031,5 +2086,121 @@ mod tests {
         assert_eq!(toll.len(), 1);
         assert_eq!(toll[0].0, 1);
         assert!(toll[0].4.tolls_allowed, "flipped from the new options");
+    }
+
+    /// A straight road east from x = -2 km to x = 12 km (nodes every km).
+    /// The route starts at x = 0, its toll alternative at x = -1 km; both
+    /// end at x = 11.5 km.
+    fn long_road() -> (Route, Route) {
+        let mut t = TestGraph::new();
+        let n: Vec<usize> = (-2..=12)
+            .map(|i| t.node_at(at(1000.0 * f64::from(i), 0.0)))
+            .collect();
+        for w in n.windows(2) {
+            t.way(w[0], w[1]);
+        }
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let run = |x: f64| {
+            let req = RouteRequest {
+                origin: at(x, 3.0),
+                destination: at(11_500.0, 3.0),
+                route_type: RouteType::Fastest,
+                options: RouteOptions::ALLOW_ALL,
+            };
+            route(&sec, &req, &mut SearchScratch::new()).expect("a route")
+        };
+        (run(0.0), run(-1000.0))
+    }
+
+    #[test]
+    fn toll_toggle_far_along_matches_where_the_car_is() {
+        let (r, alt) = long_road();
+        let mut s = NavSession::new(r, trip(at(11_500.0, 0.0)));
+        let seq = tolls(&take_all(&mut s))[0].1;
+        assert!(s.accept_toll_alternative(0, seq, Ok(alt.clone())));
+        // 8 km along at 25 m/s.
+        let alongs: Vec<f64> = (0..=16).map(|i| 500.0 * f64::from(i)).collect();
+        let st = drive(&mut s, &alongs, 25.0);
+        assert!((along_of(&st) - 8000.0).abs() < 5.0, "{}", along_of(&st));
+        assert!(s.toggle_tolls(), "the car is on the alternative");
+        assert!(*s.route() == alt, "switched");
+        let st = s.state();
+        assert_eq!(st.generation, 1);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        // The alternative starts 1 km earlier.
+        assert!((along_of(&st) - 9000.0).abs() < 5.0, "{}", along_of(&st));
+        assert!(
+            (st.remaining_m - (alt.length_m - 9000.0)).abs() < 5.0,
+            "{} left",
+            st.remaining_m
+        );
+        // The next fix carries on from there.
+        let f = fix_on(s.route(), 9500.0, 3.0, 25.0, None, 8500.0 / 25.0);
+        let st = s.update(&f);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        assert!((along_of(&st) - 9500.0).abs() < 5.0, "{}", along_of(&st));
+    }
+
+    #[test]
+    fn toll_toggle_past_the_divergence_reroutes() {
+        let mut s = l_session();
+        let seq = tolls(&take_all(&mut s))[0].1;
+        // The alternative leaves the L at 500 m (round a block, back west).
+        assert!(s.accept_toll_alternative(0, seq, Ok(out_and_back(500))));
+        drive_300(&mut s, 0.0);
+        let st = drive(&mut s, &[500.0, 700.0, 800.0], 14.0);
+        assert!((along_of(&st) - 800.0).abs() < 5.0, "{}", along_of(&st));
+        assert!(!s.toggle_tolls(), "the car is not on the alternative");
+        assert!(*s.route() == l_route(), "the route is kept");
+        assert_eq!(s.generation(), 0);
+        assert_eq!(s.state().status, NavStatus::Rerouting);
+        assert!(!s.options().tolls_allowed);
+        let jobs = take_reroutes(&mut s);
+        assert_eq!(jobs.len(), 1, "a forced reroute");
+        let NavJobKind::Reroute { options, .. } = jobs[0].kind else {
+            unreachable!("filtered on Reroute")
+        };
+        assert!(!options.tolls_allowed, "the flipped options");
+        // The alternative is dropped: toggling again has none.
+        assert!(!s.toggle_tolls());
+        assert_eq!(s.generation(), 0);
+    }
+
+    #[test]
+    fn failed_toll_toggle_reverts() {
+        let mut s = l_session();
+        take_all(&mut s);
+        drive_300(&mut s, 0.0);
+        let g = s.generation();
+        assert!(!s.toggle_tolls());
+        let seq = one_reroute(&mut s);
+        let exit = GraphId {
+            level: 2,
+            tile: 0,
+            index: 0,
+        };
+        assert!(
+            !s.accept_ready(g, 1, exit, Ok(l_route())),
+            "refused while the toggle's reroute is out"
+        );
+        assert!(!s.accept_reroute(g, seq, Err(RouteError::NoRoute)));
+        assert!(s.options().tolls_allowed, "the toggle reverted");
+        assert_eq!(s.state().status, NavStatus::OnRoute);
+        assert_eq!(s.generation(), g);
+        let toll = tolls(&take_all(&mut s));
+        assert_eq!(toll.len(), 1, "a new toll alternative");
+        assert_eq!(toll[0].0, g);
+        assert!(
+            !toll[0].4.tolls_allowed,
+            "flipped from the restored options"
+        );
+        // Junction results fit the options again.
+        assert!(s.accept_ready(g, 1, exit, Ok(l_route())));
+        assert_eq!(s.state().ready_routes, 1);
+        // The next fix on the route stays on it.
+        let st = drive(&mut s, &[400.0], 14.0);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        assert!(take_reroutes(&mut s).is_empty());
     }
 }
