@@ -5,6 +5,11 @@
 use crate::geo::{TileId, WorldPoint};
 use alloc::vec::Vec;
 
+mod motion;
+pub use motion::{
+    FLING_MIN_SPEED_PX_S, FLING_TIME_CONSTANT_S, MAX_STEP_S, Motion, ZOOM_ANIMATION_S,
+};
+
 /// Highest camera zoom.
 pub const MAX_CAMERA_ZOOM: f64 = 20.0;
 /// Hard bound on the number of tiles [`Camera::visible_tiles`] returns.
