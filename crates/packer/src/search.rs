@@ -27,6 +27,12 @@ const LIEU_DIT: u32 = 99_999;
 const SAME_COMMUNE_M: f64 = 10_000.0;
 /// An OSM address with a BAN twin (same street and number) closer than this is dropped.
 const ADDRESS_TWIN_M: f64 = 200.0;
+/// An OSM road (or fallback address) with a same-named BAN street closer than
+/// this, in any commune, is that street: commune centres are single points,
+/// so the nearest centre can miss the right commune near a border.
+const BAN_STREET_NEAR_M: f64 = 1_000.0;
+/// Cell size of the BAN street points index, in degrees.
+const NEAR_CELL_DEG: f64 = 0.02;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
@@ -56,6 +62,8 @@ pub struct SearchStats {
     pub streets: usize,
     /// Street entries from BAN lieux-dits.
     pub lieux_dits: usize,
+    /// Street entries (no numbers) from BAN `nom_ld` of numbered rows.
+    pub nom_ld_streets: usize,
     /// Street entries from OSM roads.
     pub osm_roads: usize,
     /// Street entries created for OSM addresses.
@@ -64,6 +72,12 @@ pub struct SearchStats {
     pub osm_addresses: usize,
     /// OSM addresses dropped because BAN has them within 200 m.
     pub osm_address_twins: usize,
+    /// OSM roads skipped because a same-named BAN street of another commune
+    /// lies within 1 km.
+    pub osm_road_near_ban: usize,
+    /// OSM addresses put into a same-named BAN street of another commune
+    /// within 1 km.
+    pub osm_address_near_ban: usize,
     pub localities: usize,
     pub places: usize,
 }
@@ -72,17 +86,21 @@ impl fmt::Display for SearchStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "communes {} (OSM-only {}), streets {} (lieux-dits {}, OSM roads {}, \
-             from OSM addresses {}), OSM numbers added {} (BAN twins dropped {}), \
+            "communes {} (OSM-only {}), streets {} (lieux-dits {}, from nom_ld {}, \
+             OSM roads {}, from OSM addresses {}), OSM roads near a BAN twin {}, \
+             OSM numbers added {} (BAN twins dropped {}, into a nearby BAN street {}), \
              localities {}, places {}",
             self.communes,
             self.osm_communes,
             self.streets,
             self.lieux_dits,
+            self.nom_ld_streets,
             self.osm_roads,
             self.osm_address_streets,
+            self.osm_road_near_ban,
             self.osm_addresses,
             self.osm_address_twins,
+            self.osm_address_near_ban,
             self.localities,
             self.places,
         )
@@ -319,14 +337,73 @@ impl Streets {
     }
 }
 
+fn near_cell(p: LonLat) -> (i32, i32) {
+    (
+        (p.lon / NEAR_CELL_DEG).floor() as i32,
+        (p.lat / NEAR_CELL_DEG).floor() as i32,
+    )
+}
+
+/// Points of BAN streets (house numbers and street positions), bucketed by
+/// normalized name and cell, for "same-named BAN street nearby" checks in
+/// any commune.
+#[derive(Default)]
+struct BanNear {
+    names: HashMap<String, u32>,
+    cells: HashMap<(u32, i32, i32), Vec<(LonLat, usize)>>,
+}
+
+impl BanNear {
+    /// Indexes every street in `streets` (call it while they are all BAN).
+    fn new(streets: &Streets) -> BanNear {
+        let mut me = BanNear::default();
+        for ((_, norm), &si) in &streets.index {
+            let next = u32::try_from(me.names.len()).expect("too many street names");
+            let id = *me.names.entry(norm.clone()).or_insert(next);
+            let s = &streets.list[si];
+            for p in s.numbers.iter().map(|n| n.pos).chain(s.pos) {
+                let (x, y) = near_cell(p);
+                me.cells.entry((id, x, y)).or_default().push((p, si));
+            }
+        }
+        me
+    }
+
+    /// The BAN street named `norm` with a point nearest `p`, within `max_m`
+    /// (ties: the lowest street index).
+    fn nearest(&self, norm: &str, p: LonLat, max_m: f64) -> Option<usize> {
+        let &id = self.names.get(norm)?;
+        let cell_rad = NEAR_CELL_DEG.to_radians();
+        // Cells are narrowest along longitude; a 1° margin bounds the
+        // latitude of any point within reach.
+        let lat_hi = (p.lat.abs() + 1.0).min(89.0).to_radians();
+        let kx = (max_m / (EARTH_RADIUS_M * cell_rad * lat_hi.cos())).ceil() as i32;
+        let ky = (max_m / (EARTH_RADIUS_M * cell_rad)).ceil() as i32;
+        let (cx, cy) = near_cell(p);
+        let mut best: Option<(f64, usize)> = None;
+        for x in cx - kx..=cx + kx {
+            for y in cy - ky..=cy + ky {
+                for &(q, si) in self.cells.get(&(id, x, y)).into_iter().flatten() {
+                    let d = distance_m(p, q);
+                    if d <= max_m && best.is_none_or(|b| (d, si) < b) {
+                        best = Some((d, si));
+                    }
+                }
+            }
+        }
+        best.map(|(_, si)| si)
+    }
+}
+
 /// Builds a Search section from BAN rows and OSM search data.
 pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStats) {
     let mut stats = SearchStats::default();
     let (communes, by_insee) = communes(ban, osm, &mut stats);
     let mut streets = Streets::default();
     let twins = ban_streets(ban, &by_insee, &mut streets, &mut stats);
-    osm_roads(osm, &communes, &mut streets, &mut stats);
-    osm_addresses(osm, &communes, &twins, &mut streets, &mut stats);
+    let near = BanNear::new(&streets);
+    osm_roads(osm, &communes, &near, &mut streets, &mut stats);
+    osm_addresses(osm, &communes, &twins, &near, &mut streets, &mut stats);
 
     let mut b = IndexBuilder::new();
     let ids: Vec<u32> = communes
@@ -503,8 +580,9 @@ fn communes<'a>(
 /// BAN house numbers by (normalized street, number), for the OSM twin check.
 type Twins = HashMap<(String, u16), Vec<LonLat>>;
 
-/// Streets grouped from numbered BAN rows, then lieux-dits (rows numbered
-/// 99999) that are not already a street of their commune.
+/// Streets grouped from numbered BAN rows, then lieux-dits that are not
+/// already a street of their commune: rows numbered 99999, then the `nom_ld`
+/// of numbered rows when it differs from their `nom_voie`.
 fn ban_streets(
     ban: &[BanRow],
     by_insee: &HashMap<&str, usize>,
@@ -571,14 +649,57 @@ fn ban_streets(
         streets.insert(norm, s);
         stats.lieux_dits += 1;
     }
+
+    // `nom_ld` of numbered rows, grouped by (commune, normalized name):
+    // (commune, name, postcodes, row positions), in first-seen order.
+    let mut groups: Vec<(usize, &str, Vec<String>, Vec<LonLat>)> = Vec::new();
+    let mut group_of: HashMap<(usize, String), usize> = HashMap::new();
+    for r in ban.iter().filter(|r| r.numero != LIEU_DIT) {
+        let norm = normalized(&r.nom_ld);
+        if norm.is_empty() || norm == normalized(&r.nom_voie) {
+            continue;
+        }
+        let ci = by_insee[r.code_insee.as_str()];
+        let g = *group_of.entry((ci, norm)).or_insert_with(|| {
+            groups.push((ci, &r.nom_ld, Vec::new(), Vec::new()));
+            groups.len() - 1
+        });
+        add_postcode(&mut groups[g].2, &r.code_postal);
+        groups[g].3.push(LonLat {
+            lon: r.lon,
+            lat: r.lat,
+        });
+    }
+    for (ci, name, postcodes, points) in groups {
+        let norm = normalized(name);
+        if streets.get(ci, &norm).is_some() {
+            continue;
+        }
+        let n = points.len() as f64;
+        let mean = LonLat {
+            lon: points.iter().map(|p| p.lon).sum::<f64>() / n,
+            lat: points.iter().map(|p| p.lat).sum::<f64>() / n,
+        };
+        let pos = points
+            .iter()
+            .copied()
+            .min_by(|a, b| distance_m(mean, *a).total_cmp(&distance_m(mean, *b)));
+        let mut s = Street::new(ci, name);
+        s.postcodes = postcodes;
+        s.pos = pos;
+        streets.insert(norm, s);
+        stats.nom_ld_streets += 1;
+    }
     twins
 }
 
 /// One street per (nearest commune, normalized name) of OSM roads with no
-/// BAN street of that name in that commune, at the longest way's point.
+/// BAN street of that name in that commune nor within 1 km in any commune,
+/// at the longest way's point.
 fn osm_roads(
     osm: &OsmSearchData,
     communes: &Communes,
+    near: &BanNear,
     streets: &mut Streets,
     stats: &mut SearchStats,
 ) {
@@ -600,6 +721,9 @@ fn osm_roads(
                     s.road_len = Some(road.length_m);
                 }
             }
+            None if near.nearest(&norm, road.pos, BAN_STREET_NEAR_M).is_some() => {
+                stats.osm_road_near_ban += 1;
+            }
             None => {
                 let mut s = Street::new(ci, &road.name);
                 s.pos = Some(road.pos);
@@ -612,12 +736,15 @@ fn osm_roads(
 }
 
 /// OSM addresses with no BAN twin within 200 m: into the same-named street
-/// of the nearest commune, else a street in the `addr:city` commune (else
-/// the nearest), created if needed.
+/// of the nearest commune, else a street in the `addr:city` commune. Without
+/// a matching `addr:city`: into a same-named BAN street within 1 km in any
+/// commune, else a street of the nearest commune. Streets are created if
+/// needed.
 fn osm_addresses(
     osm: &OsmSearchData,
     communes: &Communes,
     twins: &Twins,
+    near: &BanNear,
     streets: &mut Streets,
     stats: &mut SearchStats,
 ) {
@@ -642,14 +769,24 @@ fn osm_addresses(
         let si = match streets.get(nearest, &norm) {
             Some(i) => i,
             None => {
-                let ci = a
+                let city = a
                     .city
                     .as_deref()
-                    .and_then(|city| communes.named_near(&normalized(city), a.pos, f64::INFINITY))
-                    .unwrap_or(nearest);
-                match streets.get(ci, &norm) {
-                    Some(i) => i,
-                    None => {
+                    .and_then(|city| communes.named_near(&normalized(city), a.pos, f64::INFINITY));
+                let ci = city.unwrap_or(nearest);
+                // Without a matching addr:city the nearest centre may be the
+                // wrong side of a border: prefer a same-named BAN street nearby.
+                let ban_near = match city {
+                    None => near.nearest(&norm, a.pos, BAN_STREET_NEAR_M),
+                    Some(_) => None,
+                };
+                match (streets.get(ci, &norm), ban_near) {
+                    (Some(i), _) => i,
+                    (None, Some(i)) => {
+                        stats.osm_address_near_ban += 1;
+                        i
+                    }
+                    (None, None) => {
                         let mut s = Street::new(ci, &a.street);
                         if let Some(cp) = &a.postcode {
                             add_postcode(&mut s.postcodes, cp);

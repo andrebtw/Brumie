@@ -223,7 +223,12 @@ fn osm_address_dedup_200m() {
     let osm = OsmSearchData {
         addresses: vec![
             address("10", "Rue Blatin", north(P, 50.0)),
-            address("10", "Rue Blatin", north(P, 500.0)),
+            // 500 m away: not a twin. Its addr:city keeps it out of the BAN
+            // street 500 m away (which would absorb the same number).
+            OsmAddress {
+                city: Some("Chamalières".into()),
+                ..address("10", "Rue Blatin", north(P, 500.0))
+            },
             // Not in BAN: goes into the BAN street's table.
             address("12bis", "rue blatin", north(P, 30.0)),
             // Not parseable as a house number: ignored.
@@ -424,4 +429,119 @@ fn no_commune_at_all() {
     assert_eq!(ph[0].1.context, category(pharmacy).unwrap().label);
     assert_eq!(stats.localities, 1);
     assert_eq!(stats.streets, 0);
+}
+
+/// West of P by `m` metres.
+fn west(p: LonLat, m: f64) -> LonLat {
+    LonLat {
+        lon: p.lon - m * LAT_PER_M / p.lat.to_radians().cos(),
+        lat: p.lat,
+    }
+}
+
+/// Clermont's BAN rows are spread so its centre is at P; Chamalières is
+/// centred 2 km west. "Rue Blatin" lies in western Clermont, 1.4 km west of
+/// P: nearer Chamalières' centre.
+fn border_ban() -> Vec<BanRow> {
+    vec![
+        clermont(10, "", "Rue Blatin", west(P, 1400.0)),
+        clermont(1, "", "Rue Bansac", west(P, -1400.0)),
+        chamalieres(1, "Avenue de Royat", west(P, 2000.0)),
+    ]
+}
+
+fn road(name: &str, at: LonLat) -> OsmRoad {
+    OsmRoad {
+        name: name.into(),
+        pos: at,
+        length_m: 100.0,
+    }
+}
+
+#[test]
+fn border_road_with_ban_twin_in_other_commune_skipped() {
+    let osm = OsmSearchData {
+        // 1.5 km west of P: nearest centre is Chamalières; BAN twin 100 m away.
+        roads: vec![road("Rue Blatin", west(P, 1500.0))],
+        ..OsmSearchData::default()
+    };
+    let (bytes, stats) = build_search(&border_ban(), &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    let blatin = named(&idx, EntryKind::Street, "Rue Blatin");
+    assert_eq!(blatin.len(), 1, "no second entry");
+    assert_eq!(commune_name(&idx, &blatin[0].1), "Clermont-Ferrand");
+    assert_eq!(stats.osm_roads, 0);
+}
+
+#[test]
+fn road_far_from_ban_twin_still_added() {
+    let osm = OsmSearchData {
+        // 3 km west of the BAN twin, in Chamalières' area.
+        roads: vec![road("Rue Blatin", west(P, 4400.0))],
+        ..OsmSearchData::default()
+    };
+    let (bytes, stats) = build_search(&border_ban(), &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    let blatin = named(&idx, EntryKind::Street, "Rue Blatin");
+    assert_eq!(blatin.len(), 2, "far road added");
+    assert_eq!(stats.osm_roads, 1);
+}
+
+#[test]
+fn border_address_joins_ban_street_in_other_commune() {
+    let osm = OsmSearchData {
+        addresses: vec![
+            // Nearest centre is Chamalières, no addr:city: joins Clermont's street.
+            address("14", "Rue Blatin", west(P, 1600.0)),
+            // 3 km from the BAN street: a new street in the nearest commune.
+            address("16", "Rue Blatin", west(P, 4400.0)),
+        ],
+        ..OsmSearchData::default()
+    };
+    let (bytes, stats) = build_search(&border_ban(), &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    let blatin = named(&idx, EntryKind::Street, "Rue Blatin");
+    assert_eq!(blatin.len(), 2, "BAN street plus the far one");
+    let ban = blatin
+        .iter()
+        .find(|(_, e)| commune_name(&idx, e) == "Clermont-Ferrand")
+        .expect("BAN street");
+    let keys: Vec<u16> = numbers(&idx, ban.0).iter().map(|n| n.number).collect();
+    assert_eq!(keys, vec![10, 14], "border address joined");
+    assert_eq!(stats.osm_address_streets, 1);
+}
+
+#[test]
+fn nom_ld_becomes_lieu_dit() {
+    let mut rows = vec![
+        clermont(1, "", "Route de Royat", north(P, 1000.0)),
+        clermont(2, "", "Route de Royat", north(P, 1010.0)),
+        clermont(5, "", "Chemin des Prés", north(P, 1100.0)),
+    ];
+    for r in &mut rows {
+        r.nom_ld = "Les Granges".into();
+    }
+    // nom_ld equal to nom_voie: nothing extra.
+    let mut same = clermont(3, "", "Le Bourg", north(P, 2000.0));
+    same.nom_ld = "LE BOURG".into();
+    rows.push(same);
+    let (bytes, stats) = build_search(&rows, &OsmSearchData::default());
+    let idx = SearchIndex::open(&bytes).expect("open");
+
+    let granges = named(&idx, EntryKind::Street, "Les Granges");
+    assert_eq!(granges.len(), 1, "one lieu-dit from nom_ld");
+    assert!(numbers(&idx, granges[0].0).is_empty(), "no numbers");
+    // Mean of the rows is ~1037 m north: the nearest row is the 1010 m one.
+    assert!(
+        close(granges[0].1.pos, north(P, 1010.0)),
+        "row nearest the mean"
+    );
+    assert_eq!(granges[0].1.context, "63000 Clermont-Ferrand");
+    assert_eq!(named(&idx, EntryKind::Street, "Le Bourg").len(), 1);
+    assert_eq!(named(&idx, EntryKind::Street, "Route de Royat").len(), 1);
+    assert_eq!(stats.nom_ld_streets, 1);
+    // Found by its name and commune.
+    let mut scratch = SearchScratch::new();
+    let r = search(&idx, "les granges clermont", P, &mut scratch, 8);
+    assert_eq!(r.first().map(|r| r.entry.name), Some("Les Granges"));
 }
