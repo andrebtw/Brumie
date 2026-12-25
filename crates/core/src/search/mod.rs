@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Offline search: shared text rules and the French category table.
+//! Offline search: text rules, the French category table, the search section
+//! format and the query engine ([`search`]).
 //!
 //! # Entry model
 //!
@@ -23,6 +24,7 @@
 mod category;
 mod format;
 mod fuzzy;
+mod query;
 mod text;
 #[cfg(feature = "write")]
 mod write;
@@ -32,7 +34,11 @@ pub use format::{
     DictIter, Entry, EntryKind, HouseNumber, HouseNumbers, Postings, PostingsIter, SearchError,
     SearchIndex, format_house, parse_suffix,
 };
-pub use fuzzy::{Tier, distance, prefix_distance};
+pub use fuzzy::{MAX_WORD_CANDIDATES, Tier, distance, prefix_distance};
+pub use query::{
+    MAX_POSTINGS_SCANNED, MAX_QUERY_BYTES, MAX_QUERY_WORDS, MAX_RESULTS, SearchResult,
+    SearchScratch, search,
+};
 pub use text::{MAX_TOKEN_BYTES, expand, fold_into, is_stop_word, tokenize};
 #[cfg(feature = "write")]
 pub use write::{BuildEntry, IndexBuilder};

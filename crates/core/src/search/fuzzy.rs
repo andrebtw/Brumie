@@ -167,7 +167,6 @@ fn key(c: &(Postings, Tier)) -> (Tier, core::cmp::Reverse<u32>) {
 /// `out[i]` is cleared first and ends with at most [`MAX_WORD_CANDIDATES`]
 /// entries, best tier first, then larger posting count. Words past
 /// `out.len()` are ignored. `Postings::count` is only a sort key.
-#[allow(dead_code)] // used by the query engine
 pub(crate) fn collect(index: &SearchIndex, words: &[WordQuery], out: &mut [Vec<(Postings, Tier)>]) {
     for o in out.iter_mut() {
         o.clear();

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![no_main]
 
-use brumie_core::search::SearchIndex;
+use brumie_core::geo::LonLat;
+use brumie_core::search::{MAX_RESULTS, SearchIndex, SearchScratch, search};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -37,4 +38,16 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = ix.block_start(0);
     let _ = ix.block_start(u32::MAX);
+
+    // Queries on the (possibly hostile) section never panic.
+    let mut scratch = SearchScratch::new();
+    let reference = LonLat {
+        lon: 3.08,
+        lat: 45.77,
+    };
+    let own = String::from_utf8_lossy(&data[..data.len().min(12)]);
+    for q in ["a", "rue de la", "12 jaude", &own] {
+        let results = search(&ix, q, reference, &mut scratch, MAX_RESULTS);
+        assert!(results.len() <= MAX_RESULTS);
+    }
 });

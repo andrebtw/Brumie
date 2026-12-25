@@ -424,15 +424,26 @@ impl<'a> SearchIndex<'a> {
 
     /// The entry ids of a posting list, ascending.
     pub fn postings(&self, p: Postings) -> PostingsIter<'a> {
-        let data = self.postings.get(p.offset as usize..).unwrap_or(&[]);
         PostingsIter {
-            data,
-            pos: 0,
+            data: self.postings,
+            cur: self.cursor(p),
+            entry_count: self.entry_count,
+        }
+    }
+
+    /// A lifetime-free read position at the start of `p`.
+    pub(crate) fn cursor(&self, p: Postings) -> PostingsCursor {
+        PostingsCursor {
+            pos: p.offset as usize,
             remaining: p.count,
             prev: 0,
             first: true,
-            entry_count: self.entry_count,
         }
+    }
+
+    /// The next posting at `c`, like [`PostingsIter::next`].
+    pub(crate) fn next_posting(&self, c: &mut PostingsCursor) -> Option<(u32, bool)> {
+        c.step(self.postings, self.entry_count)
     }
 }
 
@@ -540,10 +551,7 @@ impl DictIter<'_> {
 /// Iterator over a posting list: `(entry id, context flag)`.
 pub struct PostingsIter<'a> {
     data: &'a [u8],
-    pos: usize,
-    remaining: u32,
-    prev: u64,
-    first: bool,
+    cur: PostingsCursor,
     entry_count: u32,
 }
 
@@ -551,10 +559,29 @@ impl Iterator for PostingsIter<'_> {
     type Item = (u32, bool);
 
     fn next(&mut self) -> Option<(u32, bool)> {
+        self.cur.step(self.data, self.entry_count)
+    }
+}
+
+/// Read position in a posting list with no borrow of the section, so the
+/// query engine can keep its cursors in buffers reused across queries.
+/// `pos` is absolute in the postings table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PostingsCursor {
+    pos: usize,
+    remaining: u32,
+    prev: u64,
+    first: bool,
+}
+
+impl PostingsCursor {
+    /// Decodes the next posting of the postings table `data`; ends (for good)
+    /// at the first malformed varint, zero delta or out-of-range id.
+    fn step(&mut self, data: &[u8], entry_count: u32) -> Option<(u32, bool)> {
         if self.remaining == 0 {
             return None;
         }
-        let item = self.read();
+        let item = self.read(data, entry_count);
         self.remaining = if item.is_some() {
             self.remaining - 1
         } else {
@@ -562,17 +589,15 @@ impl Iterator for PostingsIter<'_> {
         };
         item
     }
-}
 
-impl PostingsIter<'_> {
-    fn read(&mut self) -> Option<(u32, bool)> {
-        let (v, p) = read_uvarint(self.data, self.pos)?;
+    fn read(&mut self, data: &[u8], entry_count: u32) -> Option<(u32, bool)> {
+        let (v, p) = read_uvarint(data, self.pos)?;
         let delta = v >> 1;
         if !self.first && delta == 0 {
             return None;
         }
         let id = self.prev + delta;
-        if id >= u64::from(self.entry_count) {
+        if id >= u64::from(entry_count) {
             return None;
         }
         self.pos = p;
