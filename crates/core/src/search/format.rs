@@ -522,6 +522,14 @@ impl DictIter<'_> {
         let suffix = self.data.get(s..s.checked_add(slen)?)?;
         let (offset, p) = read_u32_varint(self.data, s + slen)?;
         let (count, p) = read_u32_varint(self.data, p)?;
+        // The new token is buf[..shared] ++ suffix. Its first `shared` bytes
+        // equal the previous token's, so it is strictly greater than the
+        // previous token exactly when the suffix is greater than the previous
+        // token's tail. (At a block start `buf` holds the last token of the
+        // previous block.)
+        if suffix <= &self.buf[shared..self.len] {
+            return None;
+        }
         self.buf[shared..total].copy_from_slice(suffix);
         self.len = total;
         self.pos = p;
@@ -669,25 +677,60 @@ mod tests {
         let bytes = sample();
         let ix = SearchIndex::open(&bytes).unwrap();
         assert_eq!(ix.entry_count(), 4);
-        let e0 = ix.entry(0).unwrap();
-        assert_eq!(e0.kind, EntryKind::Commune);
-        assert_eq!(e0.name, "Clermont-Ferrand");
-        assert_eq!(e0.context, "63000 Puy-de-Dôme");
-        assert_eq!(e0.commune, None);
-        let e1 = ix.entry(1).unwrap();
-        assert_eq!(e1.kind, EntryKind::Street);
-        assert_eq!((e1.name, e1.commune), ("Rue Jaude", Some(0)));
-        assert!(near(e1.pos, ll(3.0800, 45.7790)));
-        let e2 = ix.entry(2).unwrap();
-        assert_eq!(e2.kind, EntryKind::Locality);
-        let e3 = ix.entry(3).unwrap();
-        assert_eq!((e3.kind, e3.name), (EntryKind::Place, ""));
-        assert_ne!(e3.category, 0);
+        let bakery = crate::search::CATEGORIES
+            .iter()
+            .find(|c| c.words.contains(&"boulangerie"))
+            .unwrap()
+            .id;
+        let expect = [
+            (
+                EntryKind::Commune,
+                0,
+                None,
+                ll(3.0870, 45.7772),
+                "Clermont-Ferrand",
+                "63000 Puy-de-Dôme",
+            ),
+            (
+                EntryKind::Street,
+                0,
+                Some(0),
+                ll(3.0800, 45.7790),
+                "Rue Jaude",
+                "63000 Clermont-Ferrand",
+            ),
+            (
+                EntryKind::Locality,
+                0,
+                Some(0),
+                ll(3.0870, 45.7772),
+                "Montferrand",
+                "Clermont-Ferrand",
+            ),
+            (
+                EntryKind::Place,
+                bakery,
+                Some(0),
+                ll(3.0870, 45.7772),
+                "",
+                "Boulangerie, Clermont-Ferrand",
+            ),
+        ];
+        for (i, (kind, cat, commune, pos, name, ctx)) in expect.into_iter().enumerate() {
+            let e = ix.entry(i as u32).unwrap();
+            assert_eq!(e.kind, kind, "entry {i}");
+            assert_eq!(e.category, cat, "entry {i}");
+            assert_eq!(e.commune, commune, "entry {i}");
+            assert!(near(e.pos, pos), "entry {i} position");
+            assert_eq!(e.name, name, "entry {i}");
+            assert_eq!(e.context, ctx, "entry {i}");
+        }
         assert!(ix.entry(4).is_none());
 
         let nums: Vec<_> = ix.house_numbers(1).collect();
         let key: Vec<_> = nums.iter().map(|n| (n.number, n.suffix)).collect();
         assert_eq!(key, vec![(1, 0), (3, 1), (5, 35)]);
+        assert!(near(nums[0].pos, ll(3.0801, 45.7791)));
         assert!(near(nums[1].pos, ll(3.0802, 45.7792)));
         assert!(near(nums[2].pos, ll(3.0803, 45.7793)));
         assert_eq!(ix.house_numbers(0).count(), 0);
@@ -723,6 +766,20 @@ mod tests {
         assert_eq!(ix.block_count(), ix.token_count().div_ceil(16));
         assert_eq!(ix.block_start(0), Some(0));
         assert_eq!(ix.block_start(ix.block_count()), None);
+    }
+
+    #[test]
+    fn unsorted_dictionary_ends_iteration() {
+        let mut bytes = sample();
+        let dict_off = u32_at(&bytes, 24).unwrap() as usize;
+        let dict_len = u32_at(&bytes, 28).unwrap() as usize;
+        // The first token is "63000" (shared 0, length 5): make it sort last.
+        let at = dict_off + 2;
+        assert_eq!(&bytes[at..at + 5], b"63000");
+        bytes[at..at + 5].copy_from_slice(b"zzzzz");
+        assert!(dict_off + dict_len <= bytes.len());
+        let ix = SearchIndex::open(&bytes).unwrap();
+        assert_eq!(dict_all(&ix).len(), 1);
     }
 
     #[test]

@@ -17,8 +17,12 @@ fuzz_target!(|data: &[u8]| {
     let mut dict = ix.dict();
     let mut lists = 0;
     let mut seen = 0u32;
+    let mut prev: Vec<u8> = Vec::new();
     while let Some((token, postings)) = dict.next() {
         assert!(!token.is_empty() && token.len() <= 48);
+        assert!(seen == 0 || prev.as_slice() < token);
+        prev.clear();
+        prev.extend_from_slice(token);
         seen += 1;
         assert!(seen <= ix.token_count());
         if lists < 64 {
