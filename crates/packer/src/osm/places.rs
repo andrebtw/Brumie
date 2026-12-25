@@ -57,7 +57,8 @@ pub struct OsmSearchData {
 #[derive(Default)]
 struct Fields<'a> {
     name: Option<&'a str>,
-    /// Index into `CATEGORIES` of the first category the tags match.
+    /// Index into `CATEGORIES` of the first category the tags match (its
+    /// `osm` tag, and its `also` tag when it has one).
     category: Option<usize>,
     place: Option<&'a str>,
     housenumber: Option<&'a str>,
@@ -85,6 +86,9 @@ const AREA_SAMPLES: usize = 16;
 const ROAD_SAMPLES: usize = 16;
 
 fn scan<'a>(it: impl Iterator<Item = (&'a str, &'a str)>) -> Fields<'a> {
+    // One bit per category: its `osm` tag seen, its `also` tag seen.
+    const _: () = assert!(CATEGORIES.len() <= 64);
+    let (mut main, mut also) = (0u64, 0u64);
     let mut f = Fields::default();
     for (k, v) in it {
         match k {
@@ -96,10 +100,17 @@ fn scan<'a>(it: impl Iterator<Item = (&'a str, &'a str)>) -> Fields<'a> {
             "addr:postcode" => f.postcode = Some(v),
             _ => {}
         }
-        if let Some(i) = CATEGORIES.iter().position(|c| c.osm.contains(&(k, v))) {
-            f.category = Some(f.category.map_or(i, |old| old.min(i)));
+        for (i, c) in CATEGORIES.iter().enumerate() {
+            if c.osm.contains(&(k, v)) {
+                main |= 1 << i;
+            }
+            if c.also == Some((k, v)) {
+                also |= 1 << i;
+            }
         }
     }
+    f.category = (0..CATEGORIES.len())
+        .find(|&i| main & (1 << i) != 0 && (CATEGORIES[i].also.is_none() || also & (1 << i) != 0));
     f
 }
 
@@ -422,6 +433,37 @@ mod tests {
         assert_eq!(c, cat("amenity", "fuel"));
         assert!(poi_of(&fields(&[("name", "X")])).is_none());
         assert!(poi_of(&fields(&[("shop", "nonexistent"), ("name", "X")])).is_none());
+    }
+
+    #[test]
+    fn tourist_office_needs_both_tags() {
+        let office = cat("tourism", "information");
+        let named = |extra: &[(&'static str, &'static str)]| {
+            let mut tags = vec![("tourism", "information"), ("name", "Office")];
+            tags.extend_from_slice(extra);
+            poi_of(&fields(&tags)).map(|p| p.1)
+        };
+        assert_eq!(named(&[("information", "office")]), Some(office));
+        assert_eq!(named(&[]), None, "no information tag");
+        for v in ["board", "guidepost", "map"] {
+            assert_eq!(named(&[("information", v)]), None, "{v}");
+        }
+        // Tag order does not matter.
+        let first = poi_of(&fields(&[
+            ("information", "office"),
+            ("name", "Office"),
+            ("tourism", "information"),
+        ]));
+        assert_eq!(first.map(|p| p.1), Some(office));
+        // A board that is also something else keeps that category.
+        let bakery = cat("shop", "bakery");
+        let other = poi_of(&fields(&[
+            ("tourism", "information"),
+            ("information", "board"),
+            ("shop", "bakery"),
+            ("name", "X"),
+        ]));
+        assert_eq!(other.map(|p| p.1), Some(bakery));
     }
 
     #[test]

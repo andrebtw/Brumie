@@ -13,8 +13,12 @@ pub struct Category {
     pub label: &'static str,
     /// Search words, in `tokenize` normal form (one token each).
     pub words: &'static [&'static str],
-    /// OSM `(key, value)` tags that map to this category.
+    /// OSM `(key, value)` tags that map to this category (any one of them).
     pub osm: &'static [(&'static str, &'static str)],
+    /// A second `(key, value)` tag the object must also carry, if any
+    /// (`information=office` for `tourism=information`: boards and
+    /// guideposts are not tourist offices).
+    pub also: Option<(&'static str, &'static str)>,
     /// True when a place of this category is indexed even without a name.
     pub findable_unnamed: bool,
 }
@@ -26,6 +30,17 @@ macro_rules! cat {
             label: $label,
             words: &[$($w),+],
             osm: &[$(($k, $v)),+],
+            also: None,
+            findable_unnamed: $unnamed,
+        }
+    };
+    ($id:expr, $label:expr, [$($w:expr),+], [$(($k:expr, $v:expr)),+], also ($ak:expr, $av:expr), $unnamed:expr) => {
+        Category {
+            id: $id,
+            label: $label,
+            words: &[$($w),+],
+            osm: &[$(($k, $v)),+],
+            also: Some(($ak, $av)),
             findable_unnamed: $unnamed,
         }
     };
@@ -268,6 +283,7 @@ pub const CATEGORIES: &[Category] = &[
         "Office de tourisme",
         ["tourisme", "information"],
         [("tourism", "information")],
+        also("information", "office"),
         false
     ),
     cat!(42, "Parc", ["parc", "jardin"], [("leisure", "park")], false),
@@ -281,8 +297,15 @@ pub const CATEGORIES: &[Category] = &[
     ),
     cat!(
         45,
-        "Église",
-        ["eglise"],
+        "Lieu de culte",
+        [
+            "eglise",
+            "culte",
+            "mosquee",
+            "synagogue",
+            "temple",
+            "chapelle"
+        ],
         [("amenity", "place_of_worship")],
         false
     ),
@@ -334,6 +357,43 @@ mod tests {
             .map(|c| c.id)
             .collect();
         assert_eq!(ids, [6, 7, 8, 23, 29, 30]);
+    }
+
+    fn of(key: &str, value: &str) -> &'static Category {
+        CATEGORIES
+            .iter()
+            .find(|c| c.osm.contains(&(key, value)))
+            .unwrap()
+    }
+
+    #[test]
+    fn place_of_worship_is_any_faith() {
+        let c = of("amenity", "place_of_worship");
+        assert_eq!(c.id, 45, "id kept");
+        assert_eq!(c.label, "Lieu de culte");
+        for w in [
+            "eglise",
+            "culte",
+            "mosquee",
+            "synagogue",
+            "temple",
+            "chapelle",
+        ] {
+            assert!(c.words.contains(&w), "{w}");
+        }
+    }
+
+    #[test]
+    fn tourist_office_needs_information_office() {
+        let c = of("tourism", "information");
+        assert_eq!(c.id, 41, "id kept");
+        assert_eq!(c.also, Some(("information", "office")));
+        let others: Vec<u16> = CATEGORIES
+            .iter()
+            .filter(|c| c.also.is_some())
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(others, [41], "only the tourist office needs a second tag");
     }
 
     #[test]
