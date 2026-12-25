@@ -9,17 +9,18 @@
 //! Only the part of the route from 30 m behind the last match to
 //! `300 m + 2 × speed × seconds since the last match` ahead of it (at most
 //! 5 km ahead; an unknown speed counts as 30 m/s) is searched. The first fix
-//! searches the whole route. Within it, the match is the nearest point, a
+//! searches the first 5 km of the route. Within it, the match is the nearest point, a
 //! segment pointing more than 90 degrees away from a known heading (speed at
 //! least [`HEADING_MIN_SPEED_MPS`]) counting 30 m farther.
 //!
-//! A fix is **held** (state unchanged) when its position or accuracy is not
-//! finite, its accuracy is negative or over [`HOLD_ACCURACY_M`], or its time
+//! A fix is **held** (state unchanged) when its position is not finite or
+//! out of range, its accuracy is not finite, its accuracy is negative or over [`HOLD_ACCURACY_M`], or its time
 //! is earlier than the last fix's.
 //!
 //! # Arrival
 //!
-//! Arrival is terminal: within [`ARRIVE_M`] of the end, or matched at the
+//! Arrival is terminal: within [`ARRIVE_M`] of the end with the fix within
+//! `max(`[`OFF_ROUTE_MIN_M`]`, accuracy)` of the route, or matched at the
 //! very end with the fix within [`ARRIVE_PAST_M`] of the end point.
 use core::fmt;
 
@@ -38,6 +39,9 @@ pub const HEADING_MIN_SPEED_MPS: f32 = 2.78;
 pub const ARRIVE_M: f64 = 30.0;
 /// Arrived when matched at the end and this close to the end point.
 pub const ARRIVE_PAST_M: f64 = 100.0;
+/// A fix farther than this (or than its accuracy, when larger) from the
+/// route is away from it.
+pub const OFF_ROUTE_MIN_M: f64 = 40.0;
 
 /// How far behind the last match the window starts.
 const WINDOW_BACK_M: f64 = 30.0;
@@ -191,7 +195,7 @@ impl NavSession {
         let heading = (fix.speed_mps >= HEADING_MIN_SPEED_MPS && fix.bearing_deg.is_finite())
             .then_some(fix.bearing_deg);
         let (from_m, to_m) = match self.state.matched {
-            None => (0.0, self.line.length_m()),
+            None => (0.0, WINDOW_MAX_AHEAD_M),
             Some(m) => {
                 let dt_s = fix.time_ms.saturating_sub(self.last_match_ms) as f64 / 1000.0;
                 let ahead = (WINDOW_AHEAD_M + 2.0 * speed * dt_s).min(WINDOW_MAX_AHEAD_M);
@@ -209,7 +213,9 @@ impl NavSession {
         });
         self.set_progress(p.along_m, p.segment);
         let at_end = p.along_m >= self.line.length_m();
-        if self.state.remaining_m <= ARRIVE_M || (at_end && p.distance_m <= ARRIVE_PAST_M) {
+        let near = p.distance_m <= OFF_ROUTE_MIN_M.max(f64::from(fix.accuracy_m));
+        if (near && self.state.remaining_m <= ARRIVE_M) || (at_end && p.distance_m <= ARRIVE_PAST_M)
+        {
             self.state.status = NavStatus::Arrived;
         }
         self.state
@@ -267,7 +273,8 @@ impl NavSession {
 /// time before the last fix's.
 fn held(fix: &Fix, last_fix_ms: Option<u64>) -> bool {
     let a = fix.accuracy_m;
-    !(fix.pos.lon.is_finite() && fix.pos.lat.is_finite())
+    // `abs` of NaN is NaN, which fails both comparisons.
+    !(fix.pos.lon.abs() <= 180.0 && fix.pos.lat.abs() <= 90.0)
         || !a.is_finite()
         || a < 0.0
         || a > HOLD_ACCURACY_M
@@ -485,6 +492,22 @@ mod tests {
     }
 
     #[test]
+    fn far_fixes_near_the_end_do_not_arrive() {
+        let mut s = l_session();
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0, 1200.0, 1400.0], 14.0);
+        // 300 m to the side of the last 30 m, then of the end itself.
+        for (i, along) in [1480.0, 1490.0, 1500.0].into_iter().enumerate() {
+            let t = 1400.0 / 14.0 + 10.0 * (i as f64 + 1.0);
+            let f = fix_on(s.route(), along, 300.0, 14.0, None, t);
+            let st = s.update(&f);
+            assert_eq!(st.status, NavStatus::OnRoute, "300 m off at {along} m");
+        }
+        // Back on the route at the end: arrives.
+        let f = fix_on(s.route(), 1490.0, 3.0, 14.0, None, 200.0);
+        assert_eq!(s.update(&f).status, NavStatus::Arrived);
+    }
+
+    #[test]
     fn arrives_when_driving_past() {
         let mut s = l_session();
         let alongs = [0.0, 300.0, 600.0, 900.0, 1200.0, 1455.0];
@@ -517,20 +540,22 @@ mod tests {
         assert!((along_of(&st) - 900.0).abs() < 5.0, "{}", along_of(&st));
     }
 
-    /// A street along y = 0 from x = -1000 to x = 500, ending in a square
-    /// block loop E (500, 0), (500, 100), (600, 100), (600, 0).
-    fn out_and_back() -> Route {
+    /// A street along y = 0 from x = -1000 to x = `end` (whole hundreds of
+    /// metres), ending in a square block loop E (end, 0), (end, 100),
+    /// (end + 100, 100), (end + 100, 0).
+    fn out_and_back(end: i32) -> Route {
         let mut t = TestGraph::new();
-        let s: Vec<usize> = (-10..=5)
+        let s: Vec<usize> = (-10..=end / 100)
             .map(|i| t.node_at(at(100.0 * f64::from(i), 0.0)))
             .collect();
         for w in s.windows(2) {
             t.way(w[0], w[1]);
         }
-        let e = s[15];
-        let l1 = t.node_at(at(500.0, 100.0));
-        let l2 = t.node_at(at(600.0, 100.0));
-        let l3 = t.node_at(at(600.0, 0.0));
+        let e = *s.last().unwrap();
+        let x = f64::from(end);
+        let l1 = t.node_at(at(x, 100.0));
+        let l2 = t.node_at(at(x + 100.0, 100.0));
+        let l3 = t.node_at(at(x + 100.0, 0.0));
         t.way(e, l1);
         t.way(l1, l2);
         t.way(l2, l3);
@@ -564,7 +589,7 @@ mod tests {
 
     #[test]
     fn out_and_back_keeps_progress() {
-        let r = out_and_back();
+        let r = out_and_back(500);
         // 500 m east, 400 m round the block, 1300 m west.
         assert!((r.length_m - 2200.0).abs() < 5.0, "length {}", r.length_m);
         // With headings, and without (the window alone keeps progress).
@@ -594,6 +619,23 @@ mod tests {
     }
 
     #[test]
+    fn first_fix_matches_near_the_start() {
+        // 3 km east, round the block, back west past the start: the way back
+        // passes the start at along 6400.
+        let r = out_and_back(3000);
+        assert!((r.length_m - 7200.0).abs() < 5.0, "length {}", r.length_m);
+        let mut s = NavSession::new(r, trip(at(-800.0, 0.0)));
+        // Standing 5 m behind the start, on the road: the later pass is
+        // nearer (0 m against 5 m) but 6.4 km along.
+        let mut f = fix_on(s.route(), 0.0, 0.0, 0.0, None, 0.0);
+        f.pos = at(-5.0, 0.0);
+        f.bearing_deg = f32::NAN;
+        let st = s.update(&f);
+        assert!(along_of(&st) < 5.0, "along {}", along_of(&st));
+        assert_eq!(st.status, NavStatus::OnRoute);
+    }
+
+    #[test]
     fn bad_fixes_are_ignored() {
         let mut s = l_session();
         let s0 = drive(&mut s, &[0.0, 100.0, 200.0], 14.0);
@@ -619,6 +661,19 @@ mod tests {
         bad.push(f);
         let mut f = good;
         f.time_ms = 1000; // before the fix at 200 m (14.3 s)
+        bad.push(f);
+        // Finite but out of range.
+        let mut f = good;
+        f.pos.lat = 1e304;
+        bad.push(f);
+        let mut f = good;
+        f.pos.lon = 1e304;
+        bad.push(f);
+        let mut f = good;
+        f.pos.lat = 90.5;
+        bad.push(f);
+        let mut f = good;
+        f.pos.lon = -180.5;
         bad.push(f);
         for (i, f) in bad.iter().enumerate() {
             let st = s.update(f);

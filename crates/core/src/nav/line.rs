@@ -104,7 +104,8 @@ impl RouteLine {
     /// `to_m` metres: least distance, plus [`WRONG_WAY_PENALTY_M`] for a
     /// segment pointing more than 90 degrees from `heading_deg` when it is
     /// known. Ties (within 1 cm) go to the earlier segment. `None` for an
-    /// empty line or a window that is empty or not a number.
+    /// empty line, a window that is empty or not a number, or a position so
+    /// far out that no distance is finite.
     pub(crate) fn project(
         &self,
         p: LonLat,
@@ -171,6 +172,9 @@ impl RouteLine {
             let wrong_way =
                 heading_deg.is_some_and(|h| angle_between(h, bearing_deg) > WRONG_WAY_DEG);
             let score = distance_m + if wrong_way { WRONG_WAY_PENALTY_M } else { 0.0 };
+            if !score.is_finite() {
+                continue;
+            }
             if best.as_ref().is_some_and(|(s, _)| *s <= score + TIE_M) {
                 continue;
             }
@@ -242,6 +246,19 @@ mod tests {
         let p = l.project(at(1000.0, -525.0), 0.0, 5000.0, None).unwrap();
         assert!(p.along_m == l.length_m() && (p.distance_m - 25.0).abs() < 0.5);
         assert!(l.project(at(0.0, 0.0), f64::NAN, 10.0, None).is_none());
+        // Finite but out of range: distances overflow, no match.
+        for far in [
+            LonLat {
+                lon: 2.1,
+                lat: 1e304,
+            },
+            LonLat {
+                lon: 1e304,
+                lat: 48.1,
+            },
+        ] {
+            assert!(l.project(far, 0.0, 2000.0, None).is_none());
+        }
         assert!(l.project(at(0.0, 0.0), 10.0, 5.0, None).is_none());
         assert!(
             RouteLine::new(&[])
