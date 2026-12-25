@@ -18,6 +18,7 @@ const ABBREVIATIONS: &[(&str, &str)] = &[
     ("bld", "boulevard"),
     ("bvd", "boulevard"),
     ("pl", "place"),
+    ("r", "rue"),
     ("rte", "route"),
     ("ch", "chemin"),
     ("chem", "chemin"),
@@ -173,6 +174,11 @@ mod tests {
     fn expands_abbreviations() {
         assert_eq!(toks("Av. St-Jean"), vec!["avenue", "saint", "jean"]);
         assert_eq!(toks("bd"), vec!["boulevard"]);
+        assert_eq!(
+            toks("12 r de la Paix"),
+            vec!["12", "rue", "de", "la", "paix"]
+        );
+        assert_eq!(toks("12r"), vec!["12r"]);
         assert_eq!(expand("avenue"), None);
     }
 

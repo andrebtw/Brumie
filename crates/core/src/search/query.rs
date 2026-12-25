@@ -15,6 +15,12 @@
 //!    * the **house reading**, when the first word (else the last) is a house
 //!      number (`12`, `12bis`, `12 b`) and other words remain: those other
 //!      words, streets only, with the number looked up in the street's table.
+//!      A number that is the last word is still being typed (it may be the
+//!      start of `1945` in a street name): the house reading then pays the
+//!      prefix tier, so on a tie the name reading wins. A separate letter
+//!      after the number (`12 b`) may be the start of the street type
+//!      (`12 r de la paix`): when the street lacks `12 B` but has `12`, `12`
+//!      is found.
 //!
 //!    Each required word is a merged ascending stream over its candidates'
 //!    posting lists (a heap of cursors); the streams are leapfrog-intersected.
@@ -22,9 +28,11 @@
 //! 4. Each match is scored: per required word, the best of its candidates
 //!    containing the entry, `tier * 10 + 15` if that token is a context
 //!    token. Lower is better. Order: score, then entry kind (commune, then
-//!    street or locality, then place; places first when a query word is a
-//!    category word), then distance to the reference. An entry found by both
-//!    readings keeps the name reading unless the house reading scores lower.
+//!    street or locality, then place; a place whose own category words hold
+//!    a query word comes first, and when a query word is a category word,
+//!    other places rank with streets), then distance to the reference. An
+//!    entry found by both readings keeps the name reading unless the house
+//!    reading scores lower.
 //!
 //! # Memory
 //!
@@ -243,16 +251,25 @@ fn run<'a>(
     let ctx = Ctx {
         index,
         cands,
+        toks,
         reference,
         cos_lat: libm::cos(reference.lat.to_radians()),
         category,
         k,
     };
     let (order, m) = required(toks, cands, n, n);
-    ctx.reading(scan, &order[..m], None);
-    if let Some((start, end, house)) = house_span(toks) {
-        let (order, m) = required(toks, cands, start, end);
-        ctx.reading(scan, &order[..m], Some(house));
+    ctx.reading(scan, &order[..m], None, 0);
+    let mut loose = false;
+    if let Some(span) = house_span(toks) {
+        loose = span.loose;
+        let (order, m) = required(toks, cands, span.start, span.end);
+        // A number still being typed may be the start of a name word.
+        let penalty = if typing && span.end == n {
+            u32::from(TIER_WEIGHT)
+        } else {
+            0
+        };
+        ctx.reading(scan, &order[..m], Some(span.house), penalty);
     }
 
     scan.top.sort_unstable_by_key(Hit::key);
@@ -261,15 +278,18 @@ fn run<'a>(
         let Some(entry) = index.entry(h.id) else {
             continue;
         };
-        let (pos, number_found) = match h.house {
-            Some(house) => locate(index, h.id, entry.pos, house),
-            None => (entry.pos, true),
+        let (pos, number_found, house) = match h.house {
+            Some(house) => {
+                let (pos, found, house) = locate(index, h.id, entry.pos, house, loose);
+                (pos, found, Some(house))
+            }
+            None => (entry.pos, true, None),
         };
         out.push(SearchResult {
             id: h.id,
             entry,
             pos,
-            house: h.house,
+            house,
             number_found,
             score: h.score,
         });
@@ -346,47 +366,88 @@ fn suffix_word(t: &str) -> Option<u8> {
     super::parse_suffix(t)
 }
 
-/// The words taken as a house number, as `(start, end, (number, suffix))`:
-/// the first word if it qualifies, else the last, and never every word.
-/// Digits followed by a separate suffix word (`12 b`) are merged.
-fn house_span(toks: &[String]) -> Option<(usize, usize, (u16, u8))> {
+/// The words taken as a house number.
+struct HouseSpan {
+    start: usize,
+    end: usize,
+    /// `(number, suffix code)`.
+    house: (u16, u8),
+    /// A separate one-letter word was merged as the suffix (`12 b`): it may
+    /// be the start of a street word instead (`12 r de la paix`).
+    loose: bool,
+}
+
+/// The words taken as a house number: the first word if it qualifies, else
+/// the last, and never every word. Digits followed by a separate suffix word
+/// (`12 b`) are merged.
+fn house_span(toks: &[String]) -> Option<HouseSpan> {
     let n = toks.len();
     if n < 2 {
         return None;
     }
+    let merged = |start: usize, num: u16, word: &str| {
+        let s = suffix_word(word)?;
+        Some(HouseSpan {
+            start,
+            end: start + 2,
+            house: (num, s),
+            loose: word.len() == 1,
+        })
+    };
+    let single = |i: usize, num: u16, suf: u8| HouseSpan {
+        start: i,
+        end: i + 1,
+        house: (num, suf),
+        loose: false,
+    };
     if let Some((num, suf, digits_only)) = house_token(&toks[0]) {
         if digits_only
             && n > 2
-            && let Some(s) = suffix_word(&toks[1])
+            && let Some(span) = merged(0, num, &toks[1])
         {
-            return Some((0, 2, (num, s)));
+            return Some(span);
         }
-        return Some((0, 1, (num, suf)));
+        return Some(single(0, num, suf));
     }
     if n > 2
         && let Some((num, _, true)) = house_token(&toks[n - 2])
-        && let Some(s) = suffix_word(&toks[n - 1])
+        && let Some(span) = merged(n - 2, num, &toks[n - 1])
     {
-        return Some((n - 2, n, (num, s)));
+        return Some(span);
     }
     let (num, suf, _) = house_token(&toks[n - 1])?;
-    Some((n - 1, n, (num, suf)))
+    Some(single(n - 1, num, suf))
 }
 
-/// The position of `house` on street `id` and whether it exists; else the
-/// nearest number (by numeric distance), else the street's position.
-fn locate(index: &SearchIndex, id: u32, street: LonLat, house: (u16, u8)) -> (LonLat, bool) {
+/// The position of `house` on street `id`, whether it exists and the house
+/// returned. When `loose` and the lettered number is missing, the plain
+/// number is found instead. Else the nearest number (by numeric distance),
+/// else the street's position.
+fn locate(
+    index: &SearchIndex,
+    id: u32,
+    street: LonLat,
+    house: (u16, u8),
+    loose: bool,
+) -> (LonLat, bool, (u16, u8)) {
     let mut best: Option<(u16, LonLat)> = None;
+    let mut plain: Option<LonLat> = None;
     for h in index.house_numbers(id) {
         if (h.number, h.suffix) == house {
-            return (h.pos, true);
+            return (h.pos, true, house);
+        }
+        if loose && plain.is_none() && (h.number, h.suffix) == (house.0, 0) {
+            plain = Some(h.pos);
         }
         let d = h.number.abs_diff(house.0);
         if best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, h.pos));
         }
     }
-    (best.map_or(street, |(_, p)| p), false)
+    if let Some(p) = plain {
+        return (p, true, (house.0, 0));
+    }
+    (best.map_or(street, |(_, p)| p), false, house)
 }
 
 /// Equirectangular distance in metres; `cos_lat` is the cosine of `a`'s latitude.
@@ -487,25 +548,36 @@ fn take(
 struct Ctx<'c, 'a> {
     index: &'c SearchIndex<'a>,
     cands: &'c [Vec<(Postings, Tier)>],
+    /// The query words, in normal form.
+    toks: &'c [String],
     reference: LonLat,
     cos_lat: f64,
+    /// True when a query word is a category word.
     category: bool,
     k: usize,
 }
 
 impl Ctx<'_, '_> {
-    fn rank(&self, kind: EntryKind) -> u8 {
-        match kind {
+    /// Kind order of an entry: commune, then street or locality, then place.
+    /// A place whose own category words hold a query word ranks first; with
+    /// a category word in the query, other places rank with streets.
+    fn rank(&self, e: &Entry) -> u8 {
+        match e.kind {
             EntryKind::Commune => 0,
             EntryKind::Street | EntryKind::Locality => 1,
-            EntryKind::Place if self.category => 0,
-            EntryKind::Place => 2,
+            EntryKind::Place if !self.category => 2,
+            EntryKind::Place => {
+                let own = super::category(e.category)
+                    .is_some_and(|c| self.toks.iter().any(|t| c.words.contains(&t.as_str())));
+                if own { 0 } else { 1 }
+            }
         }
     }
 
     /// Intersects the streams of the `order` words and offers each match to
-    /// the top list. A `house` reading keeps streets only.
-    fn reading(&self, scan: &mut Scan, order: &[usize], house: Option<(u16, u8)>) {
+    /// the top list, its score raised by `penalty`. A `house` reading keeps
+    /// streets only.
+    fn reading(&self, scan: &mut Scan, order: &[usize], house: Option<(u16, u8)>, penalty: u32) {
         let Scan {
             slots,
             heaps,
@@ -556,7 +628,7 @@ impl Ctx<'_, '_> {
                 }
                 i = (i + 1) % m;
             }
-            let mut score = 0;
+            let mut score = penalty;
             for &w in order {
                 score += take(self.index, &mut heaps[w], slots, target, budget);
             }
@@ -575,7 +647,7 @@ impl Ctx<'_, '_> {
         let hit = Hit {
             id,
             score,
-            rank: self.rank(e.kind),
+            rank: self.rank(&e),
             dist: distance_cos(self.reference, e.pos, self.cos_lat) as u32,
             house,
         };
@@ -621,6 +693,13 @@ mod tests {
     const DUPONT: u32 = 10;
     const FOURNIL: u32 = 11;
     const PHARMACY: u32 = 12;
+    /// Filler 7, "Avenue de Royat".
+    const ROYAT: u32 = 20;
+    // After the 17 fillers (ids 13..=29).
+    const BUS_GARE: u32 = 30;
+    const STATION: u32 = 31;
+    const CAFE_MAIRIE: u32 = 32;
+    const TOWNHALL: u32 = 33;
 
     const CENTER: LonLat = ll(3.0830, 45.7775);
     const JAURES_CF_POS: LonLat = ll(3.0950, 45.7850);
@@ -788,6 +867,24 @@ mod tests {
             let d = i as f64 * 0.001;
             street(&mut b, name, *c, ll(3.075 + d, 45.770 + d));
         }
+        // A bus stop and a café whose names hold a category word, nearer the
+        // centre than the station and the town hall they are named after.
+        assert_eq!(
+            place(&mut b, "Gare Routière", 38, ll(3.0835, 45.7775)),
+            BUS_GARE
+        );
+        assert_eq!(
+            place(&mut b, "Clermont-Ferrand", 37, ll(3.1000, 45.7790)),
+            STATION
+        );
+        assert_eq!(
+            place(&mut b, "Café de la Mairie", 4, ll(3.0832, 45.7776)),
+            CAFE_MAIRIE
+        );
+        assert_eq!(
+            place(&mut b, "Hôtel de Ville", 31, ll(3.0900, 45.7800)),
+            TOWNHALL
+        );
         b.finish()
     }
 
@@ -893,9 +990,56 @@ mod tests {
         let (id, house, found, pos) = first(&b, "rue blatin 2", CENTER).unwrap();
         assert_eq!((id, house, found), (BLATIN, Some((2, 0)), true), "2");
         assert!(near(pos, BLATIN_2), "2 position");
-        let (id, house, found, pos) = first(&b, "10 b rue blatin", CENTER).unwrap();
-        assert_eq!((id, house, found), (BLATIN, Some((10, 11)), false), "10 B");
-        assert!(near(pos, BLATIN_10), "10 B falls back to 10");
+        // A joined letter is strict: 10B is missing, the nearest number is 10.
+        let (id, house, found, pos) = first(&b, "10b rue blatin", CENTER).unwrap();
+        assert_eq!((id, house, found), (BLATIN, Some((10, 11)), false), "10B");
+        assert!(near(pos, BLATIN_10), "10B falls back to 10");
+    }
+
+    #[test]
+    fn separate_letter_after_number() {
+        let b = fixture();
+        // A separate letter may be the start of the street type ("12 r de la
+        // paix"): when the lettered number is missing, the plain one is found.
+        for q in ["10 b rue blatin", "10 r blatin", "10 a rue blatin"] {
+            let (id, house, found, pos) = first(&b, q, CENTER).unwrap();
+            assert_eq!((id, house, found), (BLATIN, Some((10, 0)), true), "{q}");
+            assert!(near(pos, BLATIN_10), "{q} position");
+        }
+        // The lettered number still wins when it exists.
+        let (id, house, found, pos) = first(&b, "10 bis rue blatin", CENTER).unwrap();
+        assert_eq!((id, house, found), (BLATIN, Some((10, 1)), true), "10 bis");
+        assert!(near(pos, BLATIN_10_BIS), "10 bis position");
+        // Missing both ways: not found, nearest number.
+        let (id, house, found, _) = first(&b, "999 b rue blatin", CENTER).unwrap();
+        assert_eq!(
+            (id, house, found),
+            (BLATIN, Some((999, 11)), false),
+            "999 b"
+        );
+    }
+
+    #[test]
+    fn r_is_rue() {
+        let b = fixture();
+        let (id, house, found, pos) = first(&b, "2 r blatin", CENTER).unwrap();
+        assert_eq!(
+            (id, house, found),
+            (BLATIN, Some((2, 0)), true),
+            "2 r blatin"
+        );
+        assert!(near(pos, BLATIN_2), "2 r blatin position");
+        assert_eq!(
+            ids(&b, "r blatin", CENTER).first(),
+            Some(&BLATIN),
+            "r blatin"
+        );
+        // A typed last "r" is still a prefix too.
+        assert_eq!(
+            ids(&b, "avenue de r", CENTER).first(),
+            Some(&ROYAT),
+            "avenue de r: Avenue de Royat"
+        );
     }
 
     #[test]
@@ -922,6 +1066,38 @@ mod tests {
         assert_eq!((id, house, found), (MAI, None, true), "8 mai 1945");
         let (id, house, found, _) = first(&b, "rue du 8 mai 1945", CENTER).unwrap();
         assert_eq!((id, house, found), (MAI, None, true), "rue du 8 mai 1945");
+    }
+
+    #[test]
+    fn number_in_street_name_while_typing() {
+        let b = fixture();
+        // The last number is still being typed: the street name wins over
+        // house number 1, 19 or 194.
+        for q in [
+            "rue du 8 mai 1",
+            "rue du 8 mai 19",
+            "rue du 8 mai 194",
+            "8 mai 19",
+        ] {
+            let (id, house, found, _) = first(&b, q, CENTER).unwrap();
+            assert_eq!((id, house, found), (MAI, None, true), "{q}");
+        }
+        // A street without the number in its name still takes the house.
+        let (id, house, _, _) = first(&b, "rue blatin 1", CENTER).unwrap();
+        assert_eq!((id, house), (BLATIN, Some((1, 0))), "rue blatin 1");
+    }
+
+    #[test]
+    fn category_rank_needs_own_category_word() {
+        let b = fixture();
+        // The bus stop and the café are nearer, but only their names hold
+        // the word: the station and the town hall come first.
+        let r = ids(&b, "gare", CENTER);
+        assert_eq!(r.first(), Some(&STATION), "gare: station first");
+        assert!(r.contains(&BUS_GARE), "gare: bus stop still found");
+        let r = ids(&b, "mairie", CENTER);
+        assert_eq!(r.first(), Some(&TOWNHALL), "mairie: town hall first");
+        assert!(r.contains(&CAFE_MAIRIE), "mairie: café still found");
     }
 
     #[test]
