@@ -166,3 +166,101 @@ fn fuel_category() {
         );
     });
 }
+
+#[test]
+fn abbreviated_street_type() {
+    with_index(|i, sc| {
+        for (q, name) in [
+            ("bd lafayette", "Boulevard Lafayette"),
+            ("av de royat", "Avenue de Royat"),
+        ] {
+            let r = search(i, q, JAUDE, sc, MAX);
+            assert!(
+                r.first().is_some_and(|r| is_street(r, name)),
+                "{q}: first result is not the expected street"
+            );
+        }
+    });
+}
+
+#[test]
+fn missing_accent() {
+    with_index(|i, sc| {
+        let r = search(i, "rue fontgieve", JAUDE, sc, MAX);
+        assert!(
+            r.first().is_some_and(|r| is_street(r, "Rue Fontgiève")),
+            "rue fontgieve: first result is not the street Rue Fontgiève"
+        );
+    });
+}
+
+/// True when two results show the same row (kind, name and context).
+fn has_repeated_rows(r: &[SearchResult<'_>]) -> bool {
+    r.iter().enumerate().any(|(k, a)| {
+        r[..k].iter().any(|b| {
+            (a.entry.kind, a.entry.name, a.entry.context, a.house)
+                == (b.entry.kind, b.entry.name, b.entry.context, b.house)
+        })
+    })
+}
+
+#[test]
+fn station_category() {
+    let station = category_of("railway", "station");
+    with_index(|i, sc| {
+        let r = search(i, "gare", JAUDE, sc, MAX);
+        assert!(
+            r.iter()
+                .take(3)
+                .any(|r| r.entry.kind == EntryKind::Place && r.entry.category == station),
+            "gare: no railway station in the top 3"
+        );
+        assert!(!has_repeated_rows(&r), "gare: two identical rows");
+    });
+}
+
+#[test]
+fn town_hall_category() {
+    let townhall = category_of("amenity", "townhall");
+    with_index(|i, sc| {
+        let r = search(i, "mairie", JAUDE, sc, MAX);
+        assert!(
+            r.first()
+                .is_some_and(|r| r.entry.kind == EntryKind::Place && r.entry.category == townhall),
+            "mairie: first result is not a town hall"
+        );
+        assert!(!has_repeated_rows(&r), "mairie: two identical rows");
+    });
+}
+
+#[test]
+fn number_in_street_name_while_typing() {
+    with_index(|i, sc| {
+        for q in [
+            "rue du 8 mai 1",
+            "rue du 8 mai 19",
+            "rue du 8 mai 194",
+            "rue du 8 mai 1945",
+        ] {
+            let r = search(i, q, JAUDE, sc, MAX);
+            assert!(
+                r.first()
+                    .is_some_and(|r| is_street(r, "Rue du 8 Mai 1945") && r.house.is_none()),
+                "{q}: first result is not the street Rue du 8 Mai 1945 without a number"
+            );
+        }
+    });
+}
+
+#[test]
+fn one_letter_street_type_after_number() {
+    with_index(|i, sc| {
+        let r = search(i, "10 r blatin", JAUDE, sc, MAX);
+        assert!(
+            r.first().is_some_and(|r| is_street(r, "Rue Blatin")
+                && r.house == Some((10, 0))
+                && r.number_found),
+            "10 r blatin: house 10 of Rue Blatin not found first"
+        );
+    });
+}
