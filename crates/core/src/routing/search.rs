@@ -149,13 +149,26 @@ impl SearchScratch {
         }
     }
 
-    /// A scratch with a smaller label cap, for tests.
-    #[cfg(any(test, feature = "test-util"))]
+    /// A scratch with a smaller label cap (host workers use it).
     pub fn with_cap(cap: usize) -> Self {
         SearchScratch {
             cap: cap.min(MAX_LABELS),
             ..Self::new()
         }
+    }
+
+    /// Clears the scratch, then releases memory: labels down to `max_labels`
+    /// and the heap down to `HEAP_PER_LABEL * max_labels` entries.
+    pub fn shrink_to(&mut self, max_labels: usize) {
+        self.clear();
+        self.labels.shrink_to(max_labels);
+        self.heap
+            .shrink_to(max_labels.saturating_mul(HEAP_PER_LABEL));
+    }
+
+    /// Labels the scratch can hold without growing.
+    pub fn label_capacity(&self) -> usize {
+        self.labels.capacity()
     }
 
     /// Whether the last [`find_path`] needed the retry without hierarchy
@@ -993,6 +1006,60 @@ mod tests {
         );
         let mut full = SearchScratch::new();
         assert!(find_path(&mut g, &origin, &dest, &fastest(), &mut full).is_ok());
+    }
+
+    fn grid30() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let mut n = [[0usize; 30]; 30];
+        for (x, col) in n.iter_mut().enumerate() {
+            for (y, id) in col.iter_mut().enumerate() {
+                *id = t.node_at(at(100.0 * x as f64, 100.0 * y as f64));
+            }
+        }
+        for x in 0..30 {
+            for y in 0..30 {
+                if x + 1 < 30 {
+                    t.way(n[x][y], n[x + 1][y]);
+                }
+                if y + 1 < 30 {
+                    t.way(n[x][y], n[x][y + 1]);
+                }
+            }
+        }
+        t.build()
+    }
+
+    #[test]
+    fn shrink_to_releases_capacity() {
+        let bytes = grid30();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let origin = snap(&mut g, at(50.0, 0.0)).unwrap().candidates;
+        let dest = snap(&mut g, at(2850.0, 2900.0)).unwrap().candidates;
+        let mut s = SearchScratch::new();
+        assert!(find_path(&mut g, &origin, &dest, &fastest(), &mut s).is_ok());
+        let before = s.label_capacity();
+        assert!(before > 16);
+        s.shrink_to(16);
+        assert!(
+            s.label_capacity() < before,
+            "{} vs {before}",
+            s.label_capacity()
+        );
+    }
+
+    #[test]
+    fn scratch_works_after_shrink() {
+        let bytes = grid30();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let origin = snap(&mut g, at(50.0, 0.0)).unwrap().candidates;
+        let dest = snap(&mut g, at(2850.0, 2900.0)).unwrap().candidates;
+        let mut s = SearchScratch::new();
+        let a = find_path(&mut g, &origin, &dest, &fastest(), &mut s).unwrap();
+        s.shrink_to(16);
+        let b = find_path(&mut g, &origin, &dest, &fastest(), &mut s).unwrap();
+        assert_eq!(a.edges, b.edges);
     }
 
     struct Hide<'a> {

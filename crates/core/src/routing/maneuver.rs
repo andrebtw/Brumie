@@ -98,6 +98,13 @@ pub struct Maneuver {
     pub roundabout_exit: u8,
     /// Lanes of the incoming road, empty when unknown or not relevant.
     pub lanes: Vec<Lane>,
+    /// Index in [`super::Route::edges`] of the edge driven from this
+    /// maneuver on (`Depart`: 0; `Arrive`: the last edge).
+    pub edge_index: u32,
+    /// Only when `street` and `road_ref` are both empty: the name (else the
+    /// ref) of the first later route edge that has one, looking no further
+    /// than the next maneuver's edge; else empty.
+    pub toward: String,
 }
 
 /// An edge of the path with its record and info.

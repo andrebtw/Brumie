@@ -35,6 +35,9 @@ pub struct SpeedLimitSpan {
 pub struct Route {
     pub route_type: RouteType,
     pub edges: Vec<GraphId>,
+    /// One per edge of `edges`: the shape index where that edge's driven
+    /// part starts (0 for the first).
+    pub edge_shape_index: Vec<u32>,
     pub shape: Vec<LonLat>,
     pub length_m: f64,
     pub duration_s: f64,
@@ -176,6 +179,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
     let mut r = Route {
         route_type: t,
         edges: path.edges.clone(),
+        edge_shape_index: Vec::with_capacity(n),
         shape: Vec::new(),
         length_m: 0.0,
         duration_s: 0.0,
@@ -205,6 +209,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
         r.uses_motorway |= e.rec.class == RoadClass::Motorway;
 
         let start_index = index(r.shape.len().saturating_sub(1));
+        r.edge_shape_index.push(start_index);
         let pts = sub_shape(&e.info, from, to);
         let skip = usize::from(k > 0 && !r.shape.is_empty());
         r.shape.extend(pts.into_iter().skip(skip));
@@ -217,6 +222,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
                 let out = edges.get(step.street_edge).unwrap_or(&edges[k + 1]);
                 let node_index = index(r.shape.len().saturating_sub(1));
                 let mut m = maneuver(kind, node_index, &out.info, step.roundabout_exit);
+                m.edge_index = index(k + 1);
                 m.lanes = lanes_for(&e.info, kind, step.turn);
                 r.maneuvers.push(m);
                 at_m.push(r.length_m);
@@ -228,11 +234,43 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
     let last_index = index(r.shape.len().saturating_sub(1));
     r.maneuvers
         .push(maneuver(ManeuverKind::Arrive, last_index, &last.info, 0));
+    if let Some(m) = r.maneuvers.last_mut() {
+        m.edge_index = index(n - 1);
+    }
     at_m.push(r.length_m);
     for (i, m) in r.maneuvers.iter_mut().enumerate() {
         if let (Some(a), Some(b)) = (at_m.get(i), at_m.get(i + 1)) {
             m.distance_to_next_m = (b - a).max(0.0);
         }
+    }
+    // `toward`: for a maneuver with no name and no ref, the first road ahead
+    // that has one, not looking past the next maneuver's edge.
+    for i in 0..r.maneuvers.len() {
+        let m = &r.maneuvers[i];
+        if !m.street.is_empty() || !m.road_ref.is_empty() {
+            continue;
+        }
+        let from = m.edge_index as usize;
+        let to = r
+            .maneuvers
+            .get(i + 1)
+            .map_or(from, |next| (next.edge_index as usize).max(from));
+        let toward = edges
+            .iter()
+            .take(to + 1)
+            .skip(from + 1)
+            .find_map(|e| {
+                if !e.info.name.is_empty() {
+                    Some(e.info.name)
+                } else if !e.info.road_ref.is_empty() {
+                    Some(e.info.road_ref)
+                } else {
+                    None
+                }
+            })
+            .map(String::from)
+            .unwrap_or_default();
+        r.maneuvers[i].toward = toward;
     }
     Ok(r)
 }
@@ -250,6 +288,8 @@ fn maneuver(kind: ManeuverKind, shape_index: u32, info: &EdgeInfo, exit: u8) -> 
         road_ref: String::from(info.road_ref),
         roundabout_exit: exit,
         lanes: Vec::new(),
+        edge_index: 0,
+        toward: String::new(),
     }
 }
 
@@ -638,6 +678,130 @@ mod tests {
         assert_eq!(r.maneuvers[1].street, "Ouest");
         let sum: f64 = r.maneuvers.iter().map(|m| m.distance_to_next_m).sum();
         assert!((sum - r.length_m).abs() < 1.0);
+    }
+
+    #[test]
+    fn edge_shape_index_marks_each_edge_start() {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(300.0, 0.0));
+        let c = t.node_at(at(300.0, 300.0));
+        let d = t.node_at(at(600.0, 300.0));
+        t.way(a, b);
+        t.way(b, c);
+        t.way(c, d);
+        let r = run(&t.build(), at(50.0, 5.0), at(550.0, 305.0));
+        assert_eq!(r.edges.len(), 3);
+        assert_eq!(r.edge_shape_index.len(), r.edges.len());
+        assert_eq!(r.edge_shape_index[0], 0);
+        assert!(r.edge_shape_index.windows(2).all(|w| w[0] <= w[1]));
+        let corners = [at(300.0, 0.0), at(300.0, 300.0)];
+        for k in 1..3 {
+            let p = r.shape[r.edge_shape_index[k] as usize];
+            assert!(
+                haversine_m(p, corners[k - 1]) < 1.0,
+                "edge {k} does not start at its node"
+            );
+        }
+    }
+
+    #[test]
+    fn maneuver_edge_index_points_after_the_node() {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, 0.0));
+        let b = t.node_at(at(200.0, 0.0));
+        let c = t.node_at(at(200.0, -200.0));
+        let d = t.node_at(at(400.0, 0.0));
+        let ab = t.way(a, b);
+        let bc = t.way(b, c);
+        let bd = t.way(b, d);
+        named(&mut t, ab, "Rue A");
+        named(&mut t, bd, "Rue A");
+        named(&mut t, bc, "Rue B");
+        let r = run(&t.build(), at(50.0, 5.0), at(205.0, -150.0));
+        assert_eq!(r.maneuvers[0].edge_index, 0);
+        let m = r
+            .maneuvers
+            .iter()
+            .find(|m| m.kind == ManeuverKind::Right)
+            .unwrap_or_else(|| panic!("a right turn, got {:?}", kinds(&r)));
+        let k = m.edge_index as usize;
+        assert_eq!(k, 1);
+        assert_eq!(r.edge_shape_index[k], m.shape_index);
+        assert_eq!(
+            r.maneuvers.last().unwrap().edge_index as usize,
+            r.edges.len() - 1
+        );
+    }
+
+    fn exit_graph(second_link_named: &str, final_name: &str, final_ref: &str) -> Route {
+        let mut t = TestGraph::new();
+        let m0 = t.node_at(at(0.0, 0.0));
+        let m1 = t.node_at(at(1000.0, 0.0));
+        let m2 = t.node_at(at(2000.0, 0.0));
+        let x1 = t.node_at(at(1200.0, -100.0));
+        let x2 = t.node_at(at(1400.0, -200.0));
+        let t2 = t.node_at(at(1900.0, -200.0));
+        for (a, b) in [(m0, m1), (m1, m2)] {
+            let e = t.way_class(a, b, RoadClass::Motorway);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).speed_kmh = [130, 130];
+            t.edge_mut(e).road_ref = String::from("A 10");
+        }
+        for (a, b) in [(m1, x1), (x1, x2)] {
+            let e = t.way_class(a, b, RoadClass::Motorway);
+            t.edge_mut(e).link = true;
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).speed_kmh = [50, 50];
+            t.edge_mut(e).name = String::from(second_link_named);
+        }
+        let e = t.way_class(x2, t2, RoadClass::Trunk);
+        t.edge_mut(e).oneway = Oneway::Forward;
+        t.edge_mut(e).speed_kmh = [90, 90];
+        t.edge_mut(e).name = String::from(final_name);
+        t.edge_mut(e).road_ref = String::from(final_ref);
+        run(&t.build(), at(500.0, 5.0), at(1800.0, -195.0))
+    }
+
+    #[test]
+    fn unnamed_link_points_toward_next_named_road() {
+        let r = exit_graph("", "Avenue X", "");
+        let m = r
+            .maneuvers
+            .iter()
+            .find(|m| m.kind == ManeuverKind::ExitRight)
+            .expect("an exit");
+        assert_eq!(m.street, "");
+        assert_eq!(m.road_ref, "");
+        assert_eq!(m.toward, "Avenue X");
+    }
+
+    #[test]
+    fn toward_uses_ref_when_unnamed() {
+        let r = exit_graph("", "", "D2089");
+        let m = r
+            .maneuvers
+            .iter()
+            .find(|m| m.kind == ManeuverKind::ExitRight)
+            .expect("an exit");
+        assert_eq!(m.toward, "D2089");
+    }
+
+    #[test]
+    fn named_street_has_no_toward() {
+        let r = exit_graph("Bretelle", "Avenue X", "");
+        for m in &r.maneuvers {
+            if !m.street.is_empty() {
+                assert_eq!(m.toward, "");
+            }
+        }
+        let m = r
+            .maneuvers
+            .iter()
+            .find(|m| m.kind == ManeuverKind::ExitRight)
+            .expect("an exit");
+        assert_eq!(m.street, "Bretelle");
+        assert_eq!(m.toward, "");
     }
 
     #[test]
