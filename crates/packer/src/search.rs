@@ -152,6 +152,17 @@ fn parse_house(s: &str) -> Option<(u16, u8)> {
     Some((number, parse_suffix(s[digits..].trim())?))
 }
 
+/// A BAN display name with its first character uppercased when it is a
+/// lowercase letter ("place de Jaude" → "Place de Jaude"); some communes
+/// write street types in lowercase. Everything else is kept as is.
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_lowercase() => c.to_uppercase().chain(chars).collect(),
+        _ => s.to_string(),
+    }
+}
+
 fn add_postcode(list: &mut Vec<String>, cp: &str) {
     let cp = cp.trim();
     if !cp.is_empty() && !list.iter().any(|c| c == cp) {
@@ -602,7 +613,10 @@ fn ban_streets(
         };
         let si = match streets.get(ci, &norm) {
             Some(i) => i,
-            None => streets.insert(norm.clone(), Street::new(ci, &r.nom_voie)),
+            None => streets.insert(
+                norm.clone(),
+                Street::new(ci, &capitalize_first(&r.nom_voie)),
+            ),
         };
         let s = &mut streets.list[si];
         add_postcode(&mut s.postcodes, &r.code_postal);
@@ -640,7 +654,7 @@ fn ban_streets(
         if norm.is_empty() || streets.get(ci, &norm).is_some() {
             continue;
         }
-        let mut s = Street::new(ci, name);
+        let mut s = Street::new(ci, &capitalize_first(name));
         add_postcode(&mut s.postcodes, &r.code_postal);
         s.pos = Some(LonLat {
             lon: r.lon,
@@ -684,7 +698,7 @@ fn ban_streets(
             .iter()
             .copied()
             .min_by(|a, b| distance_m(mean, *a).total_cmp(&distance_m(mean, *b)));
-        let mut s = Street::new(ci, name);
+        let mut s = Street::new(ci, &capitalize_first(name));
         s.postcodes = postcodes;
         s.pos = pos;
         streets.insert(norm, s);
@@ -823,6 +837,18 @@ mod tests {
         assert_eq!(parse_house("3;5"), None);
         assert_eq!(parse_house("bis"), None);
         assert_eq!(parse_house("70000"), None);
+    }
+
+    #[test]
+    fn first_letter_capitalized() {
+        assert_eq!(capitalize_first("place de Jaude"), "Place de Jaude");
+        assert_eq!(capitalize_first("Rue Blatin"), "Rue Blatin");
+        assert_eq!(capitalize_first("éCOLE"), "ÉCOLE");
+        assert_eq!(capitalize_first("1ère allée"), "1ère allée");
+        assert_eq!(capitalize_first(" rue"), " rue");
+        // Multi-char uppercase.
+        assert_eq!(capitalize_first("ßa"), "SSa");
+        assert_eq!(capitalize_first(""), "");
     }
 
     #[test]

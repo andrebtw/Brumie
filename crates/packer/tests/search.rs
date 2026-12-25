@@ -512,6 +512,31 @@ fn border_address_joins_ban_street_in_other_commune() {
 }
 
 #[test]
+fn ban_names_start_uppercase() {
+    let mut ld = clermont(99999, "", "les gravouses", north(P, 2000.0));
+    ld.nom_ld = String::new();
+    let mut numbered = clermont(4, "", "rue Blatin", north(P, 10.0));
+    numbered.nom_ld = "les granges".into();
+    let ban = vec![
+        clermont(3, "", "place de Jaude", P),
+        numbered,
+        clermont(1, "", "1ère allée", north(P, 500.0)),
+        ld,
+    ];
+    let (bytes, _) = build_search(&ban, &OsmSearchData::default());
+    let idx = SearchIndex::open(&bytes).expect("open");
+    for name in [
+        "Place de Jaude",
+        "Rue Blatin",
+        "1ère allée",
+        "Les gravouses",
+        "Les granges",
+    ] {
+        assert_eq!(named(&idx, EntryKind::Street, name).len(), 1, "{name}");
+    }
+}
+
+#[test]
 fn nom_ld_becomes_lieu_dit() {
     let mut rows = vec![
         clermont(1, "", "Route de Royat", north(P, 1000.0)),
