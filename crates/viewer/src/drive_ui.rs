@@ -244,6 +244,12 @@ impl Drive {
         }
     }
 
+    /// Ends the drive: its queued routing jobs never start (see
+    /// [`NavDriver::stop`]).
+    pub fn stop(self, workers: &RoutingWorkers) {
+        self.driver.stop(workers);
+    }
+
     /// False once arrived: nothing moves any more.
     pub fn moving(&self) -> bool {
         self.state.status != NavStatus::Arrived
@@ -292,10 +298,13 @@ impl Drive {
         self.state.generation != self.driven_generation
     }
 
-    /// The car continues on the current route from where it is.
+    /// The car continues on the current route from where it is: near the
+    /// session's match when it has one (a toll switch matches the car far
+    /// along a route that starts behind it).
     pub fn follow(&mut self, src: &dyn RoutingSource) {
         let path = SimPath::along_route(&mut Graph::new(src), self.driver.route());
-        self.sim.follow(path);
+        self.sim
+            .follow(path, self.state.matched.map(|m| m.shape_index));
         self.driven_generation = self.state.generation;
         self.on_route_path = true;
     }
@@ -637,6 +646,91 @@ mod tests {
         // Once the car is at the junction there is nothing left to miss.
         assert!(miss_target(&mut g, &r, 0, idx).is_none());
         assert!(miss_target(&mut g, &r, left as u32 + 1, 0).is_none());
+    }
+
+    /// A toll toggle mid-drive that switches at once to an alternative on
+    /// the same road: the car carries on from where it is, not from near
+    /// the alternative's start.
+    #[test]
+    fn toll_switch_keeps_the_car_where_it_is() {
+        use brumie_core::geo::LonLat;
+        use brumie_core::routing::{RouteOptions, SearchScratch, route_choices};
+        use brumie_host::{load_pack, read_public_key};
+        use std::path::Path;
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        const JAUDE: LonLat = LonLat {
+            lon: 3.0822,
+            lat: 45.7772,
+        };
+        const STATION: LonLat = LonLat {
+            lon: 3.1003,
+            lat: 45.7787,
+        };
+        /// Metres between two points (small distances).
+        fn dist(a: LonLat, b: LonLat) -> f64 {
+            let k = ((a.lat + b.lat) / 2.0).to_radians().cos();
+            ((a.lon - b.lon) * k).hypot(a.lat - b.lat) * 111_194.93
+        }
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (0, read_public_key(&testdata.join("dev.pub")).unwrap());
+        let pack =
+            Arc::new(load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads"));
+        let (tx, rx) = mpsc::channel();
+        let workers = RoutingWorkers::spawn(
+            pack.clone(),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        let src = pack.routing().expect("routing");
+        let options = RouteOptions::ALLOW_ALL;
+        let cards = route_choices(&src, JAUDE, STATION, options, &mut SearchScratch::new())
+            .expect("choices");
+        let route = cards[0].route.clone();
+        let toggle_at = 1000.0_f64.min(0.6 * route.length_m);
+        let trip = Trip {
+            destination: STATION,
+            route_type: RouteType::Fastest,
+            options,
+        };
+        let mut now = Instant::now();
+        let mut d = Drive::start(&src, route, trip, &workers, 1, now);
+        d.sim.set_quality(GpsQuality::Clean);
+        // The only job so far is the toll alternative: wait for it.
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the toll alternative within 10 s");
+        while let Some(r) = workers.try_recv() {
+            d.accept(r, &workers);
+        }
+        for _ in 0..4 {
+            d.key(DriveKey::Faster, &src, &workers);
+        }
+        let mut ticks = 0;
+        while d.state.matched.is_none_or(|m| m.along_m < toggle_at) {
+            ticks += 1;
+            assert!(ticks < 3000, "never got {toggle_at:.0} m along");
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+            while let Some(r) = workers.try_recv() {
+                d.accept(r, &workers);
+            }
+            if d.needs_follow() {
+                d.follow(&src);
+            }
+        }
+        let before = d.last_fix.expect("a fix");
+        let g = d.state.generation;
+        d.key(DriveKey::Tolls, &src, &workers);
+        assert_eq!(d.state.generation, g + 1, "switched at once");
+        assert_eq!(d.state.status, NavStatus::OnRoute);
+        assert!(d.needs_follow());
+        d.follow(&src);
+        // The next fix, one simulated second on.
+        let next = d.sim.advance(1.0).expect("a fix");
+        let moved = dist(before, next.pos);
+        assert!(moved < 20.0, "the car moved {moved:.0} m in 1 s");
     }
 
     /// The whole loop on the Clermont fixture with the real routing

@@ -18,7 +18,8 @@ const M_PER_DEG: f64 = 111_194.93;
 /// Speed of an edge that has none, and the floor for any segment.
 const DEFAULT_SPEED_MPS: f64 = 30.0 / 3.6;
 const MIN_SPEED_MPS: f64 = 0.1;
-/// `follow` projects on this much of the new path's start.
+/// `follow` projects on this much of the new path on each side of the
+/// match (or on this much of its start, without a match).
 const FOLLOW_WINDOW_M: f64 = 300.0;
 /// A side exit lies at least this far ahead.
 const SIDE_EXIT_MIN_M: f64 = 50.0;
@@ -310,15 +311,29 @@ impl SimDrive {
         self.turn = Some((at_point as usize, off));
     }
 
-    /// Continues on `path` from the true position's projection on its first
-    /// 300 m.
-    pub fn follow(&mut self, path: SimPath) {
+    /// Continues on `path` from the true position's projection on it:
+    /// within 300 m before or after point `near_point` when given (where
+    /// the session matched the car; a route switched to mid-drive starts
+    /// far behind it), else on its first 300 m.
+    pub fn follow(&mut self, path: SimPath, near_point: Option<u32>) {
         let here = self.position();
+        let (lo, hi) = match near_point {
+            Some(i) => {
+                let at: f64 = path.lens.iter().take(i as usize).sum();
+                (at - FOLLOW_WINDOW_M, at + FOLLOW_WINDOW_M)
+            }
+            None => (0.0, FOLLOW_WINDOW_M),
+        };
         let (mut best, mut seg, mut off) = (f64::INFINITY, 0, 0.0);
         let mut start = 0.0;
         for (i, w) in path.points.windows(2).enumerate() {
-            if i > 0 && start > FOLLOW_WINDOW_M {
+            let end = start + path.lens[i];
+            if start > hi {
                 break;
+            }
+            if end < lo {
+                start = end;
+                continue;
             }
             let (ex, ny) = delta_m(w[0], w[1]);
             let (px, py) = delta_m(w[0], here);
@@ -332,7 +347,7 @@ impl SimDrive {
             if d < best {
                 (best, seg, off) = (d, i, t * len2.sqrt());
             }
-            start += path.lens[i];
+            start = end;
         }
         self.path = path;
         self.seg = seg;
@@ -698,11 +713,35 @@ mod tests {
         fixes(&mut d, 20);
         // A new path whose line runs 30 m north, the same direction.
         let new = SimPath::from_points(vec![at(0.0, 30.0), at(5000.0, 30.0)], vec![10.0]);
-        d.follow(new);
+        d.follow(new, None);
         let f = d.advance(1.0).expect("fix");
         assert!((east(f.pos) - 210.0).abs() < 1.0, "east {}", east(f.pos));
         assert!((north(f.pos) - 30.0).abs() < 0.1, "snapped to the new path");
         assert!(!d.finished());
+    }
+
+    #[test]
+    fn follow_projects_near_the_match() {
+        // Out east 2 km and back west on the same road; the car is on the
+        // way back at x = 500 m (3.5 km along).
+        let mut points: Vec<LonLat> = (0..=20).map(|i| at(f64::from(i) * 100.0, 0.0)).collect();
+        points.extend((0..20).rev().map(|i| at(f64::from(i) * 100.0, 0.0)));
+        let path = SimPath::from_points(points, vec![10.0]);
+        let mut d = SimDrive::new(path.clone(), 1);
+        d.set_quality(GpsQuality::Clean);
+        fixes(&mut d, 350);
+        // The same path with 1 km more at its start, matched at point 36
+        // (4.5 km along it); the first pass at x = 500 m is 3 km before.
+        let mut longer = vec![at(-1000.0, 0.0)];
+        longer.extend(path.points.iter().copied());
+        d.follow(SimPath::from_points(longer.clone(), vec![10.0]), Some(36));
+        let f = d.advance(1.0).expect("fix");
+        assert!((east(f.pos) - 490.0).abs() < 1.0, "east {}", east(f.pos));
+        // Without a match: only the segment starting in the first 300 m (the
+        // 1 km one), so the car lands at its end.
+        d.follow(SimPath::from_points(longer, vec![10.0]), None);
+        let f = d.advance(1.0).expect("fix");
+        assert!((east(f.pos) - 10.0).abs() < 1.0, "east {}", east(f.pos));
     }
 
     #[test]

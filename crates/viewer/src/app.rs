@@ -292,9 +292,11 @@ impl App {
     }
 
     /// `d`: stops the drive, or starts one on the selected route. Stopping
-    /// drops the driver, so its jobs' late results are dropped too.
+    /// stops the driver: its queued jobs never start, and late results of
+    /// its running ones are dropped.
     fn start_stop(&mut self) {
-        if self.drive.take().is_some() {
+        if let Some(d) = self.drive.take() {
+            d.stop(&self.workers);
             self.routes_changed();
             return;
         }
