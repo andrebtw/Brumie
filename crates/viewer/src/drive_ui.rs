@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The simulated drive: a [`SimDrive`] feeding fixes to a [`NavDriver`]
+//! (the code the phone runs), its keys, its text panel and its overlay
+//! lines.
+//!
+//! No panel line ever holds a position, the drive keeps only the last fix
+//! (for its dot), and nothing here prints a position (project rule 1).
+
+use std::time::Instant;
+
+use brumie_core::geo::{LonLat, project};
+use brumie_core::nav::{NavState, NavStatus, Trip, is_decision, wrong_exits};
+use brumie_core::routing::{Graph, GraphId, ManeuverKind, Route, RoutingSource};
+use brumie_core::style::{NAV_BLUE, Rgba};
+use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
+use brumie_render_wgpu::OverlayLine;
+
+use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, shift, side_exit};
+
+/// The dot away from the route: the last fix, in grey.
+const OFF_ROUTE_GREY: Rgba = Rgba([0x8A, 0x8F, 0x98, 0xFF]);
+const ROUTE_WIDTH_PX: f32 = 8.0;
+const DOT_WIDTH_PX: f32 = 16.0;
+/// The dot is a line this long (its round caps make the dot).
+const DOT_LENGTH_M: f64 = 0.5;
+/// How far a wrong turn drives before it ends (or a dead end does).
+const OFF_ROAD_M: f64 = 3000.0;
+/// A longer frame (a stall, a hidden window) counts as this long, so the
+/// car never leaps ahead.
+const MAX_FRAME_S: f64 = 0.5;
+/// Route edges searched for a wrong exit's junction past the maneuver's.
+const EXIT_SEARCH_EDGES: usize = 32;
+
+/// A key of the drive mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKey {
+    /// `d`: start or stop the drive.
+    StartStop,
+    /// `+` or `=`: double the time speed.
+    Faster,
+    /// `-`: halve the time speed.
+    Slower,
+    /// `g`: next GPS quality.
+    Gps,
+    /// `w`: take a wrong exit at the next decision junction.
+    MissTurn,
+    /// `W`: turn off at the next straight-on junction.
+    TurnOff,
+    /// `t` while driving: the toll toggle.
+    Tolls,
+}
+
+fn action(kind: ManeuverKind) -> &'static str {
+    use ManeuverKind as K;
+    match kind {
+        K::Depart => "Depart",
+        K::Arrive => "Arrive",
+        K::Continue => "Continue",
+        K::SlightLeft => "Slight left",
+        K::Left => "Turn left",
+        K::SharpLeft => "Sharp left",
+        K::SlightRight => "Slight right",
+        K::Right => "Turn right",
+        K::SharpRight => "Sharp right",
+        K::UTurn => "U-turn",
+        K::Roundabout => "Roundabout",
+        K::ExitLeft => "Exit left",
+        K::ExitRight => "Exit right",
+        K::Merge => "Merge",
+        K::KeepLeft => "Keep left",
+        K::KeepRight => "Keep right",
+    }
+}
+
+fn gps_name(q: GpsQuality) -> &'static str {
+    match q {
+        GpsQuality::Clean => "clean",
+        GpsQuality::Normal => "normal",
+        GpsQuality::Poor => "poor",
+        GpsQuality::Tunnel => "tunnel",
+    }
+}
+
+/// The panel lines shown while driving, top to bottom (see the module
+/// docs: none holds a position).
+pub fn panel_lines(
+    state: &NavState,
+    route: &Route,
+    last: Option<RerouteTiming>,
+    speed: u32,
+    gps: GpsQuality,
+) -> Vec<String> {
+    let status = match state.status {
+        NavStatus::OnRoute => "On route",
+        NavStatus::OffRoute => "Off route",
+        NavStatus::Rerouting => "Rerouting…",
+        NavStatus::Arrived => "Arrived",
+    };
+    let next = state
+        .maneuver
+        .and_then(|i| route.maneuvers.get(usize::try_from(i).ok()?))
+        .map_or_else(
+            || "Next: —".to_string(),
+            |m| {
+                let mut text = format!("Next: {}", action(m.kind));
+                if m.kind == ManeuverKind::Roundabout {
+                    text.push_str(&format!(", exit {}", m.roundabout_exit));
+                }
+                if !m.street.is_empty() {
+                    text.push_str(&format!(" onto {}", m.street));
+                } else if !m.road_ref.is_empty() {
+                    text.push_str(&format!(" onto {}", m.road_ref));
+                } else if !m.toward.is_empty() {
+                    text.push_str(&format!(" toward {}", m.toward));
+                }
+                format!("{text} · {}", format_distance(state.distance_to_maneuver_m))
+            },
+        );
+    let limit = match state.speed_limit_kmh {
+        0 => "Limit unknown".to_string(),
+        n => format!("Limit {n} km/h"),
+    };
+    let left_s = state.remaining_s.max(0.0);
+    let time = if left_s < 60.0 {
+        "<1 min".to_string()
+    } else {
+        format!("{} min", (left_s / 60.0).ceil() as u64)
+    };
+    let reroute = match last {
+        Some(RerouteTiming::Ready) => "Last reroute: ready (0 ms)".to_string(),
+        Some(RerouteTiming::Urgent { ms }) => format!("Last reroute: {ms} ms"),
+        None => "Last reroute: none".to_string(),
+    };
+    vec![
+        status.to_string(),
+        next,
+        limit,
+        format!("{} · {time} left", format_distance(state.remaining_m)),
+        format!("Ready routes: {}", state.ready_routes),
+        reroute,
+        format!("×{speed} · GPS {}", gps_name(gps)),
+    ]
+}
+
+/// Under 1000 m: rounded to 10 m ("350 m"); else km with one decimal
+/// ("1.2 km"). Negative counts as 0.
+pub fn format_distance(m: f64) -> String {
+    let m = m.max(0.0);
+    let tens = (m / 10.0).round() * 10.0;
+    if tens < 1000.0 {
+        format!("{tens:.0} m")
+    } else {
+        format!("{:.1} km", m / 1000.0)
+    }
+}
+
+/// Where `w` leaves the route: at the first decision maneuver from index
+/// `from_maneuver` on whose junction lies past shape point `after_point`,
+/// its first wrong exit that leaves from a route node (a roundabout's exit
+/// after the route's own leaves from the ring past it: skipped). The shape
+/// index of that node and the exit; `None` without a target.
+pub fn miss_target(
+    g: &mut Graph,
+    route: &Route,
+    from_maneuver: u32,
+    after_point: u32,
+) -> Option<(u32, GraphId)> {
+    let from = usize::try_from(from_maneuver).ok()?;
+    let (i, m) = route
+        .maneuvers
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, m)| is_decision(m.kind) && m.shape_index > after_point)?;
+    let first = usize::try_from(m.edge_index).ok()?.checked_sub(1)?;
+    let end = route
+        .maneuvers
+        .get(i + 1)
+        .and_then(|n| usize::try_from(n.edge_index).ok())
+        .unwrap_or(route.edges.len())
+        .min(first + EXIT_SEARCH_EDGES)
+        .min(route.edges.len());
+    for exit in wrong_exits(g, route, u32::try_from(i).ok()?) {
+        for k in first..end {
+            // The node between route edges k and k + 1.
+            let Some(&idx) = route.edge_shape_index.get(k + 1) else {
+                break;
+            };
+            if idx <= after_point {
+                continue;
+            }
+            let Some(rec) = g.edge(route.edges[k]) else {
+                continue;
+            };
+            if g.outgoing(rec.end).contains(&exit) {
+                return Some((idx, exit));
+            }
+        }
+    }
+    None
+}
+
+/// A simulated drive along the selected route.
+pub struct Drive {
+    driver: NavDriver,
+    sim: SimDrive,
+    state: NavState,
+    /// Index in [`TIME_SPEEDS`].
+    speed: usize,
+    last_tick: Instant,
+    /// The last fix's position, for the grey dot. Only the latest: no
+    /// trace is kept.
+    last_fix: Option<LonLat>,
+    /// The generation whose route the simulator drives.
+    driven_generation: u32,
+    /// True while the simulator drives the current route point for point
+    /// with no turn planned: `w` and `W` may plan one (they use the route's
+    /// shape indexes).
+    on_route_path: bool,
+}
+
+impl Drive {
+    /// Starts driving `route` at time speed 1 and Normal GPS.
+    pub fn start(
+        src: &dyn RoutingSource,
+        route: Route,
+        trip: Trip,
+        workers: &RoutingWorkers,
+        seed: u64,
+        now: Instant,
+    ) -> Drive {
+        let path = SimPath::along_route(&mut Graph::new(src), &route);
+        let driver = NavDriver::start(route, trip, workers);
+        let state = driver.state();
+        Drive {
+            driver,
+            sim: SimDrive::new(path, seed),
+            driven_generation: state.generation,
+            state,
+            speed: 0,
+            last_tick: now,
+            last_fix: None,
+            on_route_path: true,
+        }
+    }
+
+    /// False once arrived: nothing moves any more.
+    pub fn moving(&self) -> bool {
+        self.state.status != NavStatus::Arrived
+    }
+
+    /// Moves the car by the real time since the last tick times the time
+    /// speed and matches its fix. True when the panel or the lines changed.
+    pub fn tick(&mut self, now: Instant, workers: &RoutingWorkers) -> bool {
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f64()
+            .min(MAX_FRAME_S);
+        self.last_tick = now;
+        let speed = f64::from(TIME_SPEEDS[self.speed]);
+        let Some(fix) = self.sim.advance(dt * speed) else {
+            return false;
+        };
+        self.last_fix = Some(fix.pos);
+        let before = self.state.generation;
+        self.state = self.driver.update(&fix, workers);
+        if self.state.generation != before
+            && self.driver.last_reroute() == Some(RerouteTiming::Ready)
+        {
+            eprintln!("reroute: ready (0 ms)");
+        }
+        true
+    }
+
+    /// Hands a navigation result to the driver. Call [`Self::follow`]
+    /// after the last one.
+    pub fn accept(&mut self, result: JobResult, workers: &RoutingWorkers) {
+        let before = self.driver.state().generation;
+        // Only a `Choices` result comes back, and the caller keeps those.
+        let _ = self.driver.accept(result, workers);
+        if self.driver.state().generation != before
+            && let Some(RerouteTiming::Urgent { ms }) = self.driver.last_reroute()
+        {
+            eprintln!("reroute: {ms} ms");
+        }
+        self.state = self.driver.state();
+    }
+
+    /// True when the route changed and the simulator still drives the
+    /// old one: call [`Self::follow`].
+    pub fn needs_follow(&self) -> bool {
+        self.state.generation != self.driven_generation
+    }
+
+    /// The car continues on the current route from where it is.
+    pub fn follow(&mut self, src: &dyn RoutingSource) {
+        let path = SimPath::along_route(&mut Graph::new(src), self.driver.route());
+        self.sim.follow(path);
+        self.driven_generation = self.state.generation;
+        self.on_route_path = true;
+    }
+
+    /// Acts on a key other than [`DriveKey::StartStop`]. True when the
+    /// panel changed. `w` and `W` do nothing without a target.
+    pub fn key(
+        &mut self,
+        key: DriveKey,
+        src: &dyn RoutingSource,
+        workers: &RoutingWorkers,
+    ) -> bool {
+        match key {
+            DriveKey::StartStop => false,
+            DriveKey::Faster => {
+                self.speed = (self.speed + 1).min(TIME_SPEEDS.len() - 1);
+                true
+            }
+            DriveKey::Slower => {
+                self.speed = self.speed.saturating_sub(1);
+                true
+            }
+            DriveKey::Gps => {
+                self.sim.set_quality(match self.sim.quality() {
+                    GpsQuality::Clean => GpsQuality::Normal,
+                    GpsQuality::Normal => GpsQuality::Poor,
+                    GpsQuality::Poor => GpsQuality::Tunnel,
+                    GpsQuality::Tunnel => GpsQuality::Clean,
+                });
+                true
+            }
+            DriveKey::MissTurn | DriveKey::TurnOff => {
+                if !self.on_route_path || !self.moving() {
+                    return false;
+                }
+                let mut g = Graph::new(src);
+                let route = self.driver.route();
+                let here = self.sim.point_index();
+                let target = if key == DriveKey::MissTurn {
+                    let next = self.state.maneuver.unwrap_or(0);
+                    miss_target(&mut g, route, next, here)
+                } else {
+                    side_exit(&mut g, route, here)
+                };
+                let Some((at, exit)) = target else {
+                    return false;
+                };
+                self.sim
+                    .plan_turn(at, SimPath::off_road(&mut g, exit, OFF_ROAD_M));
+                self.on_route_path = false;
+                false
+            }
+            DriveKey::Tolls => {
+                let switched = self.driver.toggle_tolls(workers);
+                self.state = self.driver.state();
+                eprintln!(
+                    "toll toggle: {}",
+                    if switched {
+                        "switched at once"
+                    } else {
+                        "rerouting"
+                    }
+                );
+                true
+            }
+        }
+    }
+
+    pub fn panel(&self) -> Vec<String> {
+        panel_lines(
+            &self.state,
+            self.driver.route(),
+            self.driver.last_reroute(),
+            TIME_SPEEDS[self.speed],
+            self.sim.quality(),
+        )
+    }
+
+    /// The driven route in navigation blue, then the position dot: blue at
+    /// the match on the route, grey at the last fix otherwise.
+    pub fn lines(&self) -> Vec<OverlayLine> {
+        let route = self.driver.route();
+        let mut out = vec![OverlayLine {
+            points: route.shape.iter().map(|&p| project(p)).collect(),
+            color: NAV_BLUE,
+            width_px: ROUTE_WIDTH_PX,
+        }];
+        let on_route = matches!(self.state.status, NavStatus::OnRoute | NavStatus::Arrived);
+        let dot = match (on_route, self.state.matched) {
+            (true, Some(m)) => Some((m.pos, NAV_BLUE)),
+            _ => self.last_fix.map(|p| (p, OFF_ROUTE_GREY)),
+        };
+        if let Some((p, color)) = dot {
+            out.push(OverlayLine {
+                points: vec![project(p), project(shift(p, DOT_LENGTH_M, 0.0))],
+                color,
+                width_px: DOT_WIDTH_PX,
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brumie_core::nav::NavStatus;
+    use brumie_core::routing::{Maneuver, ManeuverKind, RouteType};
+
+    fn maneuver(kind: ManeuverKind, street: &str, road_ref: &str, toward: &str) -> Maneuver {
+        Maneuver {
+            kind,
+            shape_index: 0,
+            distance_to_next_m: 0.0,
+            street: street.to_string(),
+            road_ref: road_ref.to_string(),
+            roundabout_exit: 0,
+            lanes: Vec::new(),
+            edge_index: 0,
+            toward: toward.to_string(),
+        }
+    }
+
+    /// A route with no shape (no position anywhere) and these maneuvers.
+    fn route(maneuvers: Vec<Maneuver>) -> Route {
+        Route {
+            route_type: RouteType::Fastest,
+            edges: Vec::new(),
+            edge_shape_index: Vec::new(),
+            shape: Vec::new(),
+            length_m: 20_000.0,
+            duration_s: 1_500.0,
+            fuel_l: 0.0,
+            uses_tolls: false,
+            uses_motorway: false,
+            maneuvers,
+            speed_limits: Vec::new(),
+        }
+    }
+
+    /// 350 m before maneuver 1, limit 50, 12.3 km and 13 min 5 s left.
+    fn state() -> NavState {
+        NavState {
+            status: NavStatus::OnRoute,
+            matched: None,
+            maneuver: Some(1),
+            distance_to_maneuver_m: 350.0,
+            speed_limit_kmh: 50,
+            remaining_m: 12_300.0,
+            remaining_s: 13.0 * 60.0 + 5.0,
+            generation: 0,
+            ready_routes: 1,
+        }
+    }
+
+    fn depart() -> Maneuver {
+        maneuver(ManeuverKind::Depart, "Avenue Carnot", "", "")
+    }
+
+    #[test]
+    fn panel_on_route() {
+        let r = route(vec![
+            depart(),
+            maneuver(ManeuverKind::Right, "Rue Blatin", "D 2089", ""),
+        ]);
+        let lines = panel_lines(&state(), &r, None, 1, GpsQuality::Normal);
+        assert_eq!(
+            lines,
+            [
+                "On route",
+                "Next: Turn right onto Rue Blatin · 350 m",
+                "Limit 50 km/h",
+                "12.3 km · 14 min left",
+                "Ready routes: 1",
+                "Last reroute: none",
+                "×1 · GPS normal",
+            ]
+        );
+        // The other statuses, limits, short times, speeds and qualities.
+        let mut s = state();
+        s.speed_limit_kmh = 0;
+        s.remaining_s = 59.0;
+        s.ready_routes = 0;
+        for (status, text) in [
+            (NavStatus::OffRoute, "Off route"),
+            (NavStatus::Rerouting, "Rerouting…"),
+            (NavStatus::Arrived, "Arrived"),
+        ] {
+            s.status = status;
+            let lines = panel_lines(&s, &r, None, 16, GpsQuality::Tunnel);
+            assert_eq!(lines[0], text);
+            assert_eq!(lines[2], "Limit unknown");
+            assert_eq!(lines[3], "12.3 km · <1 min left");
+            assert_eq!(lines[4], "Ready routes: 0");
+            assert_eq!(lines[6], "×16 · GPS tunnel");
+        }
+        for (q, text) in [
+            (GpsQuality::Clean, "×4 · GPS clean"),
+            (GpsQuality::Poor, "×4 · GPS poor"),
+        ] {
+            assert_eq!(panel_lines(&s, &r, None, 4, q)[6], text);
+        }
+        // Exactly one minute rounds to 1, a second more to 2.
+        s.remaining_s = 60.0;
+        assert_eq!(
+            panel_lines(&s, &r, None, 1, GpsQuality::Clean)[3],
+            "12.3 km · 1 min left"
+        );
+        s.remaining_s = 61.0;
+        assert_eq!(
+            panel_lines(&s, &r, None, 1, GpsQuality::Clean)[3],
+            "12.3 km · 2 min left"
+        );
+    }
+
+    #[test]
+    fn panel_street_fallbacks() {
+        let next = |m: Maneuver| {
+            let r = route(vec![depart(), m]);
+            panel_lines(&state(), &r, None, 1, GpsQuality::Normal)[1].clone()
+        };
+        use ManeuverKind as K;
+        assert_eq!(
+            next(maneuver(K::ExitRight, "", "A 71", "Paris")),
+            "Next: Exit right onto A 71 · 350 m"
+        );
+        assert_eq!(
+            next(maneuver(K::ExitRight, "", "", "Paris")),
+            "Next: Exit right toward Paris · 350 m"
+        );
+        assert_eq!(
+            next(maneuver(K::ExitRight, "", "", "")),
+            "Next: Exit right · 350 m"
+        );
+        let mut round = maneuver(K::Roundabout, "Rue Blatin", "", "");
+        round.roundabout_exit = 3;
+        assert_eq!(
+            next(round),
+            "Next: Roundabout, exit 3 onto Rue Blatin · 350 m"
+        );
+        for (kind, action) in [
+            (K::Depart, "Depart"),
+            (K::Arrive, "Arrive"),
+            (K::Continue, "Continue"),
+            (K::SlightLeft, "Slight left"),
+            (K::Left, "Turn left"),
+            (K::SharpLeft, "Sharp left"),
+            (K::SlightRight, "Slight right"),
+            (K::Right, "Turn right"),
+            (K::SharpRight, "Sharp right"),
+            (K::UTurn, "U-turn"),
+            (K::ExitLeft, "Exit left"),
+            (K::ExitRight, "Exit right"),
+            (K::Merge, "Merge"),
+            (K::KeepLeft, "Keep left"),
+            (K::KeepRight, "Keep right"),
+        ] {
+            assert_eq!(
+                next(maneuver(kind, "", "", "")),
+                format!("Next: {action} · 350 m")
+            );
+        }
+        // No next maneuver yet (before the first match).
+        let mut s = state();
+        s.maneuver = None;
+        let r = route(vec![depart()]);
+        assert_eq!(
+            panel_lines(&s, &r, None, 1, GpsQuality::Normal)[1],
+            "Next: —"
+        );
+    }
+
+    #[test]
+    fn panel_reroute_timings() {
+        let r = route(vec![depart(), maneuver(ManeuverKind::Right, "", "", "")]);
+        let line = |last| panel_lines(&state(), &r, last, 1, GpsQuality::Normal)[5].clone();
+        assert_eq!(
+            line(Some(RerouteTiming::Ready)),
+            "Last reroute: ready (0 ms)"
+        );
+        assert_eq!(
+            line(Some(RerouteTiming::Urgent { ms: 412 })),
+            "Last reroute: 412 ms"
+        );
+        assert_eq!(line(None), "Last reroute: none");
+    }
+
+    #[test]
+    fn distances_format() {
+        assert_eq!(format_distance(4.0), "0 m");
+        assert_eq!(format_distance(346.0), "350 m");
+        assert_eq!(format_distance(999.0), "1.0 km");
+        assert_eq!(format_distance(1234.0), "1.2 km");
+        assert_eq!(format_distance(12_300.0), "12.3 km");
+        assert_eq!(format_distance(-3.0), "0 m");
+    }
+
+    #[test]
+    fn miss_target_is_a_wrong_exit_at_the_junction() {
+        use brumie_core::geo::LonLat;
+        use brumie_core::routing::testgraph::{TestGraph, offset};
+        use brumie_core::routing::{
+            RouteOptions, RouteRequest, RoutingSection, SearchScratch, route as find_route,
+        };
+        let o = LonLat {
+            lon: 2.1,
+            lat: 48.1,
+        };
+        let at = |e, n| offset(o, e, n);
+        // West to a junction J, then a left turn north; straight on east is
+        // the wrong exit.
+        let mut t = TestGraph::new();
+        let w = t.node_at(at(-500.0, 0.0));
+        let j = t.node_at(at(0.0, 0.0));
+        let e = t.node_at(at(600.0, 0.0));
+        let n = t.node_at(at(0.0, 500.0));
+        t.way(w, j);
+        t.way(j, e);
+        t.way(j, n);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(-400.0, 3.0),
+            destination: at(0.0, 400.0),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        let r = find_route(&sec, &req, &mut SearchScratch::new()).expect("a route");
+        let left = r
+            .maneuvers
+            .iter()
+            .position(|m| m.kind == ManeuverKind::Left)
+            .expect("a left turn");
+        let mut g = Graph::new(&sec);
+        let (idx, exit) = miss_target(&mut g, &r, 0, 0).expect("a target");
+        assert_eq!(idx, r.maneuvers[left].shape_index, "at the junction");
+        assert!(!r.edges.contains(&exit), "not a route edge");
+        assert_eq!(wrong_exits(&mut g, &r, left as u32).first(), Some(&exit));
+        // Once the car is at the junction there is nothing left to miss.
+        assert!(miss_target(&mut g, &r, 0, idx).is_none());
+        assert!(miss_target(&mut g, &r, left as u32 + 1, 0).is_none());
+    }
+
+    /// The whole loop on the Clermont fixture with the real routing
+    /// threads: a missed turn, then the drive goes on to arrive.
+    #[test]
+    fn drive_arrives_after_a_missed_turn() {
+        use brumie_core::geo::LonLat;
+        use brumie_core::routing::{RouteOptions, SearchScratch, route_choices};
+        use brumie_host::{load_pack, read_public_key};
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const JAUDE: LonLat = LonLat {
+            lon: 3.0822,
+            lat: 45.7772,
+        };
+        const STATION: LonLat = LonLat {
+            lon: 3.1003,
+            lat: 45.7787,
+        };
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (0, read_public_key(&testdata.join("dev.pub")).unwrap());
+        let pack =
+            Arc::new(load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads"));
+        let workers = RoutingWorkers::spawn(pack.clone(), Arc::new(|| {}));
+        let src = pack.routing().expect("routing");
+        let options = RouteOptions::ALLOW_ALL;
+        let cards = route_choices(&src, JAUDE, STATION, options, &mut SearchScratch::new())
+            .expect("choices");
+        let trip = Trip {
+            destination: STATION,
+            route_type: RouteType::Fastest,
+            options,
+        };
+        let mut now = Instant::now();
+        let mut d = Drive::start(&src, cards[0].route.clone(), trip, &workers, 1, now);
+        for _ in 0..4 {
+            d.key(DriveKey::Faster, &src, &workers);
+        }
+        assert!(d.panel()[6].starts_with("×16 "), "{}", d.panel()[6]);
+        const MISS_AT: u32 = 3;
+        let (mut missed, mut switches) = (false, 0);
+        for _ in 0..3000 {
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+            while let Some(r) = workers.try_recv() {
+                d.accept(r, &workers);
+            }
+            if d.needs_follow() {
+                d.follow(&src);
+                switches += 1;
+            }
+            if !missed && d.state.maneuver.is_some_and(|m| m >= MISS_AT) {
+                d.key(DriveKey::MissTurn, &src, &workers);
+                assert!(!d.on_route_path, "the route has a turn to miss");
+                missed = true;
+            }
+            if !d.moving() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(missed);
+        assert!(switches >= 1, "the missed turn gave a new route");
+        assert!(d.driver.last_reroute().is_some());
+        assert_eq!(d.panel()[0], "Arrived");
+        // The lines: the route in navigation blue, then the dot.
+        let lines = d.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].color == NAV_BLUE && lines[0].width_px == 8.0);
+        assert!(lines[1].points.len() == 2 && lines[1].width_px == 16.0);
+    }
+}

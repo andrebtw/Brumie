@@ -4,6 +4,7 @@
 
 mod adapter;
 mod app;
+mod drive_ui;
 mod overlay;
 mod routing_ui;
 mod search_ui;

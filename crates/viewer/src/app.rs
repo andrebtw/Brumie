@@ -3,8 +3,9 @@
 //!
 //! Nothing here prints or logs map positions (project rule 1).
 
+use crate::drive_ui::{Drive, DriveKey};
 use crate::overlay::{Overlay, attribution_text, status_line};
-use crate::routing_ui::{ChoicesRequest, RouteUi, UiKey};
+use crate::routing_ui::{CardView, ChoicesRequest, RouteUi, UiKey};
 use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
 use brumie_core::geo::{project, unproject};
 use brumie_core::style::Style;
@@ -12,6 +13,7 @@ use brumie_core::view::Camera;
 use brumie_host::{Job, JobResult, LoadedPack, RoutingWorkers};
 use brumie_render_wgpu::MapRenderer;
 use std::sync::Arc;
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -54,6 +56,10 @@ pub struct App {
     dragging: bool,
     route_ui: RouteUi,
     search: SearchUi,
+    /// The simulated drive, while one runs.
+    drive: Option<Drive>,
+    /// Seed of the next drive's GPS noise.
+    drive_seed: u64,
     gfx: Option<Gfx>,
     error: Option<String>,
 }
@@ -80,6 +86,8 @@ impl App {
             dragging: false,
             route_ui: RouteUi::new(),
             search: SearchUi::new(),
+            drive: None,
+            drive_seed: 1,
             gfx: None,
             error: None,
         }
@@ -161,6 +169,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        self.tick_drive();
         let Some(g) = self.gfx.as_mut() else { return };
         let size = g.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -195,6 +204,15 @@ impl App {
         // Draw for the texture actually acquired, so the map fills it and
         // the overlay's bottom-right anchor is its real corner.
         let target = (frame.texture.width(), frame.texture.height());
+        // While driving, the panel replaces the route cards.
+        let cards = match &self.drive {
+            Some(d) => vec![CardView {
+                text: d.panel().join("\n"),
+                swatch: None,
+                selected: false,
+            }],
+            None => self.route_ui.cards(),
+        };
         self.camera.width = target.0;
         self.camera.height = target.1;
         self.camera.pixel_ratio = g.window.scale_factor();
@@ -225,18 +243,89 @@ impl App {
             self.is_night,
             &self.status,
             &self.attribution,
-            &self.route_ui.cards(),
+            &cards,
             self.search.view().as_ref(),
         );
         g.window.pre_present_notify();
         g.queue.present(frame);
+        // The car keeps moving until it arrives.
+        if self.drive.as_ref().is_some_and(Drive::moving) {
+            g.window.request_redraw();
+        }
     }
 
-    /// Sends the route lines to the renderer and redraws.
+    /// Sends the lines to the renderer and redraws: the drive's while one
+    /// runs, else the route choices.
     fn routes_changed(&mut self) {
         if let Some(g) = self.gfx.as_mut() {
-            g.map.set_overlay_lines(self.route_ui.lines());
+            let lines = match &self.drive {
+                Some(d) => d.lines(),
+                None => self.route_ui.lines(),
+            };
+            g.map.set_overlay_lines(lines);
             g.window.request_redraw();
+        }
+    }
+
+    /// Moves the simulated car by the time since the last frame.
+    fn tick_drive(&mut self) {
+        let Some(d) = self.drive.as_mut() else { return };
+        if !d.moving() {
+            return;
+        }
+        if d.tick(Instant::now(), &self.workers) {
+            self.drive_changed();
+        }
+    }
+
+    /// After the drive's state changed: the car follows a new route, and
+    /// the lines are sent again.
+    fn drive_changed(&mut self) {
+        let Some(d) = self.drive.as_mut() else { return };
+        if d.needs_follow() {
+            // Graph lookups only, no route search.
+            if let Some(src) = self.pack.routing() {
+                d.follow(&src);
+            }
+        }
+        self.routes_changed();
+    }
+
+    /// `d`: stops the drive, or starts one on the selected route. Stopping
+    /// drops the driver, so its jobs' late results are dropped too.
+    fn start_stop(&mut self) {
+        if self.drive.take().is_some() {
+            self.routes_changed();
+            return;
+        }
+        let (Some(route), Some(trip), Some(src)) = (
+            self.route_ui.selected_route(),
+            self.route_ui.trip(),
+            self.pack.routing(),
+        ) else {
+            return;
+        };
+        let seed = self.drive_seed;
+        self.drive_seed += 1;
+        self.drive = Some(Drive::start(
+            &src,
+            route.clone(),
+            trip,
+            &self.workers,
+            seed,
+            Instant::now(),
+        ));
+        self.routes_changed();
+    }
+
+    /// A drive key other than `d`, while a drive runs.
+    fn drive_key(&mut self, key: DriveKey) {
+        let Some(d) = self.drive.as_mut() else { return };
+        let Some(src) = self.pack.routing() else {
+            return;
+        };
+        if d.key(key, &src, &self.workers) {
+            self.drive_changed();
         }
     }
 
@@ -250,22 +339,32 @@ impl App {
         });
     }
 
-    /// Collects every finished job. Choices go to the route screen; the
-    /// navigation results have no drive to go to yet.
+    /// Collects every finished job. Choices go to the route screen, the
+    /// navigation results to the drive (dropped when none runs).
     fn drain_routing(&mut self) {
         let mut changed = false;
+        let mut drive_changed = false;
         while let Some(result) = self.workers.try_recv() {
-            if let JobResult::Choices {
-                id,
-                result,
-                search_ms,
-            } = result
-            {
-                eprintln!("route choices: {search_ms} ms");
-                changed |= self.route_ui.on_choices(id, result);
+            match result {
+                JobResult::Choices {
+                    id,
+                    result,
+                    search_ms,
+                } => {
+                    eprintln!("route choices: {search_ms} ms");
+                    changed |= self.route_ui.on_choices(id, result);
+                }
+                nav => {
+                    if let Some(d) = self.drive.as_mut() {
+                        d.accept(nav, &self.workers);
+                        drive_changed = true;
+                    }
+                }
             }
         }
-        if changed {
+        if drive_changed {
+            self.drive_changed();
+        } else if changed {
             self.routes_changed();
         }
     }
@@ -286,7 +385,11 @@ impl App {
         // The reference for ranking is the map centre; it stays in this
         // function and is never printed.
         let reference = unproject(self.camera.center);
-        match route_key(self.search.is_open(), named, text) {
+        let mut action = route_key(self.search.is_open(), named, text);
+        if self.drive.is_some() {
+            action = while_driving(action);
+        }
+        match action {
             KeyAction::None => {}
             KeyAction::Open => {
                 self.search.open(self.pack.search().is_some());
@@ -310,6 +413,8 @@ impl App {
                 self.is_night = !self.is_night;
                 self.request_redraw();
             }
+            KeyAction::Drive(DriveKey::StartStop) => self.start_stop(),
+            KeyAction::Drive(key) => self.drive_key(key),
             KeyAction::Route(key) => {
                 let has_routing = self.pack.routing().is_some();
                 let (changed, req) = self.route_ui.on_key(has_routing, key);
@@ -377,7 +482,7 @@ fn accepts_key(repeat: bool, search_open: bool, named: Option<SearchKey>) -> boo
 }
 
 /// What a key press does.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum KeyAction<'a> {
     None,
     /// `/`: open the search box.
@@ -388,6 +493,7 @@ enum KeyAction<'a> {
     Search(SearchKey),
     ToggleNight,
     Route(UiKey),
+    Drive(DriveKey),
 }
 
 /// Decides where a key goes. While the search box is open it takes every
@@ -416,8 +522,33 @@ fn route_key<'a>(
         KeyAction::Open
     } else if c.eq_ignore_ascii_case("n") {
         KeyAction::ToggleNight
+    } else if let Some(k) = drive_key(c) {
+        KeyAction::Drive(k)
     } else {
         ui_key(c).map_or(KeyAction::None, KeyAction::Route)
+    }
+}
+
+/// The drive key for a typed character. Shift+W gives "W" (turn off).
+fn drive_key(c: &str) -> Option<DriveKey> {
+    Some(match c {
+        "d" | "D" => DriveKey::StartStop,
+        "+" | "=" => DriveKey::Faster,
+        "-" => DriveKey::Slower,
+        "g" | "G" => DriveKey::Gps,
+        "w" => DriveKey::MissTurn,
+        "W" => DriveKey::TurnOff,
+        _ => return None,
+    })
+}
+
+/// A key action while a drive runs: `t` is the drive's toll toggle, and
+/// the route screen's other keys do nothing (its cards are hidden).
+fn while_driving(action: KeyAction<'_>) -> KeyAction<'_> {
+    match action {
+        KeyAction::Route(UiKey::Tolls) => KeyAction::Drive(DriveKey::Tolls),
+        KeyAction::Route(_) => KeyAction::None,
+        other => other,
     }
 }
 
@@ -627,5 +758,46 @@ mod tests {
             route_key(false, Some(SearchKey::Escape), None),
             KeyAction::None
         );
+    }
+
+    #[test]
+    fn drive_keys() {
+        for (t, k) in [
+            ("d", DriveKey::StartStop),
+            ("D", DriveKey::StartStop),
+            ("+", DriveKey::Faster),
+            ("=", DriveKey::Faster),
+            ("-", DriveKey::Slower),
+            ("g", DriveKey::Gps),
+            ("G", DriveKey::Gps),
+            ("w", DriveKey::MissTurn),
+            ("W", DriveKey::TurnOff),
+        ] {
+            assert_eq!(route_key(false, None, Some(t)), KeyAction::Drive(k), "{t}");
+            // The open search box still takes them as text.
+            assert_eq!(route_key(true, None, Some(t)), KeyAction::SearchText(t));
+        }
+        // `t` toggles the route screen's tolls, or the drive's while driving.
+        for t in ["t", "T"] {
+            let a = route_key(false, None, Some(t));
+            assert_eq!(a, KeyAction::Route(UiKey::Tolls));
+            assert_eq!(while_driving(a), KeyAction::Drive(DriveKey::Tolls));
+        }
+        // While driving, the route screen's other keys do nothing; drive,
+        // search and night keys are unchanged.
+        for k in [UiKey::Highways, UiKey::Digit(1), UiKey::Digit(6)] {
+            assert_eq!(while_driving(KeyAction::Route(k)), KeyAction::None);
+        }
+        for a in [
+            KeyAction::Drive(DriveKey::StartStop),
+            KeyAction::Drive(DriveKey::MissTurn),
+            KeyAction::Open,
+            KeyAction::ToggleNight,
+            KeyAction::SearchText("t"),
+            KeyAction::Search(SearchKey::Enter),
+            KeyAction::None,
+        ] {
+            assert_eq!(while_driving(a.clone()), a);
+        }
     }
 }

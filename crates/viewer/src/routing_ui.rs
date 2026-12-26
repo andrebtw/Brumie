@@ -204,15 +204,11 @@ impl RouteUi {
         matches!(self.pending, Some((_, s)) if s == self.slot()) && self.current().is_none()
     }
 
-    // Used by the simulated drive (Plan 4.2 Task 10).
-    #[allow(dead_code)]
     /// The selected route, if choices are shown.
     pub fn selected_route(&self) -> Option<&Route> {
         self.current_cards().get(self.selected).map(|c| &c.route)
     }
 
-    // Used by the simulated drive (Plan 4.2 Task 10).
-    #[allow(dead_code)]
     /// The trip to drive: the destination, the selected card's first route
     /// type and the current toggles.
     pub fn trip(&self) -> Option<Trip> {

@@ -4,7 +4,6 @@
 //! be tested without a car. Fixes are generated one at a time and handed to
 //! the caller; nothing here keeps, writes or replays them, and nothing
 //! prints.
-#![allow(dead_code)] // until the viewer UI uses the simulator
 
 use brumie_core::geo::LonLat;
 use brumie_core::nav::{Fix, exits_after};
@@ -52,7 +51,7 @@ fn delta_m(a: LonLat, b: LonLat) -> (f64, f64) {
 }
 
 /// `p` moved by metres east and north.
-fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
+pub(crate) fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
     LonLat {
         lon: p.lon + east_m / (M_PER_DEG * p.lat.to_radians().cos()),
         lat: p.lat + north_m / M_PER_DEG,
@@ -279,6 +278,12 @@ impl SimDrive {
 
     pub fn finished(&self) -> bool {
         self.seg >= self.path.speeds.len()
+    }
+
+    /// Index of the path point the car last passed (the first point of
+    /// its segment). A turn planned at a later point is still ahead.
+    pub fn point_index(&self) -> u32 {
+        u32::try_from(self.seg).unwrap_or(u32::MAX)
     }
 
     pub fn quality(&self) -> GpsQuality {
