@@ -309,6 +309,17 @@ Deferred findings (can wait):
 - viewer: redraw keeps running when the simulated car stops before
   Arrived; a surface Timeout/Occluded stops the drive loop until input;
   right-click/search still compute route choices during a drive.
+- Follow-ups review (2026-12-26): the measuring harness
+  (`crates/viewer/src/measure.rs`) copies about 60 lines of `Drive::key` /
+  `follow` (drift risk: share a helper), has no overall wall-time cap, and
+  its per-drive generation offset can be skewed by a late result of the
+  previous drive (timing only); its scratch figure is the keep cap, not an
+  in-search peak. Two-fix switch: no regression test yet for a no-heading
+  fix between two qualifying fixes, for held fixes neither counting nor
+  clearing, or for `drop_ready` clearing the candidate (mutation-checked
+  only); a reroute queued by the first qualifying fix is superseded by the
+  switch on the second (untested). Poor GPS still gave one false instant
+  switch on the long drive (two noisy fixes in a row on a wrong exit).
 - Plan deviation confirmed by the owner (2026-12-26): the ffi wrapper of
   the routing workers and `NavDriver` is built in Plan 4.4.
 
