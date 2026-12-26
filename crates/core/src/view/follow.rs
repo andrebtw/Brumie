@@ -90,6 +90,12 @@ impl FollowCamera {
         Self::default()
     }
 
+    /// Forgets the puck's screen point, so the next step glides in again.
+    /// Call it when follow mode is entered.
+    pub fn reset(&mut self) {
+        self.puck_px = None;
+    }
+
     /// Moves `camera` toward the follow pose by `dt_s` seconds (NaN or
     /// negative counts as 0, over [`MAX_STEP_S`] is clamped).
     pub fn step(&mut self, camera: &mut Camera, input: &FollowInput, dt_s: f64) {
@@ -131,6 +137,12 @@ impl FollowCamera {
                 _ => target,
             },
         };
+        // Far-away starts begin at most about one screen from the target.
+        let reach = f64::from(camera.width.max(camera.height));
+        let from = [
+            from[0].clamp(target[0] - reach, target[0] + reach),
+            from[1].clamp(target[1] - reach, target[1] + reach),
+        ];
         let at = [
             from[0] + (target[0] - from[0]) * enter,
             from[1] + (target[1] - from[1]) * enter,
@@ -280,5 +292,47 @@ mod tests {
         let p = c.pose();
         assert!(p.zoom.is_finite() && p.pitch_deg.is_finite());
         assert!(p.center.x.is_finite() && p.center.y.is_finite());
+    }
+
+    #[test]
+    fn far_start_still_converges() {
+        let mut c = cam();
+        c.zoom = 10.0;
+        c.center = WorldPoint { x: 0.52, y: 0.47 };
+        let mut f = FollowCamera::new();
+        let i = input(20.0);
+        f.step(&mut c, &i, 1.0 / 120.0);
+        run(&mut c, &mut f, &i, 3.0);
+        let [x, y] = c.world_to_screen(i.puck).expect("puck on screen");
+        let (tx, ty) = (W as f32 / 2.0, 0.75 * H as f32);
+        assert!(
+            (x - tx).abs() < 1.0 && (y - ty).abs() < 1.0,
+            "puck at ({x}, {y}) px, want ({tx}, {ty})"
+        );
+    }
+
+    #[test]
+    fn reset_glides_again() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        let i = input(0.0);
+        run(&mut c, &mut f, &i, 3.0);
+        // The user pans away, then re-enters follow mode.
+        c.pan_pixels(300.0, -200.0);
+        let moved = c.world_to_screen(i.puck).unwrap();
+        f.reset();
+        f.step(&mut c, &i, 1.0 / 120.0);
+        let after = c.world_to_screen(i.puck).unwrap();
+        let (tx, ty) = (W as f32 / 2.0, 0.75 * H as f32);
+        assert!(
+            (after[0] - tx).abs() > 100.0 || (after[1] - ty).abs() > 100.0,
+            "snapped to ({}, {}) px",
+            after[0],
+            after[1]
+        );
+        assert!((after[0] - moved[0]).abs() < 20.0 && (after[1] - moved[1]).abs() < 20.0);
+        run(&mut c, &mut f, &i, 3.0);
+        let [x, y] = c.world_to_screen(i.puck).unwrap();
+        assert!((x - tx).abs() < 1.0 && (y - ty).abs() < 1.0);
     }
 }
