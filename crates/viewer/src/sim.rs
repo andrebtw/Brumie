@@ -281,6 +281,12 @@ impl SimDrive {
         self.seg >= self.path.speeds.len()
     }
 
+    /// Lets the clock run `dt_s` seconds without moving the car or giving
+    /// fixes (after the drive stopped, so the puck can settle).
+    pub fn idle(&mut self, dt_s: f64) {
+        self.time_s += dt_s.max(0.0);
+    }
+
     /// The simulator's clock in milliseconds: the same clock as the fixes'
     /// `time_ms`, so time speeds scale it (a monotonic clock, not wall time).
     pub fn now_ms(&self) -> u64 {

@@ -96,6 +96,34 @@ impl FollowCamera {
         self.puck_px = None;
     }
 
+    /// True when `camera` has reached the follow pose for `input` (zoom
+    /// within 0.005, bearing and pitch within 0.05 degrees, the puck within
+    /// half a pixel of its place), so redrawing can stop until something
+    /// changes. False before the first [`Self::step`].
+    pub fn settled(&self, camera: &Camera, input: &FollowInput) -> bool {
+        let Some(at) = self.puck_px else {
+            return false;
+        };
+        let pose = camera.pose();
+        let target = [
+            0.5 * f64::from(camera.width),
+            PUCK_SCREEN_Y * f64::from(camera.height),
+        ];
+        let zoom_ok =
+            libm::fabs(pose.zoom - follow_zoom(input.speed_mps, input.distance_to_maneuver_m))
+                < 0.005;
+        let bearing_ok = !input.heading_deg.is_finite() || {
+            let diff = libm::fabs(libm::fmod(
+                f64::from(input.heading_deg) - pose.bearing_deg,
+                360.0,
+            ));
+            diff.min(360.0 - diff) < 0.05
+        };
+        let pitch_ok = libm::fabs(pose.pitch_deg - FOLLOW_PITCH_DEG) < 0.05;
+        let puck_ok = libm::hypot(at[0] - target[0], at[1] - target[1]) < 0.5;
+        zoom_ok && bearing_ok && pitch_ok && puck_ok
+    }
+
     /// Moves `camera` toward the follow pose by `dt_s` seconds (NaN or
     /// negative counts as 0, over [`MAX_STEP_S`] is clamped).
     pub fn step(&mut self, camera: &mut Camera, input: &FollowInput, dt_s: f64) {
@@ -187,6 +215,23 @@ mod tests {
             bearing_deg: 0.0,
             pitch_deg: 0.0,
         }
+    }
+
+    #[test]
+    fn settles_and_unsettles() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        let i = input(0.0);
+        assert!(!f.settled(&c, &i), "not before the first step");
+        f.step(&mut c, &i, 0.1);
+        assert!(!f.settled(&c, &i), "still gliding after one step");
+        for _ in 0..300 {
+            f.step(&mut c, &i, 0.1);
+        }
+        assert!(f.settled(&c, &i), "settled after 30 s");
+        assert!(!f.settled(&c, &input(90.0)), "a new heading unsettles");
+        f.reset();
+        assert!(!f.settled(&c, &i), "reset unsettles");
     }
 
     fn input(heading: f32) -> FollowInput {

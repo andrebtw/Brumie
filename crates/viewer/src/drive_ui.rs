@@ -26,6 +26,11 @@ const ROUTE_CASING_PX: f32 = 17.0;
 const TRAIL_WIDTH_PX: f32 = 14.0;
 /// How far a wrong turn drives before it ends (or a dead end does).
 pub(crate) const OFF_ROAD_M: f64 = 3000.0;
+/// Simulated seconds a finished path still delivers fixes, for arrival.
+const FINISH_GRACE_S: u64 = 5;
+/// Real seconds the clock runs on after the car stops (the puck's blend
+/// has a 0.25 s time constant).
+const SETTLE_S: f64 = 2.0;
 /// A longer frame (a stall, a hidden window) counts as this long, so the
 /// car never leaps ahead.
 const MAX_FRAME_S: f64 = 0.5;
@@ -218,6 +223,11 @@ pub struct Drive {
     glide_generation: u32,
     /// The generation whose route the simulator drives.
     driven_generation: u32,
+    /// The simulator's clock when its path ended.
+    finished_at_ms: Option<u64>,
+    /// Real seconds left to keep the clock running after the car stopped,
+    /// so the puck glides to its last place.
+    settle_left_s: f64,
     /// True while the simulator drives the current route point for point
     /// with no turn planned: `w` and `W` may plan one (they use the route's
     /// shape indexes).
@@ -244,6 +254,8 @@ impl Drive {
             driver,
             sim: SimDrive::new(path, seed),
             driven_generation: state.generation,
+            finished_at_ms: None,
+            settle_left_s: 0.0,
             state,
             speed: 0,
             last_tick: now,
@@ -258,9 +270,20 @@ impl Drive {
         self.driver.stop(workers);
     }
 
-    /// False once arrived: nothing moves any more.
+    /// False once arrived, or once the simulated path ended and its last
+    /// fixes had [`FINISH_GRACE_S`] simulated seconds to arrive (a dead end
+    /// after a missed turn never arrives): the car stops moving.
     pub fn moving(&self) -> bool {
         self.state.status != NavStatus::Arrived
+            && self
+                .finished_at_ms
+                .is_none_or(|t| self.sim.now_ms() < t + FINISH_GRACE_S * 1000)
+    }
+
+    /// True while a frame can still change: the car moves or the puck is
+    /// still settling. The viewer redraws continuously only then.
+    pub fn active(&self) -> bool {
+        self.moving() || self.settle_left_s > 0.0
     }
 
     /// Moves the car by the real time since the last tick times the time
@@ -271,8 +294,19 @@ impl Drive {
             .as_secs_f64()
             .min(MAX_FRAME_S);
         self.last_tick = now;
+        if !self.moving() {
+            // Stopped: only the clock runs, until the puck has settled.
+            self.sim.idle(dt);
+            self.settle_left_s = (self.settle_left_s - dt).max(0.0);
+            return false;
+        }
+        self.settle_left_s = SETTLE_S;
         let speed = f64::from(TIME_SPEEDS[self.speed]);
-        let Some(fix) = self.sim.advance(dt * speed) else {
+        let fix = self.sim.advance(dt * speed);
+        if self.sim.finished() && self.finished_at_ms.is_none() {
+            self.finished_at_ms = Some(self.sim.now_ms());
+        }
+        let Some(fix) = fix else {
             return false;
         };
         self.last_fix = Some(fix);
@@ -892,6 +926,62 @@ mod tests {
         );
     }
 
+    /// A drive whose path ended without arriving (a dead end after a missed
+    /// turn) stops moving, so the viewer's loop can idle.
+    #[test]
+    fn finished_sim_without_arrival_is_not_moving() {
+        use crate::sim::shift;
+        use brumie_core::routing::{RouteOptions, SearchScratch, route_choices};
+        use brumie_host::{load_pack, read_public_key};
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const JAUDE: LonLat = LonLat {
+            lon: 3.0822,
+            lat: 45.7772,
+        };
+        const STATION: LonLat = LonLat {
+            lon: 3.1003,
+            lat: 45.7787,
+        };
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (0, read_public_key(&testdata.join("dev.pub")).unwrap());
+        let pack =
+            Arc::new(load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads"));
+        let workers = RoutingWorkers::spawn(pack.clone(), Arc::new(|| {}));
+        let src = pack.routing().expect("routing");
+        let options = RouteOptions::ALLOW_ALL;
+        let cards = route_choices(&src, JAUDE, STATION, options, &mut SearchScratch::new())
+            .expect("choices");
+        let trip = Trip {
+            destination: STATION,
+            route_type: RouteType::Fastest,
+            options,
+        };
+        let mut now = Instant::now();
+        let mut d = Drive::start(&src, cards[0].route.clone(), trip, &workers, 1, now);
+        // A 60 m path far from the route that ends at once.
+        let a = shift(JAUDE, 0.0, 3000.0);
+        let path = SimPath::from_points(vec![a, shift(a, 60.0, 0.0)], vec![10.0]);
+        d.sim = SimDrive::new(path, 1);
+        let mut ticks = 0;
+        while d.moving() {
+            ticks += 1;
+            assert!(ticks < 400, "still moving after 40 s");
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+        }
+        assert_ne!(d.state.status, NavStatus::Arrived);
+        assert!(d.sim.finished());
+        // The clock runs on briefly, then the viewer may idle.
+        for _ in 0..30 {
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+        }
+        assert!(!d.active(), "idle after settling");
+    }
+
     /// The puck is drawn on the simulator's clock: at time speed 4 it
     /// advances four times as fast per real second as at speed 1.
     #[test]
@@ -926,7 +1016,7 @@ mod tests {
             options,
         };
         // Drives 5 real seconds at the given number of Faster presses.
-        let mut run = |presses: usize| {
+        let run = |presses: usize| {
             let mut now = Instant::now();
             let mut d = Drive::start(&src, cards[0].route.clone(), trip, &workers, 1, now);
             d.sim.set_quality(GpsQuality::Clean);

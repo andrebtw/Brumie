@@ -139,6 +139,8 @@ pub struct App {
     follow: Follow,
     /// Eased camera moves (rotate and tilt keys).
     motion: Motion,
+    /// Where the running eased move ends: repeated key presses add up.
+    ease_goal: CameraPose,
     last_frame: Option<Instant>,
     route_ui: RouteUi,
     search: SearchUi,
@@ -176,6 +178,12 @@ impl App {
             shift: false,
             follow: Follow::default(),
             motion: Motion::idle(),
+            ease_goal: CameraPose {
+                center,
+                zoom,
+                bearing_deg: 0.0,
+                pitch_deg: 0.0,
+            },
             last_frame: None,
             route_ui: RouteUi::new(),
             search: SearchUi::new(),
@@ -324,6 +332,7 @@ impl App {
         let motion_active = self.motion.step(&mut self.camera, dt);
         // The drive's lines and puck follow the simulator's clock, so they
         // are rebuilt every frame; the follow camera uses the same pose.
+        let mut follow_busy = false;
         if let Some(d) = self.drive.as_mut() {
             let (overlay, input) = d.frame(self.is_night);
             g.map.set_overlay(overlay);
@@ -331,6 +340,7 @@ impl App {
                 && let Some(input) = input
             {
                 self.follow.camera.step(&mut self.camera, &input, dt);
+                follow_busy = !self.follow.camera.settled(&self.camera, &input);
             }
         }
         let view = frame
@@ -367,7 +377,8 @@ impl App {
         // The car keeps moving until it arrives, an eased move runs, and
         // finished tiles left over after the upload budget need another
         // frame. Otherwise the loop waits for events.
-        if self.drive.as_ref().is_some_and(Drive::moving)
+        if self.drive.as_ref().is_some_and(Drive::active)
+            || follow_busy
             || motion_active
             || g.map.has_ready_tiles(&self.tiles)
         {
@@ -393,9 +404,6 @@ impl App {
     /// Moves the simulated car by the time since the last frame.
     fn tick_drive(&mut self) {
         let Some(d) = self.drive.as_mut() else { return };
-        if !d.moving() {
-            return;
-        }
         if d.tick(Instant::now(), &self.workers) {
             self.drive_changed();
         }
@@ -450,7 +458,12 @@ impl App {
     /// A camera key: `c` toggles follow mode (while driving), the rest move
     /// the camera by an eased step and end follow mode.
     fn camera_key(&mut self, key: CameraKey) {
-        match camera_target(self.camera.pose(), key) {
+        let base = if self.motion.is_active() {
+            self.ease_goal
+        } else {
+            self.camera.pose()
+        };
+        match camera_target(base, key) {
             None => {
                 if self.follow.on {
                     self.follow.leave();
@@ -462,6 +475,7 @@ impl App {
             Some(to) => {
                 self.follow.leave();
                 self.motion.ease_to(&self.camera, to, EASE_S);
+                self.ease_goal = to;
             }
         }
         self.request_redraw();
@@ -764,6 +778,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Right,
                 ..
             } => self.right_click(),
+            WindowEvent::Focused(false) => self.shift = false,
             WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
