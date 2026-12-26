@@ -9,7 +9,8 @@
 //! workers' generation when the driver started: results of an earlier
 //! driver's jobs (an earlier trip) never match this driver's, even though
 //! both sessions count generations and `seq` from 0. Drive one trip per
-//! workers at a time.
+//! workers at a time, and end it with [`NavDriver::stop`] so its queued
+//! jobs never start.
 use brumie_core::nav::{Fix, NavJob, NavJobKind, NavSession, NavState, Trip};
 use brumie_core::routing::Route;
 use std::sync::Arc;
@@ -132,6 +133,15 @@ impl NavDriver {
         self.session.state()
     }
 
+    /// Ends the drive: makes a generation above every one this driver used
+    /// current, so its queued jobs never start and the results of its
+    /// running ones are not sent. Dropping a driver cannot do this (it does
+    /// not hold the workers): call this instead.
+    pub fn stop(self, workers: &RoutingWorkers) {
+        let last = self.base.wrapping_add(self.session.generation());
+        workers.set_generation(last.wrapping_add(1));
+    }
+
     /// How the last route switch by a fix or a reroute came about; `None`
     /// before the first.
     pub fn last_reroute(&self) -> Option<RerouteTiming> {
@@ -211,10 +221,10 @@ impl NavDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::WorkerOptions;
     use crate::routing::tests::{
         STATION, first_junction, fixture, jaude_route, next, spawn_counted, trip,
     };
+    use crate::routing::{Gate, WorkerOptions};
     use brumie_core::geo::LonLat;
     use brumie_core::nav::{Fix, NavStatus};
     use brumie_core::routing::{Route, RouteOptions, RouteType, SearchScratch, route_from_edge};
@@ -353,6 +363,37 @@ mod tests {
             "last_reroute: {:?}",
             d.last_reroute()
         );
+    }
+
+    #[test]
+    fn stop_drops_the_drivers_queued_jobs() {
+        let gate = Gate::closed();
+        let (w, n) = spawn_counted(WorkerOptions {
+            bg_gate: Some(Arc::clone(&gate)),
+            ..WorkerOptions::default()
+        });
+        let pack = fixture();
+        let r = Arc::new(jaude_route(&pack));
+        let (m, _) = first_junction(&pack, &r);
+        // Queues the toll alternative, held by the gate.
+        let d = NavDriver::start((*r).clone(), trip(), &w);
+        d.stop(&w);
+        gate.open();
+        // A junction job of the generation now current goes behind it: the
+        // stopped driver's job, still queued, would start first.
+        let g = w.generation();
+        w.submit(Job::Junction {
+            generation: g,
+            seq: 0,
+            route: Arc::clone(&r),
+            maneuver: m,
+            trip: trip(),
+        });
+        match next(&w, &n) {
+            JobResult::Ready { generation, .. } => assert_eq!(generation, g),
+            other => panic!("a stopped driver's job ran: {other:?}"),
+        }
+        assert_eq!(w.bg_started(), 1, "only the junction job started");
     }
 
     #[test]

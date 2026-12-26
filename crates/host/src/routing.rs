@@ -294,18 +294,19 @@ impl fmt::Debug for JobResult {
                 .field("seq", seq)
                 .field("result", &HiddenRoute(result))
                 .finish(),
+            // The exit is an edge of the public pack: a position.
             JobResult::Ready {
                 generation,
                 seq,
                 maneuver,
-                exit,
                 result,
+                ..
             } => f
                 .debug_struct("Ready")
                 .field("generation", generation)
                 .field("seq", seq)
                 .field("maneuver", maneuver)
-                .field("exit", exit)
+                .field("exit", &format_args!("<hidden>"))
                 .field("result", &HiddenRoute(result))
                 .finish(),
         }
@@ -516,6 +517,12 @@ impl RoutingWorkers {
     /// The current generation (see [`Self::set_generation`]).
     pub(crate) fn generation(&self) -> u32 {
         lock(&self.shared.state).generation
+    }
+
+    /// Test only: jobs the background thread started.
+    #[cfg(test)]
+    pub(crate) fn bg_started(&self) -> usize {
+        self.shared.bg_started.load(Ordering::SeqCst)
     }
 
     /// The oldest result not taken yet.
@@ -775,8 +782,8 @@ pub(crate) mod tests {
     use brumie_core::geo::LonLat;
     use brumie_core::nav::{Trip, is_decision, wrong_exits};
     use brumie_core::routing::{
-        Graph, GraphId, Route, RouteError, RouteOptions, RouteRequest, RouteType, SearchScratch,
-        route,
+        Graph, GraphId, Route, RouteCard, RouteError, RouteOptions, RouteRequest, RouteType,
+        SearchScratch, route,
     };
     use std::path::Path;
     use std::sync::{Arc, Condvar, Mutex};
@@ -1085,6 +1092,66 @@ pub(crate) mod tests {
         }
         assert_eq!(received, 3);
         assert_eq!(n.count(), received);
+    }
+
+    #[test]
+    fn debug_hides_positions_and_exits() {
+        let r = Arc::new(jaude_route(&fixture()));
+        // Distinctive numbers: neither may show up in the text.
+        let exit = GraphId {
+            level: 2,
+            tile: 123_457,
+            index: 98_761,
+        };
+        let jobs = [
+            choices(1),
+            reroute_job(0, 1),
+            toll_job(0, 2),
+            junction_job(0, 3, &r, 1),
+        ];
+        let results = [
+            JobResult::Choices {
+                id: 1,
+                result: Ok(vec![RouteCard {
+                    types: vec![RouteType::Fastest],
+                    route: (*r).clone(),
+                }]),
+                search_ms: 4,
+            },
+            JobResult::Reroute {
+                generation: 0,
+                seq: 1,
+                result: Ok((*r).clone()),
+                search_ms: 4,
+            },
+            JobResult::TollAlternative {
+                generation: 0,
+                seq: 2,
+                result: Ok((*r).clone()),
+            },
+            JobResult::Ready {
+                generation: 0,
+                seq: 3,
+                maneuver: 1,
+                exit,
+                result: Ok((*r).clone()),
+            },
+        ];
+        let mut texts: Vec<String> = jobs.iter().map(|j| format!("{j:?}")).collect();
+        texts.extend(results.iter().map(|j| format!("{j:?}")));
+        let positions = [JAUDE, STATION, r.shape[0], r.shape[r.shape.len() / 2]];
+        for text in &texts {
+            assert!(text.contains("hidden"), "nothing hidden");
+            for p in positions {
+                let leaked =
+                    text.contains(&format!("{}", p.lon)) || text.contains(&format!("{}", p.lat));
+                assert!(!leaked, "a position leaked");
+            }
+            assert!(
+                !text.contains("123457") && !text.contains("98761"),
+                "the exit leaked"
+            );
+        }
     }
 
     #[test]
