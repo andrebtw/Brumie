@@ -84,11 +84,13 @@ pub struct MapView {
 /// - Pans and pinches compose, in arrival order, into one screen-space
 ///   transform `p -> scale * p + shift` (the map content's motion), applied
 ///   to the camera exactly as the calls in sequence would have been.
+/// - Rotation (sum, about the last anchor) and tilt (sum) come after the
+///   transform, in that order.
 /// - Then the motion request, if any. Only the last one counts: a fling or
 ///   an animated zoom replaces the running motion (as in `Motion`), a stop
 ///   cancels it, and each replaces an earlier queued request, so a stop
 ///   cancels a fling or zoom queued before it.
-/// - A pan or pinch after a queued fling turns it into a stop: a finger is
+/// - A pan, pinch, rotation or tilt after a queued fling turns it into a stop: a finger is
 ///   on the map again, so the fling (and any running motion) ends.
 ///
 /// The transform is applied before the motion request, so a fling or zoom
@@ -103,6 +105,16 @@ struct PendingInput {
     /// The last pinch's anchor: the scale is applied about it, so the zoom
     /// limits clamp around the fingers.
     anchor: [f32; 2],
+    /// The finger position after the last pan: the shift is applied as
+    /// `drag(last - shift, last)`, so on a tilted view the content under the
+    /// finger stays under it.
+    last: Option<[f32; 2]>,
+    /// Sum of the bearing changes, degrees.
+    bearing_delta: f64,
+    /// The last rotation's anchor.
+    rotate_anchor: [f32; 2],
+    /// Sum of the pitch changes, degrees.
+    tilt: f64,
     motion: Option<MotionRequest>,
 }
 
@@ -118,15 +130,39 @@ impl PendingInput {
         scale: 1.0,
         shift: [0.0, 0.0],
         anchor: [0.0, 0.0],
+        last: None,
+        bearing_delta: 0.0,
+        rotate_anchor: [0.0, 0.0],
+        tilt: 0.0,
         motion: None,
     };
 
-    fn pan(&mut self, dx: f32, dy: f32) {
-        if !(dx.is_finite() && dy.is_finite()) {
+    fn pan(&mut self, dx: f32, dy: f32, x: f32, y: f32) {
+        if !(dx.is_finite() && dy.is_finite() && x.is_finite() && y.is_finite()) {
             return;
         }
         self.shift[0] += f64::from(dx);
         self.shift[1] += f64::from(dy);
+        self.last = Some([x, y]);
+        self.finger_moved();
+    }
+
+    fn rotate(&mut self, finger_deg: f64, anchor: [f32; 2]) {
+        if !(finger_deg.is_finite() && anchor[0].is_finite() && anchor[1].is_finite()) {
+            return;
+        }
+        // The map follows the fingers: a clockwise twist turns the content
+        // clockwise, which is a falling bearing.
+        self.bearing_delta -= finger_deg;
+        self.rotate_anchor = anchor;
+        self.finger_moved();
+    }
+
+    fn tilt(&mut self, delta_deg: f64) {
+        if !delta_deg.is_finite() {
+            return;
+        }
+        self.tilt += delta_deg;
         self.finger_moved();
     }
 
@@ -167,7 +203,14 @@ impl PendingInput {
             dy -= ay * (1.0 - self.scale);
         }
         if dx != 0.0 || dy != 0.0 {
-            camera.pan_pixels(dx as f32, dy as f32);
+            let last = self.last.unwrap_or(self.anchor);
+            camera.drag([last[0] - dx as f32, last[1] - dy as f32], last);
+        }
+        if self.bearing_delta != 0.0 {
+            camera.rotate_about(self.bearing_delta, self.rotate_anchor);
+        }
+        if self.tilt != 0.0 {
+            camera.tilt_by(self.tilt);
         }
         match self.motion {
             None => {}
@@ -387,10 +430,27 @@ impl MapView {
         more
     }
 
-    /// Moves the map content by (`dx`, `dy`) screen px, as a finger drag.
-    /// Queued for the next frame; never waits for the render thread.
-    pub fn pan(&self, dx: f32, dy: f32) {
-        self.input().pan(dx, dy);
+    /// Moves the map content by (`dx`, `dy`) screen px, as a finger drag;
+    /// (`x`, `y`) is the finger position after the move. The ground point that
+    /// was under (`x - dx`, `y - dy`) ends under (`x`, `y`), also when the view
+    /// is tilted. Queued for the next frame; never waits for the render thread.
+    pub fn pan(&self, dx: f32, dy: f32, x: f32, y: f32) {
+        self.input().pan(dx, dy, x, y);
+    }
+
+    /// Two-finger twist about the screen point (`x`, `y`). `delta_deg` is the
+    /// fingers' rotation, positive = clockwise on screen; the map follows the
+    /// fingers, so the bearing changes by `-delta_deg` and the ground point
+    /// under the anchor stays put. Queued for the next frame; a non-finite
+    /// value is ignored.
+    pub fn rotate_by(&self, delta_deg: f32, x: f32, y: f32) {
+        self.input().rotate(f64::from(delta_deg), [x, y]);
+    }
+
+    /// Changes the pitch by `delta_deg` (positive = more tilt, clamped to
+    /// 0..=60). Queued for the next frame; a non-finite value is ignored.
+    pub fn tilt_by(&self, delta_deg: f32) {
+        self.input().tilt(f64::from(delta_deg));
     }
 
     /// Pinch: scales the map by `factor` about the screen point (`x`, `y`)
@@ -428,6 +488,16 @@ impl MapView {
         // Copy under the lock, compute outside it.
         let timer = *self.timer();
         timer.stats()
+    }
+
+    /// The camera bearing in degrees, wrapped to `[0, 360)`.
+    pub fn camera_bearing(&self) -> f64 {
+        self.lock().camera.effective_bearing()
+    }
+
+    /// The camera pitch in degrees, 0..=60.
+    pub fn camera_pitch(&self) -> f64 {
+        self.lock().camera.effective_pitch()
     }
 
     /// The camera zoom, for tests. The center is never exposed.
@@ -845,11 +915,11 @@ mod tests {
     fn pan_and_pinch_compose_like_sequential_calls() {
         let m = sized_map();
         let mut expected = camera(&m);
-        m.pan(10.0, 5.0);
+        m.pan(10.0, 5.0, 200.0, 150.0);
         m.zoom_by(2.0, 100.0, 50.0);
-        m.pan(-3.0, 4.0);
+        m.pan(-3.0, 4.0, 200.0, 150.0);
         m.zoom_by(0.8, 30.0, 60.0);
-        m.pan(7.0, -2.0);
+        m.pan(7.0, -2.0, 200.0, 150.0);
         expected.pan_pixels(10.0, 5.0);
         expected.zoom_at(2.0, [100.0, 50.0]);
         expected.pan_pixels(-3.0, 4.0);
@@ -861,6 +931,84 @@ mod tests {
         // The queue was drained: the next frame changes nothing.
         assert!(!m.render_frame(8_333_333));
         assert_close(camera(&m), expected);
+    }
+
+    #[test]
+    fn rotation_and_tilt_fold() {
+        let m = sized_map();
+        m.rotate_by(10.0, 100.0, 100.0);
+        m.rotate_by(5.0, 100.0, 100.0);
+        m.tilt_by(20.0);
+        assert!(!m.render_frame(0));
+        // Clockwise fingers turn the map clockwise: the bearing falls.
+        assert!(
+            (m.camera_bearing() - 345.0).abs() < 1e-9,
+            "{}",
+            m.camera_bearing()
+        );
+        assert!((m.camera_pitch() - 20.0).abs() < 1e-9);
+        m.tilt_by(100.0);
+        m.render_frame(8_333_333);
+        assert_eq!(m.camera_pitch(), 60.0);
+    }
+
+    #[test]
+    fn clockwise_finger_rotation_turns_the_map_clockwise() {
+        let m = sized_map();
+        let anchor = [200.0f32, 150.0];
+        let right = camera(&m).screen_to_world([260.0, 150.0]).unwrap();
+        let before = camera(&m).world_to_screen(right).unwrap();
+        m.rotate_by(10.0, anchor[0], anchor[1]);
+        m.render_frame(0);
+        let after = camera(&m).world_to_screen(right).unwrap();
+        // A point right of the anchor moves down on screen (y grows).
+        assert!(after[1] > before[1] + 1.0, "{before:?} -> {after:?}");
+        // The anchor's ground point does not move.
+        let a = camera(&m).screen_to_world(anchor).unwrap();
+        let a0 = camera(&m).world_to_screen(a).unwrap();
+        assert!((a0[0] - anchor[0]).abs() < 0.01 && (a0[1] - anchor[1]).abs() < 0.01);
+    }
+
+    #[test]
+    fn rotation_stops_a_queued_fling() {
+        let m = sized_map();
+        m.fling(3000.0, 0.0);
+        assert!(m.render_frame(0));
+        m.fling(2000.0, 0.0);
+        m.rotate_by(1.0, 10.0, 10.0);
+        assert!(!m.render_frame(8_333_333), "the fingers are down: no fling");
+        m.fling(2000.0, 0.0);
+        m.tilt_by(1.0);
+        assert!(!m.render_frame(16_666_667));
+    }
+
+    #[test]
+    fn flat_pan_is_unchanged() {
+        let m = sized_map();
+        let mut expected = camera(&m);
+        m.pan(10.0, 5.0, 33.0, 77.0);
+        m.pan(-4.0, 9.0, 40.0, 90.0);
+        expected.pan_pixels(10.0, 5.0);
+        expected.pan_pixels(-4.0, 9.0);
+        m.render_frame(0);
+        assert_close(camera(&m), expected);
+    }
+
+    #[test]
+    fn tilted_pan_keeps_the_content_under_the_finger() {
+        let m = sized_map();
+        m.tilt_by(50.0);
+        m.render_frame(0);
+        let c0 = camera(&m);
+        let (from, to) = ([150.0f32, 200.0], [170.0f32, 230.0]);
+        let ground = c0.screen_to_world(from).unwrap();
+        m.pan(20.0, 30.0, to[0], to[1]);
+        m.render_frame(8_333_333);
+        let s = camera(&m).world_to_screen(ground).unwrap();
+        assert!(
+            (s[0] - to[0]).abs() < 0.05 && (s[1] - to[1]).abs() < 0.05,
+            "{s:?}"
+        );
     }
 
     #[test]
@@ -878,8 +1026,12 @@ mod tests {
     fn ignores_non_finite_or_non_positive_input() {
         let m = sized_map();
         let before = camera(&m);
-        m.pan(f32::NAN, 1.0);
-        m.pan(1.0, f32::INFINITY);
+        m.pan(f32::NAN, 1.0, 0.0, 0.0);
+        m.pan(1.0, f32::INFINITY, 0.0, 0.0);
+        m.pan(1.0, 1.0, f32::NAN, 0.0);
+        m.rotate_by(f32::NAN, 0.0, 0.0);
+        m.rotate_by(1.0, f32::NAN, 0.0);
+        m.tilt_by(f32::INFINITY);
         m.zoom_by(0.0, 10.0, 10.0);
         m.zoom_by(-2.0, 10.0, 10.0);
         m.zoom_by(f32::INFINITY, 10.0, 10.0);
@@ -917,7 +1069,7 @@ mod tests {
         m.fling(3000.0, 0.0);
         assert!(m.render_frame(0));
         m.fling(2000.0, 0.0);
-        m.pan(5.0, 0.0);
+        m.pan(5.0, 0.0, 200.0, 150.0);
         assert!(!m.render_frame(8_333_333), "the finger is down: no fling");
         // Same for a pinch.
         m.fling(2000.0, 0.0);
@@ -928,7 +1080,7 @@ mod tests {
     #[test]
     fn fling_after_the_last_pan_keeps_flinging() {
         let m = sized_map();
-        m.pan(5.0, 0.0);
+        m.pan(5.0, 0.0, 200.0, 150.0);
         m.fling(2000.0, 0.0);
         assert!(m.render_frame(0));
     }
@@ -957,8 +1109,10 @@ mod tests {
             let m = Arc::clone(&m);
             std::thread::spawn(move || {
                 m.stop_motion();
-                m.pan(1.0, 2.0);
+                m.pan(1.0, 2.0, 3.0, 4.0);
                 m.zoom_by(1.2, 3.0, 4.0);
+                m.rotate_by(1.0, 3.0, 4.0);
+                m.tilt_by(1.0);
                 m.animate_zoom_by(2.0, 5.0, 6.0);
                 m.fling(100.0, 0.0);
                 let stats = m.frame_stats();

@@ -10,6 +10,9 @@ pub use motion::{
     FLING_MIN_SPEED_PX_S, FLING_TIME_CONSTANT_S, MAX_STEP_S, Motion, ZOOM_ANIMATION_S,
 };
 
+/// Default duration of an eased camera move ([`Motion::ease_to`]).
+pub const EASE_S: f64 = 0.35;
+
 /// Highest camera zoom.
 pub const MAX_CAMERA_ZOOM: f64 = 20.0;
 /// Hard bound on the number of tiles [`Camera::visible_tiles`] returns.
@@ -49,6 +52,16 @@ pub struct Camera {
     pub bearing_deg: f64,
     /// 0 = looking straight down, up to [`MAX_PITCH_DEG`]. Use
     /// [`Camera::effective_pitch`] to read it.
+    pub pitch_deg: f64,
+}
+
+/// The four numbers that place a camera: where it looks, how close, which way
+/// is up and how far it is tilted. Size and pixel ratio are not part of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPose {
+    pub center: WorldPoint,
+    pub zoom: f64,
+    pub bearing_deg: f64,
     pub pitch_deg: f64,
 }
 
@@ -102,6 +115,28 @@ impl Camera {
         } else {
             1.0
         }
+    }
+
+    /// The sanitized pose: center inside the world, zoom and pitch clamped,
+    /// bearing wrapped to `[0, 360)`.
+    pub fn pose(&self) -> CameraPose {
+        CameraPose {
+            center: self.center_clamped(),
+            zoom: clamp_zoom(self.zoom),
+            bearing_deg: self.effective_bearing(),
+            pitch_deg: self.effective_pitch(),
+        }
+    }
+
+    /// Sets the pose, sanitizing every field as [`Camera::pose`] does.
+    pub fn set_pose(&mut self, p: CameraPose) {
+        self.center = WorldPoint {
+            x: clamp_unit(p.center.x),
+            y: clamp_unit(p.center.y),
+        };
+        self.zoom = clamp_zoom(p.zoom);
+        self.bearing_deg = wrap_bearing(p.bearing_deg);
+        self.pitch_deg = clamp_pitch(p.pitch_deg);
     }
 
     /// Screen pixels per world unit.

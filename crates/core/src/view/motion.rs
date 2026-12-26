@@ -2,7 +2,8 @@
 //! Camera motion stepped once per frame: finger fling and animated zoom.
 //! No allocation, no clock: the caller passes the frame time.
 
-use super::{Camera, MAX_CAMERA_ZOOM};
+use super::{Camera, CameraPose, MAX_CAMERA_ZOOM};
+use crate::geo::WorldPoint;
 
 /// Fling decay: speed is `v0 * e^(-t / tau)`.
 pub const FLING_TIME_CONSTANT_S: f64 = 0.325;
@@ -13,11 +14,22 @@ pub const ZOOM_ANIMATION_S: f64 = 0.25;
 /// Largest frame time one [`Motion::step`] accepts; longer steps are clamped.
 pub const MAX_STEP_S: f64 = 0.1;
 
+/// Most pieces one fling step is split into.
+const MAX_FLING_PIECES: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     None,
     Fling {
         v: [f64; 2],
+    },
+    Ease {
+        from: CameraPose,
+        to: CameraPose,
+        /// Signed shortest bearing change, degrees.
+        bearing_delta: f64,
+        elapsed: f64,
+        duration: f64,
     },
     Zoom {
         anchor: [f32; 2],
@@ -95,6 +107,37 @@ impl Motion {
         };
     }
 
+    /// Starts an eased move of the camera to `to`, replacing any running
+    /// motion. Ease-out cubic over `duration_s` (callers use
+    /// [`super::EASE_S`]): center linear in world space, zoom and pitch
+    /// linear, bearing along the shorter arc. The last step sets exactly `to`
+    /// (sanitized as `Camera::set_pose`). A duration that is not finite and
+    /// > 0 jumps to `to` on the next step.
+    pub fn ease_to(&mut self, camera: &Camera, to: CameraPose, duration_s: f64) {
+        let from = camera.pose();
+        let mut probe = *camera;
+        probe.set_pose(to);
+        let to = probe.pose();
+        let mut delta = (to.bearing_deg - from.bearing_deg) % 360.0;
+        if delta > 180.0 {
+            delta -= 360.0;
+        } else if delta < -180.0 {
+            delta += 360.0;
+        }
+        let duration = if duration_s.is_finite() && duration_s > 0.0 {
+            duration_s
+        } else {
+            0.0
+        };
+        self.state = State::Ease {
+            from,
+            to,
+            bearing_delta: delta,
+            elapsed: 0.0,
+            duration,
+        };
+    }
+
     pub fn stop(&mut self) {
         self.state = State::None;
     }
@@ -118,12 +161,49 @@ impl Motion {
             State::Fling { v } => {
                 let decay = libm::exp(-dt / FLING_TIME_CONSTANT_S);
                 let k = FLING_TIME_CONSTANT_S * (1.0 - decay);
-                camera.pan_pixels((v[0] * k) as f32, (v[1] * k) as f32);
+                // A tilted drag ignores a start point above the horizon, so a
+                // big step is split into pieces of at most a quarter of the
+                // short screen side (at most MAX_FLING_PIECES).
+                let (dx, dy) = (v[0] * k, v[1] * k);
+                let limit = (camera.width.min(camera.height) as f64 / 4.0).max(1.0);
+                let len = libm::sqrt(dx * dx + dy * dy);
+                let n = (libm::ceil(len / limit) as usize).clamp(1, MAX_FLING_PIECES);
+                let (px, py) = ((dx / n as f64) as f32, (dy / n as f64) as f32);
+                for _ in 0..n {
+                    camera.pan_pixels(px, py);
+                }
                 v[0] *= decay;
                 v[1] *= decay;
                 let speed = libm::sqrt(v[0] * v[0] + v[1] * v[1]);
                 if speed < FLING_MIN_SPEED_PX_S as f64 {
                     self.state = State::None;
+                }
+            }
+            State::Ease {
+                from,
+                to,
+                bearing_delta,
+                elapsed,
+                duration,
+            } => {
+                *elapsed += dt;
+                if *elapsed >= *duration {
+                    let to = *to;
+                    camera.set_pose(to);
+                    self.state = State::None;
+                } else {
+                    let u = 1.0 - *elapsed / *duration;
+                    let t = 1.0 - u * u * u;
+                    let lerp = |a: f64, b: f64| a + (b - a) * t;
+                    camera.set_pose(CameraPose {
+                        center: WorldPoint {
+                            x: lerp(from.center.x, to.center.x),
+                            y: lerp(from.center.y, to.center.y),
+                        },
+                        zoom: lerp(from.zoom, to.zoom),
+                        bearing_deg: from.bearing_deg + *bearing_delta * t,
+                        pitch_deg: lerp(from.pitch_deg, to.pitch_deg),
+                    });
                 }
             }
             State::Zoom {
@@ -289,6 +369,101 @@ mod tests {
         for dt in [-1.0, f64::NAN] {
             assert!(m1.step(&mut a, dt));
             assert_eq!(a, snap);
+        }
+    }
+
+    fn pose(x: f64, zoom: f64, bearing: f64, pitch: f64) -> CameraPose {
+        CameraPose {
+            center: WorldPoint { x, y: 0.5 },
+            zoom,
+            bearing_deg: bearing,
+            pitch_deg: pitch,
+        }
+    }
+
+    #[test]
+    fn ease_ends_exactly_on_target() {
+        let mut c = cam(12.0);
+        c.bearing_deg = 350.0;
+        let target = pose(0.52, 14.0, 370.0, 40.0);
+        let mut m = Motion::idle();
+        m.ease_to(&c, target, crate::view::EASE_S);
+        assert!(m.is_active());
+        let mut t = 0.0;
+        let mut last_zoom = 12.0;
+        while m.step(&mut c, 0.02) {
+            t += 0.02;
+            assert!(t < 1.0, "ease did not end");
+            assert!(c.zoom >= last_zoom, "ease-out never goes back");
+            last_zoom = c.zoom;
+        }
+        assert!(t >= crate::view::EASE_S - 0.03);
+        let mut want = target;
+        want.bearing_deg = 10.0;
+        assert_eq!(c.pose(), want);
+    }
+
+    #[test]
+    fn ease_turns_the_short_way() {
+        let mut c = cam(12.0);
+        c.bearing_deg = 350.0;
+        let mut m = Motion::idle();
+        m.ease_to(&c, pose(0.5, 12.0, 10.0, 0.0), 0.35);
+        let mut steps = 0;
+        while m.step(&mut c, 0.01) {
+            let b = c.effective_bearing();
+            assert!(b >= 350.0 || b <= 10.0, "bearing {b} went the long way");
+            steps += 1;
+        }
+        assert!(steps > 5);
+        assert_eq!(c.effective_bearing(), 10.0);
+        // And the other direction.
+        c.bearing_deg = 10.0;
+        m.ease_to(&c, pose(0.5, 12.0, 350.0, 0.0), 0.35);
+        while m.step(&mut c, 0.01) {
+            let b = c.effective_bearing();
+            assert!(b >= 350.0 || b <= 10.0, "bearing {b} went the long way");
+        }
+        assert_eq!(c.effective_bearing(), 350.0);
+    }
+
+    #[test]
+    fn ease_sanitizes_a_bad_target() {
+        let mut c = cam(12.0);
+        let mut m = Motion::idle();
+        m.ease_to(&c, pose(f64::NAN, f64::NAN, f64::NAN, 89.0), f64::NAN);
+        run_to_idle(&mut m, &mut c);
+        assert_eq!(c.pose().pitch_deg, 60.0);
+        assert_eq!(c.pose().bearing_deg, 0.0);
+        assert_eq!(c.pose().zoom, 0.0);
+    }
+
+    #[test]
+    fn fling_works_when_tilted() {
+        for v in [[300.0, 1000.0], [0.0, 9000.0], [-9000.0, 9000.0]] {
+            let mut c = cam(12.0);
+            c.pitch_deg = 45.0;
+            c.height = 100; // tiny screen: one step is bigger than the screen
+            let before = c.center;
+            let mut m = Motion::idle();
+            m.fling(v);
+            let mut n = 0;
+            while m.step(&mut c, MAX_STEP_S) {
+                n += 1;
+                assert!(n < 1000);
+            }
+            assert!(!m.is_active());
+            let d = (c.center.x - before.x).abs() + (c.center.y - before.y).abs();
+            assert!(d > 0.0, "a tilted fling must move the center");
+            // The travel matches the flat case in screen px at the center
+            // (within the perspective error): not silently shortened.
+            let mut flat = cam(12.0);
+            flat.height = 100;
+            let mut m2 = Motion::idle();
+            m2.fling(v);
+            while m2.step(&mut flat, MAX_STEP_S) {}
+            let df = (flat.center.x - before.x).abs() + (flat.center.y - before.y).abs();
+            assert!(d > 0.8 * df, "tilted travel {d} vs flat {df}");
         }
     }
 

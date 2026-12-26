@@ -5,13 +5,16 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.Velocity
+import kotlin.math.atan2
 import org.brumie.ffi.MapView
 
 /**
@@ -22,8 +25,12 @@ import org.brumie.ffi.MapView
  * - First down: stops a fling or zoom animation.
  * - One finger: nothing until it moves past the touch slop, then it drags the map (the whole
  *   move, so the map stays under the finger).
- * - Two or more fingers: pan by the centroid's move and zoom about the centroid. A finger
- *   left after a pinch keeps dragging, with no slop.
+ * - Two fingers: [TwoFingerGesture] decides once. Both fingers moving up or down together
+ *   (side by side, same distance apart) tilt the map, 0.3 degrees per dp of the centroid's
+ *   move, up = more tilt. Anything else pans by the centroid's move, zooms about the centroid
+ *   and rotates about it (the map follows the fingers) once the twist passes 8 degrees.
+ *   Three or more fingers pan and zoom only. A finger left after a pinch keeps dragging,
+ *   with no slop.
  * - Last up after a one-finger drag: fling with the finger's velocity (px/s). The map ignores
  *   a slow release.
  * - A tap (no drag, no second finger, shorter than a long press) followed by a second tap that
@@ -46,6 +53,7 @@ internal fun Modifier.mapGestures(
     var tapPosition = Offset.Zero
     var tapValid = false
     val maxFling = viewConfiguration.maximumFlingVelocity
+    val pxPerDp = density
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
@@ -65,6 +73,13 @@ internal fun Modifier.mapGestures(
         // A one-finger drag since the last change of finger count: only that can fling.
         var singleDrag = false
         var lastPosition = down.position
+        // Two-finger gesture state; reset whenever the pressed pointers change.
+        var twoFingers = TwoFingerGesture(viewConfiguration.touchSlop)
+        var twoIds: Pair<PointerId, PointerId>? = null
+        var start1 = Offset.Zero
+        var start2 = Offset.Zero
+        var startSpan = 1f
+        var rotationTotal = 0f
         var lastTime = down.uptimeMillis
 
         while (true) {
@@ -78,7 +93,7 @@ internal fun Modifier.mapGestures(
                     // The release can carry a last move.
                     val delta = up.positionChange()
                     if (dragging && delta != Offset.Zero) {
-                        map.pan(delta.x, delta.y)
+                        map.pan(delta.x, delta.y, up.position.x, up.position.y)
                         frames.requestFrame()
                         up.consume()
                     }
@@ -90,17 +105,71 @@ internal fun Modifier.mapGestures(
                 dragging = true
                 singleDrag = false
                 velocity.resetTracking()
-                val zoom = event.calculateZoom()
-                val pan = event.calculatePan()
                 val centroid = event.calculateCentroid(useCurrent = true)
-                // Pan first, then zoom about the current centroid: the content that was under
-                // the previous centroid ends up under the current one, scaled about it.
-                if (pan != Offset.Zero) map.pan(pan.x, pan.y)
-                if (zoom != 1f && centroid != Offset.Unspecified) map.zoomBy(zoom, centroid.x, centroid.y)
-                if (zoom != 1f || pan != Offset.Zero) frames.requestFrame()
+                val fingers = event.changes.filter { it.pressed }
+                val ids = fingers[0].id to fingers[1].id
+                if (pressed == 2 && ids != twoIds) {
+                    // A new pair of fingers: a new gesture.
+                    twoIds = ids
+                    twoFingers = TwoFingerGesture(viewConfiguration.touchSlop)
+                    start1 = fingers[0].position
+                    start2 = fingers[1].position
+                    startSpan = (start2 - start1).getDistance().coerceAtLeast(1f)
+                    rotationTotal = 0f
+                } else if (pressed > 2) {
+                    twoIds = null
+                }
+                val pan = event.calculatePan()
+                if (pressed == 2) {
+                    val p1 = fingers[0].position
+                    val p2 = fingers[1].position
+                    val line = p2 - p1
+                    val rotation = event.calculateRotation()
+                    rotationTotal += rotation
+                    val mode = twoFingers.classify(
+                        dy1 = p1.y - start1.y,
+                        dy2 = p2.y - start2.y,
+                        dx1 = p1.x - start1.x,
+                        dx2 = p2.x - start2.x,
+                        fingerAngleDeg = Math.toDegrees(atan2(line.y, line.x).toDouble()).toFloat(),
+                        spanRatio = line.getDistance() / startSpan,
+                        rotationDeg = rotationTotal,
+                    )
+                    when (mode) {
+                        TwoFingerGesture.Mode.Undecided -> {}
+                        TwoFingerGesture.Mode.Tilt -> {
+                            if (pan.y != 0f) {
+                                map.tiltBy(TwoFingerGesture.tiltDegrees(pan.y, pxPerDp))
+                                frames.requestFrame()
+                            }
+                        }
+                        TwoFingerGesture.Mode.PinchRotate -> {
+                            val zoom = event.calculateZoom()
+                            if (centroid != Offset.Unspecified) {
+                                // Pan first, then zoom and rotate about the current centroid:
+                                // the content that was under the previous centroid ends up
+                                // under the current one.
+                                if (pan != Offset.Zero) map.pan(pan.x, pan.y, centroid.x, centroid.y)
+                                if (zoom != 1f) map.zoomBy(zoom, centroid.x, centroid.y)
+                                val turn = twoFingers.rotationToApply(rotation)
+                                if (turn != 0f) map.rotateBy(turn, centroid.x, centroid.y)
+                                if (zoom != 1f || pan != Offset.Zero || turn != 0f) frames.requestFrame()
+                            }
+                        }
+                    }
+                } else {
+                    // Three or more fingers: pan and zoom only.
+                    val zoom = event.calculateZoom()
+                    if (centroid != Offset.Unspecified) {
+                        if (pan != Offset.Zero) map.pan(pan.x, pan.y, centroid.x, centroid.y)
+                        if (zoom != 1f) map.zoomBy(zoom, centroid.x, centroid.y)
+                        if (zoom != 1f || pan != Offset.Zero) frames.requestFrame()
+                    }
+                }
                 event.changes.forEach { if (it.positionChange() != Offset.Zero) it.consume() }
                 continue
             }
+            twoIds = null
             val change = event.changes.first { it.pressed }
             val delta = change.positionChange()
             velocity.addPosition(change.uptimeMillis, change.position)
@@ -109,9 +178,9 @@ internal fun Modifier.mapGestures(
                 slop += delta
                 if (slop.getDistance() <= viewConfiguration.touchSlop) continue
                 dragging = true
-                map.pan(slop.x, slop.y)
+                map.pan(slop.x, slop.y, change.position.x, change.position.y)
             } else {
-                map.pan(delta.x, delta.y)
+                map.pan(delta.x, delta.y, change.position.x, change.position.y)
             }
             singleDrag = true
             frames.requestFrame()
