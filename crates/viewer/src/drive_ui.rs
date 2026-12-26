@@ -365,6 +365,9 @@ impl Drive {
             .follow(path, self.state.matched.map(|m| m.shape_index));
         self.driven_generation = self.state.generation;
         self.on_route_path = true;
+        // A new path: the car moves again, whatever the old one's end was.
+        self.finished_at_ms = None;
+        self.settle_left_s = 0.0;
     }
 
     /// Acts on a key other than [`DriveKey::StartStop`]. True when the
@@ -910,6 +913,23 @@ mod tests {
         assert!(switches >= 1, "the missed turn gave a new route");
         assert!(d.driver.last_reroute().is_some());
         assert_eq!(d.panel()[0], "Arrived");
+        // The puck settles at the end of the route (2 s of idle run-on).
+        for _ in 0..25 {
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+            d.pose(d.now_ms());
+        }
+        let pose = d.pose(d.now_ms()).expect("a pose");
+        let route = d.driver.route();
+        let line_m = route.shape.windows(2).fold(0.0, |m, w| {
+            let k = ((w[0].lat + w[1].lat) / 2.0).to_radians().cos();
+            m + ((w[0].lon - w[1].lon) * k).hypot(w[0].lat - w[1].lat) * 111_194.93
+        });
+        assert!(
+            (pose.along_m - line_m).abs() < 1.0,
+            "puck {:.1} m along, route {line_m:.1} m",
+            pose.along_m
+        );
         // Arrived: the whole route is driven, the rest is a point at the end.
         let (o, _) = d.frame(false);
         assert_eq!(o.lines.len(), 2);
@@ -980,6 +1000,15 @@ mod tests {
             d.tick(now, &workers);
         }
         assert!(!d.active(), "idle after settling");
+        // A late reroute gives the car a new path: it moves on, and the old
+        // path's end does not stop it 5 s later.
+        d.follow(&src);
+        assert!(d.moving() && d.finished_at_ms.is_none());
+        for _ in 0..100 {
+            now += Duration::from_millis(100);
+            d.tick(now, &workers);
+        }
+        assert!(d.moving(), "still driving 10 s into the new path");
     }
 
     /// The puck is drawn on the simulator's clock: at time speed 4 it

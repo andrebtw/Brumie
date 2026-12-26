@@ -92,7 +92,10 @@ impl Glide {
         };
         match matched {
             Some(m) => {
-                let along = if m.along_m.is_finite() {
+                // Arrived means at the destination, whatever the last match.
+                let along = if state.status == NavStatus::Arrived {
+                    self.line.length_m()
+                } else if m.along_m.is_finite() {
                     m.along_m.clamp(0.0, self.line.length_m())
                 } else {
                     0.0
@@ -247,6 +250,22 @@ mod tests {
             &state(NavStatus::OnRoute, Some(along)),
             &fix(along, speed, t),
         );
+    }
+
+    #[test]
+    fn glide_arrived_goes_to_the_end() {
+        let mut g = Glide::new(&route());
+        on(&mut g, 900.0, 0.0, 0);
+        g.at(0);
+        g.on_fix(
+            &state(NavStatus::Arrived, Some(960.0)),
+            &fix(960.0, 0.0, 1000),
+        );
+        for t in (1050..=4000).step_by(50) {
+            g.at(t);
+        }
+        let a = g.at(4000).unwrap().along_m;
+        assert!((a - 1000.0).abs() < 0.5, "{a}");
     }
 
     #[test]
