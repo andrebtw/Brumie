@@ -6,12 +6,10 @@
 //! or formats a position, a click or a shape (project rule 1).
 
 use brumie_core::geo::{LonLat, WorldPoint, project, unproject};
-use brumie_core::routing::{
-    RouteCard, RouteError, RouteOptions, RouteType, RoutingSource, SearchScratch, route_choices,
-};
+use brumie_core::nav::Trip;
+use brumie_core::routing::{Route, RouteCard, RouteError, RouteOptions, RouteType};
 use brumie_core::style::route_color;
 use brumie_render_wgpu::OverlayLine;
-use std::time::Instant;
 
 /// Line width of the selected route and of the others, in pixels.
 const SELECTED_WIDTH_PX: f32 = 8.0;
@@ -45,6 +43,16 @@ enum Stage {
 
 type Choices = Result<Vec<RouteCard>, RouteError>;
 
+/// A request for the routing workers: the choices for these ends and toggles,
+/// answered later through [`RouteUi::on_choices`] with the same `id`.
+#[derive(Clone, Copy)]
+pub struct ChoicesRequest {
+    pub id: u64,
+    pub from: LonLat,
+    pub to: LonLat,
+    pub options: RouteOptions,
+}
+
 pub struct RouteUi {
     stage: Stage,
     /// Result for the current start and end, one per toggle combination
@@ -54,7 +62,9 @@ pub struct RouteUi {
     options: RouteOptions,
     /// Index among the cards of the current setting.
     selected: usize,
-    scratch: SearchScratch,
+    /// The request in flight (id, slot of its toggle combination).
+    pending: Option<(u64, usize)>,
+    next_id: u64,
 }
 
 impl Default for RouteUi {
@@ -97,7 +107,8 @@ impl RouteUi {
             notice: None,
             options: RouteOptions::ALLOW_ALL,
             selected: 0,
-            scratch: SearchScratch::new(),
+            pending: None,
+            next_id: 1,
         }
     }
 
@@ -106,6 +117,7 @@ impl RouteUi {
         self.saved = [None, None, None, None];
         self.notice = None;
         self.selected = 0;
+        self.pending = None;
     }
 
     /// Tells the user the open pack has no routing data. Call instead of
@@ -115,22 +127,30 @@ impl RouteUi {
         self.notice = Some("This pack has no routing data");
     }
 
-    /// First click sets the start, the second sets the end and computes the
-    /// choices, the third clears both. Returns true (the screen changed).
-    pub fn on_right_click(&mut self, src: &dyn RoutingSource, at: WorldPoint) -> bool {
+    /// First click sets the start, the second sets the end and asks for the
+    /// choices, the third clears both. The screen always changed; the request
+    /// (second click only) goes to the routing workers.
+    pub fn on_right_click(&mut self, has_routing: bool, at: WorldPoint) -> Option<ChoicesRequest> {
+        if !has_routing {
+            self.no_routing();
+            return None;
+        }
         match self.stage {
             Stage::Empty => {
                 self.clear();
                 self.stage = Stage::HasStart(unproject(at));
+                None
             }
             Stage::HasStart(from) => {
                 let to = unproject(at);
                 self.stage = Stage::Done { from, to };
-                self.compute(src, from, to);
+                Some(self.request(from, to))
             }
-            Stage::Done { .. } => self.clear(),
+            Stage::Done { .. } => {
+                self.clear();
+                None
+            }
         }
-        true
     }
 
     /// The start point when exactly one click was made.
@@ -142,23 +162,69 @@ impl RouteUi {
     }
 
     /// Shows the routes from `from` to `to`, replacing whatever was there.
-    pub fn set_route(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
+    pub fn set_route(&mut self, from: LonLat, to: LonLat) -> ChoicesRequest {
         self.clear();
         self.stage = Stage::Done { from, to };
-        self.compute(src, from, to);
+        self.request(from, to)
     }
 
-    /// Computes the choices for the current toggles and saves them.
-    fn compute(&mut self, src: &dyn RoutingSource, from: LonLat, to: LonLat) {
-        let t0 = Instant::now();
-        let result = route_choices(src, from, to, self.options, &mut self.scratch);
-        eprintln!(
-            "route choices: {} searches in {} ms",
-            RouteType::ALL.len(),
-            t0.elapsed().as_millis()
-        );
+    /// Marks the choices for the current toggles as pending.
+    fn request(&mut self, from: LonLat, to: LonLat) -> ChoicesRequest {
+        let id = self.next_id;
+        self.next_id += 1;
         self.selected = 0;
-        self.saved[self.slot()] = Some(result);
+        self.pending = Some((id, self.slot()));
+        ChoicesRequest {
+            id,
+            from,
+            to,
+            options: self.options,
+        }
+    }
+
+    /// Takes the workers' answer. False when `id` is not the pending request
+    /// (a newer one replaced it): the result is dropped.
+    pub fn on_choices(&mut self, id: u64, result: Choices) -> bool {
+        let Some((pending, slot)) = self.pending else {
+            return false;
+        };
+        if pending != id {
+            return false;
+        }
+        self.pending = None;
+        if slot == self.slot() {
+            self.selected = 0;
+        }
+        self.saved[slot] = Some(result);
+        true
+    }
+
+    /// True while the choices for the current toggles are being computed.
+    fn computing(&self) -> bool {
+        matches!(self.pending, Some((_, s)) if s == self.slot()) && self.current().is_none()
+    }
+
+    // Used by the simulated drive (Plan 4.2 Task 10).
+    #[allow(dead_code)]
+    /// The selected route, if choices are shown.
+    pub fn selected_route(&self) -> Option<&Route> {
+        self.current_cards().get(self.selected).map(|c| &c.route)
+    }
+
+    // Used by the simulated drive (Plan 4.2 Task 10).
+    #[allow(dead_code)]
+    /// The trip to drive: the destination, the selected card's first route
+    /// type and the current toggles.
+    pub fn trip(&self) -> Option<Trip> {
+        let Stage::Done { to, .. } = self.stage else {
+            return None;
+        };
+        let card = self.current_cards().get(self.selected)?;
+        Some(Trip {
+            destination: to,
+            route_type: card.types.first().copied().unwrap_or(card.route.route_type),
+            options: self.options,
+        })
     }
 
     /// Index in `saved` of the current toggle combination.
@@ -171,16 +237,18 @@ impl RouteUi {
         self.saved[self.slot()].as_ref()
     }
 
-    /// Applies a toggle change: card 1 is selected, and with a route set the
-    /// saved result for the new toggles is used or computed.
-    fn toggled(&mut self, src: Option<&dyn RoutingSource>) {
+    /// Applies a toggle change: card 1 is selected, and with a route set and
+    /// no result for the new toggles a request is made.
+    fn toggled(&mut self, has_routing: bool) -> Option<ChoicesRequest> {
         self.selected = 0;
         if let Stage::Done { from, to } = self.stage
             && self.current().is_none()
-            && let Some(src) = src
+            && has_routing
+            && !self.computing()
         {
-            self.compute(src, from, to);
+            return Some(self.request(from, to));
         }
+        None
     }
 
     fn current_cards(&self) -> &[RouteCard] {
@@ -190,28 +258,26 @@ impl RouteUi {
         }
     }
 
-    /// Returns true when the screen changed. `src` is `None` when the pack
-    /// has no routing data.
-    pub fn on_key(&mut self, src: Option<&dyn RoutingSource>, key: UiKey) -> bool {
+    /// Returns whether the screen changed, and a request when the toggles
+    /// need a new computation. `has_routing` is false when the pack has no
+    /// routing data.
+    pub fn on_key(&mut self, has_routing: bool, key: UiKey) -> (bool, Option<ChoicesRequest>) {
         match key {
             UiKey::Tolls => {
                 self.options.tolls_allowed = !self.options.tolls_allowed;
-                self.toggled(src);
-                true
+                (true, self.toggled(has_routing))
             }
             UiKey::Highways => {
                 self.options.highways_allowed = !self.options.highways_allowed;
-                self.toggled(src);
-                true
+                (true, self.toggled(has_routing))
             }
             UiKey::Digit(n) => {
                 let i = usize::from(n).wrapping_sub(1);
-                if i < self.current_cards().len() && i != self.selected {
+                let changed = i < self.current_cards().len() && i != self.selected;
+                if changed {
                     self.selected = i;
-                    true
-                } else {
-                    false
                 }
+                (changed, None)
             }
         }
     }
@@ -239,6 +305,9 @@ impl RouteUi {
         }
         if let Some(n) = self.notice {
             out.push(line(n));
+        }
+        if self.computing() {
+            out.push(line("Computing routes…"));
         }
         if let Some(Err(e)) = self.current() {
             let o = self.options;
@@ -296,7 +365,9 @@ impl RouteUi {
 mod tests {
     use super::*;
     use brumie_core::routing::testgraph::{TestGraph, offset};
-    use brumie_core::routing::{RoadClass, RoutingSection};
+    use brumie_core::routing::{
+        RoadClass, RoutingSection, RoutingSource, SearchScratch, route_choices,
+    };
     use brumie_host::{load_pack, read_public_key};
     use std::path::{Path, PathBuf};
 
@@ -321,8 +392,25 @@ mod tests {
         (pack, RouteUi::new())
     }
 
+    /// Answers a request the way a routing worker would, at once.
+    fn settle(ui: &mut RouteUi, src: &dyn RoutingSource, req: Option<ChoicesRequest>) {
+        if let Some(r) = req {
+            let mut scratch = SearchScratch::new();
+            let result = route_choices(src, r.from, r.to, r.options, &mut scratch);
+            assert!(ui.on_choices(r.id, result), "pending id is accepted");
+        }
+    }
+
     fn click(ui: &mut RouteUi, src: &dyn RoutingSource, p: LonLat) {
-        ui.on_right_click(src, project(p));
+        let req = ui.on_right_click(true, project(p));
+        settle(ui, src, req);
+    }
+
+    /// A key press with routing data, settled at once.
+    fn key(ui: &mut RouteUi, src: &dyn RoutingSource, k: UiKey) -> bool {
+        let (changed, req) = ui.on_key(true, k);
+        settle(ui, src, req);
+        changed
     }
 
     #[test]
@@ -346,7 +434,8 @@ mod tests {
         let (pack, mut ui) = fixture_ui();
         let src = pack.routing().expect("routing");
         click(&mut ui, &src, JAUDE);
-        ui.set_route(&src, JAUDE, STATION);
+        let req = ui.set_route(JAUDE, STATION);
+        settle(&mut ui, &src, Some(req));
         let text = ui.cards_text();
         assert!(text[2].starts_with("1 "));
         assert!(!ui.lines().is_empty());
@@ -440,9 +529,9 @@ mod tests {
     fn toggle_lines_always_first() {
         let mut ui = RouteUi::new();
         assert_eq!(ui.cards_text(), ON);
-        assert!(ui.on_key(None, UiKey::Tolls));
+        assert!(ui.on_key(false, UiKey::Tolls).0);
         assert_eq!(ui.cards_text(), ["Tolls off · T to change", HIGHWAYS_ON]);
-        assert!(ui.on_key(None, UiKey::Highways));
+        assert!(ui.on_key(false, UiKey::Highways).0);
         assert_eq!(
             ui.cards_text(),
             ["Tolls off · T to change", "Highways off · H to change"]
@@ -478,7 +567,7 @@ mod tests {
         assert!(on[3].starts_with("2 No tolls") && !on[3].contains(" · tolls"));
         assert_eq!(ui.lines().len(), 2);
 
-        assert!(ui.on_key(Some(&src), UiKey::Tolls));
+        assert!(key(&mut ui, &src, UiKey::Tolls));
         let off = ui.cards_text();
         assert_eq!(off.len(), 3);
         assert_eq!(off[..2], ["Tolls off · T to change", HIGHWAYS_ON]);
@@ -487,7 +576,7 @@ mod tests {
         assert_eq!(ui.lines().len(), 1);
 
         // No source: the saved tolls-on result is shown.
-        assert!(ui.on_key(None, UiKey::Tolls));
+        assert!(ui.on_key(false, UiKey::Tolls).0);
         assert_eq!(ui.cards_text(), on);
         assert_eq!(ui.lines().len(), 2);
     }
@@ -498,7 +587,7 @@ mod tests {
         let src = RoutingSection::open(&bytes).unwrap();
         let mut ui = RouteUi::new();
         click(&mut ui, &src, at(100.0, 5.0));
-        assert!(ui.on_key(Some(&src), UiKey::Tolls));
+        assert!(key(&mut ui, &src, UiKey::Tolls));
         assert!(ui.lines().is_empty());
         click(&mut ui, &src, at(2300.0, 5.0));
         let text = ui.cards_text();
@@ -520,7 +609,7 @@ mod tests {
         assert!(text[2].starts_with("1 Fastest · Eco · Shortest · No highways · Simplest\n"));
         assert!(text[2].contains(" · tolls"));
 
-        assert!(ui.on_key(Some(&src), UiKey::Tolls));
+        assert!(key(&mut ui, &src, UiKey::Tolls));
         assert_eq!(
             ui.cards_text(),
             [
@@ -537,7 +626,7 @@ mod tests {
         let bytes = toll_graph();
         let src = RoutingSection::open(&bytes).unwrap();
         let mut ui = RouteUi::new();
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 30_000.0));
         assert_eq!(
@@ -557,13 +646,13 @@ mod tests {
         let mut ui = RouteUi::new();
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 30_000.0));
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         assert_eq!(ui.cards_text().len(), 3);
         click(&mut ui, &src, at(100.0, 5.0)); // clears both
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0)); // tolls off
         assert_eq!(ui.cards_text().len(), 3);
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         let text = ui.cards_text();
         assert_eq!(text.len(), 4, "two route cards, not the old error");
         assert!(text[2].starts_with("1 Fastest"));
@@ -576,11 +665,11 @@ mod tests {
         let mut ui = RouteUi::new();
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
-        assert!(ui.on_key(Some(&src), UiKey::Digit(2)));
+        assert!(key(&mut ui, &src, UiKey::Digit(2)));
         assert!(ui.cards()[3].selected);
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         assert!(ui.cards()[2].selected);
-        assert!(!ui.on_key(Some(&src), UiKey::Digit(2)));
+        assert!(!key(&mut ui, &src, UiKey::Digit(2)));
         let lines = ui.lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].width_px, 8.0);
@@ -590,7 +679,7 @@ mod tests {
     fn toggle_without_routing() {
         let mut ui = RouteUi::new();
         ui.no_routing();
-        assert!(ui.on_key(None, UiKey::Tolls));
+        assert!(ui.on_key(false, UiKey::Tolls).0);
         assert_eq!(
             ui.cards_text(),
             [
@@ -618,15 +707,15 @@ mod tests {
         assert_eq!(lines[1].width_px, 8.0);
         assert_eq!(lines[1].color, fastest);
 
-        assert!(ui.on_key(Some(&src), UiKey::Digit(2)));
+        assert!(key(&mut ui, &src, UiKey::Digit(2)));
         let lines = ui.lines();
         assert_eq!(lines[0].color, fastest);
         assert_eq!(lines[0].width_px, 5.0);
         assert_eq!(lines[1].color, no_tolls);
         assert_eq!(lines[1].width_px, 8.0);
         // Keys past the last card do nothing.
-        assert!(!ui.on_key(Some(&src), UiKey::Digit(6)));
-        assert!(!ui.on_key(Some(&src), UiKey::Digit(0)));
+        assert!(!key(&mut ui, &src, UiKey::Digit(6)));
+        assert!(!key(&mut ui, &src, UiKey::Digit(0)));
     }
 
     #[test]
@@ -681,7 +770,7 @@ mod tests {
         assert!(on[3].starts_with("2 No highways\n"));
         assert_eq!(ui.lines().len(), 2);
 
-        assert!(ui.on_key(Some(&src), UiKey::Highways));
+        assert!(key(&mut ui, &src, UiKey::Highways));
         let off = ui.cards_text();
         assert_eq!(off.len(), 3);
         assert_eq!(
@@ -692,7 +781,7 @@ mod tests {
         assert_eq!(ui.lines().len(), 1);
 
         // No source: the saved highways-on result is shown.
-        assert!(ui.on_key(None, UiKey::Highways));
+        assert!(ui.on_key(false, UiKey::Highways).0);
         assert_eq!(ui.cards_text(), on);
     }
 
@@ -704,15 +793,15 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
         let both_on = ui.cards_text();
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         let tolls_off = ui.cards_text();
-        ui.on_key(Some(&src), UiKey::Highways);
+        key(&mut ui, &src, UiKey::Highways);
         let both_off = ui.cards_text();
         assert_ne!(tolls_off, both_off, "the highway line differs");
         // Back through the saved results without a source.
-        ui.on_key(None, UiKey::Highways);
+        let _ = ui.on_key(false, UiKey::Highways);
         assert_eq!(ui.cards_text(), tolls_off);
-        ui.on_key(None, UiKey::Tolls);
+        let _ = ui.on_key(false, UiKey::Tolls);
         assert_eq!(ui.cards_text(), both_on);
     }
 
@@ -725,7 +814,7 @@ mod tests {
         click(&mut ui, &src, at(500.0, 5.0));
         assert_eq!(ui.cards_text().len(), 3);
 
-        ui.on_key(Some(&src), UiKey::Highways);
+        key(&mut ui, &src, UiKey::Highways);
         assert_eq!(
             ui.cards_text(),
             [
@@ -734,7 +823,7 @@ mod tests {
                 "No route without highways"
             ]
         );
-        ui.on_key(Some(&src), UiKey::Tolls);
+        key(&mut ui, &src, UiKey::Tolls);
         assert_eq!(ui.cards_text()[2], "No route without tolls or highways");
         assert!(ui.lines().is_empty());
     }
@@ -755,5 +844,54 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(100.0, 2005.0));
         assert_eq!(ui.cards_text()[2], "No route found");
+    }
+
+    #[test]
+    fn pending_shows_computing() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        let req = ui.on_right_click(true, project(at(2300.0, 5.0)));
+        assert_eq!(ui.cards_text()[2..], ["Computing routes…"]);
+        assert!(ui.lines().is_empty());
+        settle(&mut ui, &src, req);
+        assert!(ui.cards_text()[2].starts_with("1 "));
+    }
+
+    #[test]
+    fn stale_choices_are_ignored() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        let first = ui.set_route(at(100.0, 5.0), at(2300.0, 5.0));
+        let second = ui.set_route(at(100.0, 5.0), at(2300.0, 30_000.0));
+        assert!(first.id != second.id);
+        let mut scratch = SearchScratch::new();
+        let old = route_choices(&src, first.from, first.to, first.options, &mut scratch);
+        assert!(!ui.on_choices(first.id, old), "stale id");
+        assert_eq!(ui.cards_text()[2..], ["Computing routes…"]);
+        settle(&mut ui, &src, Some(second));
+        assert_eq!(ui.cards_text()[2], "No road within 500 m of the end");
+    }
+
+    #[test]
+    fn trip_follows_selection() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        assert!(ui.trip().is_none());
+        click(&mut ui, &src, at(100.0, 5.0));
+        assert!(ui.trip().is_none());
+        click(&mut ui, &src, at(2300.0, 5.0));
+        let t = ui.trip().expect("trip");
+        assert_eq!(t.route_type, RouteType::Fastest);
+        assert!(t.options.tolls_allowed && t.options.highways_allowed);
+        assert!(ui.selected_route().is_some());
+        assert!(key(&mut ui, &src, UiKey::Digit(2)));
+        assert_eq!(ui.trip().unwrap().route_type, RouteType::NoTolls);
+        key(&mut ui, &src, UiKey::Highways);
+        let t = ui.trip().unwrap();
+        assert!(t.options.tolls_allowed && !t.options.highways_allowed);
     }
 }

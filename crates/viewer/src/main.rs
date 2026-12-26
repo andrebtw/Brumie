@@ -32,7 +32,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     // A rejected pack never opens a window.
     let pack = brumie_host::load_pack(&cli.pack, &extra).map_err(|e| e.to_string())?;
-    app::App::new(pack).run()
+    app::App::run(pack)
 }
 
 fn main() -> ExitCode {

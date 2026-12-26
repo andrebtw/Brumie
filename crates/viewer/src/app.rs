@@ -4,13 +4,12 @@
 //! Nothing here prints or logs map positions (project rule 1).
 
 use crate::overlay::{Overlay, attribution_text, status_line};
-use crate::routing_ui::{RouteUi, UiKey};
+use crate::routing_ui::{ChoicesRequest, RouteUi, UiKey};
 use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
 use brumie_core::geo::{project, unproject};
-use brumie_core::routing::RoutingSource;
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
-use brumie_host::LoadedPack;
+use brumie_host::{Job, JobResult, LoadedPack, RoutingWorkers};
 use brumie_render_wgpu::MapRenderer;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -25,6 +24,13 @@ const ZOOM_PER_LINE: f64 = 0.5;
 /// Pixels of touchpad scroll per zoom level.
 const PIXELS_PER_ZOOM: f64 = 200.0;
 
+/// What wakes the event loop besides the window.
+#[derive(Debug)]
+pub enum UserEvent {
+    /// A routing worker has a result to collect.
+    Routing,
+}
+
 struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -36,7 +42,8 @@ struct Gfx {
 }
 
 pub struct App {
-    pack: LoadedPack,
+    pack: Arc<LoadedPack>,
+    workers: RoutingWorkers,
     status: String,
     attribution: String,
     camera: Camera,
@@ -52,7 +59,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(pack: LoadedPack) -> Self {
+    fn new(pack: Arc<LoadedPack>, workers: RoutingWorkers) -> Self {
         let (center, zoom) = pack.start_view();
         Self {
             status: status_line(pack.is_official(), pack.manifest()),
@@ -65,6 +72,7 @@ impl App {
                 pixel_ratio: 1.0,
             },
             pack,
+            workers,
             day: Style::day(),
             night: Style::night(),
             is_night: false,
@@ -78,12 +86,25 @@ impl App {
     }
 
     /// Opens the window and runs until it closes. `Err` is a startup failure.
-    pub fn run(mut self) -> Result<(), String> {
-        let event_loop = EventLoop::new().map_err(|e| format!("cannot start event loop: {e}"))?;
+    pub fn run(pack: LoadedPack) -> Result<(), String> {
+        let event_loop = EventLoop::<UserEvent>::with_user_event()
+            .build()
+            .map_err(|e| format!("cannot start event loop: {e}"))?;
+        let pack = Arc::new(pack);
+        // The routing threads wake the loop through the proxy. It takes no
+        // lock, so dropping the workers (which joins them) cannot deadlock.
+        let proxy = event_loop.create_proxy();
+        let workers = RoutingWorkers::spawn(
+            pack.clone(),
+            Arc::new(move || {
+                let _ = proxy.send_event(UserEvent::Routing);
+            }),
+        );
+        let mut app = Self::new(pack, workers);
         event_loop
-            .run_app(&mut self)
+            .run_app(&mut app)
             .map_err(|e| format!("event loop failed: {e}"))?;
-        self.error.map_or(Ok(()), Err)
+        app.error.map_or(Ok(()), Err)
     }
 
     fn init_gfx(&self, event_loop: &ActiveEventLoop) -> Result<Gfx, String> {
@@ -192,7 +213,7 @@ impl App {
             &view,
             &self.camera,
             style,
-            &self.pack,
+            &*self.pack,
             usize::MAX,
         );
         g.overlay.draw(
@@ -219,15 +240,43 @@ impl App {
         }
     }
 
+    /// Hands a choices request to the routing workers.
+    fn submit(&self, req: ChoicesRequest) {
+        self.workers.submit(Job::Choices {
+            id: req.id,
+            from: req.from,
+            to: req.to,
+            options: req.options,
+        });
+    }
+
+    /// Collects every finished job. Choices go to the route screen; the
+    /// navigation results have no drive to go to yet.
+    fn drain_routing(&mut self) {
+        let mut changed = false;
+        while let Some(result) = self.workers.try_recv() {
+            if let JobResult::Choices {
+                id,
+                result,
+                search_ms,
+            } = result
+            {
+                eprintln!("route choices: {search_ms} ms");
+                changed |= self.route_ui.on_choices(id, result);
+            }
+        }
+        if changed {
+            self.routes_changed();
+        }
+    }
+
     fn right_click(&mut self) {
         // The click position stays in this function; it is never printed.
         let Some(c) = self.cursor else { return };
         let at = self.camera.screen_to_world([c.x as f32, c.y as f32]);
-        match self.pack.routing() {
-            Some(section) => {
-                self.route_ui.on_right_click(&section, at);
-            }
-            None => self.route_ui.no_routing(),
+        let has_routing = self.pack.routing().is_some();
+        if let Some(req) = self.route_ui.on_right_click(has_routing, at) {
+            self.submit(req);
         }
         self.routes_changed();
     }
@@ -262,9 +311,12 @@ impl App {
                 self.request_redraw();
             }
             KeyAction::Route(key) => {
-                let section = self.pack.routing();
-                let src = section.as_ref().map(|s| s as &dyn RoutingSource);
-                if self.route_ui.on_key(src, key) {
+                let has_routing = self.pack.routing().is_some();
+                let (changed, req) = self.route_ui.on_key(has_routing, key);
+                if let Some(req) = req {
+                    self.submit(req);
+                }
+                if changed {
                     self.routes_changed();
                 }
             }
@@ -278,9 +330,11 @@ impl App {
             .route_ui
             .pending_start()
             .unwrap_or_else(|| unproject(self.camera.center));
-        match self.pack.routing() {
-            Some(section) => self.route_ui.set_route(&section, from, to),
-            None => self.route_ui.no_routing(),
+        if self.pack.routing().is_some() {
+            let req = self.route_ui.set_route(from, to);
+            self.submit(req);
+        } else {
+            self.route_ui.no_routing();
         }
         self.camera.center = project(to);
         self.routes_changed();
@@ -367,7 +421,13 @@ fn route_key<'a>(
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Routing => self.drain_routing(),
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;

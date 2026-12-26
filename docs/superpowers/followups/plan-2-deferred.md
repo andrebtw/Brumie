@@ -44,10 +44,6 @@ says when it starts to matter. Delete an entry when it is fixed.
 
 ## Viewer
 
-- **`route_choices` runs on the UI thread.** Now about 1 s for a 200 km
-  route on Puy-de-Dôme and about 35 ms in town (was up to 2.4 s). Move it
-  off-thread before the phone app.
-- stderr says "6 searches" even when snapping failed early.
 - `cards()` is rebuilt and its strings formatted on every redraw (about 8
   cards); cache on state change.
 - A corrupt routing section shows "no routing data"; `on_right_click`
