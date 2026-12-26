@@ -224,3 +224,66 @@ cost if each turns out wrong.
   is raised only while the map moves (from the first pointer down) and
   cleared 500 ms after the last frame. Cost: a mode switch may lag a few
   frames at gesture start on phones whose minimum is lower.
+
+## Plan 4.2 (drive-following)
+
+Owner check (Task 10, 2026-12-26): the owner ran the viewer drive mode on
+`data/puy-de-dome.brumiepack` and said "it works". Phone check of Task 1
+(render thread survives panics/GPU errors): app installs and runs on the
+S23, pan and zoom fine at 118 fps, p95 8.3 ms, no `BrumieRender` error lines.
+
+Not measured yet (Task 10 step 6): urgent reroute times (town, long route),
+how often `w` found a ready route (especially right after a reroute, since
+the toll alternative goes first in the background queue), background
+scratch peak (`scratch_label_capacities`), false off-route events per GPS
+quality. Take them in the viewer before 7.4 relies on the numbers.
+
+Open question for the owner: wrong way near the route. The final fix
+(ruling B) stops the match from sliding back when the heading points back
+along the route, so a U-turn or the opposite carriageway now goes off route
+under the owner's rule (distance > max(40 m, accuracy) AND heading > 45°),
+after about 40 m plus 3 fixes (~6 s at 50 km/h). Two rule changes are
+possible: (A) heading > 135° counts as away on its own, about 3 s; (C) a
+distance ceiling, e.g. beyond max(150 m, 3 × threshold) a fix is away
+whatever its heading. C closes a real gap: a missed motorway fork whose
+branches stay within 45° is never off route when no ready route exists.
+
+Deferred findings (can wait):
+- ffi: no back-off on repeated fatal GPU errors; `recover_device` and a real
+  device loss have no automated test (lavapipe can't provoke one).
+- core routing: `toward` on a roundabout may skip a named exit edge (fix
+  before the 7.4 turn card); `origin_heading` has no one-way-trap avoidance
+  and measures its window from the nearest allowed road;
+  `ESCAPE_COST_FACTOR = 10` is a tunable (how far a No tolls reroute may
+  stay on a toll road).
+- core nav: a first fix more than 5 km along the route matches at the 5 km
+  clamp (needed for resume after relaunch in 7.4); `RouteLine` copies the
+  route shape (tier 0 memory); a `NoTolls` trip still computes an identical
+  toll alternative (battery; owner ruling); unknown speed gives a 450 m
+  junction lead; a car turning round on one leg of a hairpin may match the
+  parallel leg; no hairpin test.
+- host: results queue is unbounded (the host must drain on every notify:
+  a contract for the 4.4 ffi); the junction exit loop doesn't check
+  shutdown; a running Choices search delays an urgent reroute (no
+  pre-emption).
+- viewer: redraw keeps running when the simulated car stops before
+  Arrived; a surface Timeout/Occluded stops the drive loop until input;
+  right-click/search still compute route choices during a drive.
+- Plan deviation still to confirm by the owner: the ffi wrapper of the
+  routing workers and `NavDriver` moves to Plan 4.4.
+
+Rulings made during Plan 4.2 execution (owner may revisit):
+- R4.2-1 Escaping a forbidden origin road costs ×10 on forbidden edges.
+- R4.2-2 `origin_heading`'s dead-end check ignores the node behind the car.
+- R4.2-3 Arrival rule 1 needs the fix within max(40 m, accuracy) of the
+  route; rule 2 (past the end, within 100 m of the end point) applies even
+  to fixes that are off route (car stopped or turned in past the end).
+- R4.2-4 The first fix matches in [0, 5 km] of the route.
+- R4.2-5 An off-route fix doesn't move the match ("last good match").
+- R4.2-6 Every nav job carries a `seq`; reroute and toll-alternative
+  results are accepted only for the outstanding `seq`.
+- R4.2-7 The toll toggle switches to the kept alternative only when the
+  last fix lies on it; otherwise it asks for a forced reroute, which on
+  failure reverts the toggle and restores the route's options.
+- R4.2-8 Matching doesn't reach behind the last match when the heading
+  points back along the route (ruling B above).
