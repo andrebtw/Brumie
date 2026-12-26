@@ -24,7 +24,7 @@ const DOT_WIDTH_PX: f32 = 16.0;
 /// The dot is a line this long (its round caps make the dot).
 const DOT_LENGTH_M: f64 = 0.5;
 /// How far a wrong turn drives before it ends (or a dead end does).
-const OFF_ROAD_M: f64 = 3000.0;
+pub(crate) const OFF_ROAD_M: f64 = 3000.0;
 /// A longer frame (a stall, a hidden window) counts as this long, so the
 /// car never leaps ahead.
 const MAX_FRAME_S: f64 = 0.5;

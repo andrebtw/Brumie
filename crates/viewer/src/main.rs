@@ -5,6 +5,8 @@
 mod adapter;
 mod app;
 mod drive_ui;
+#[cfg(test)]
+mod measure;
 mod overlay;
 mod routing_ui;
 mod search_ui;
