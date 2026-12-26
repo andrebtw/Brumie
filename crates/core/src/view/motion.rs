@@ -167,13 +167,15 @@ mod tests {
             width: 800,
             height: 600,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 
     #[test]
     fn fling_travels_v_tau() {
         let mut c = cam(12.0);
-        let before = c.world_to_screen(WorldPoint { x: 0.5, y: 0.5 });
+        let before = c.world_to_screen(WorldPoint { x: 0.5, y: 0.5 }).unwrap();
         let mut m = Motion::idle();
         m.fling([1000.0, 0.0]);
         assert!(m.is_active());
@@ -182,7 +184,7 @@ mod tests {
             n += 1;
             assert!(n < 10_000);
         }
-        let after = c.world_to_screen(WorldPoint { x: 0.5, y: 0.5 });
+        let after = c.world_to_screen(WorldPoint { x: 0.5, y: 0.5 }).unwrap();
         let moved = (after[0] - before[0]) as f64;
         let want = FLING_TIME_CONSTANT_S * (1000.0 - 50.0);
         assert!((moved / want - 1.0).abs() < 0.01, "{moved} vs {want}");
@@ -218,7 +220,7 @@ mod tests {
     fn zoom_animation_ends_on_target() {
         let mut c = cam(12.0);
         let anchor = [600.0, 100.0];
-        let w = c.screen_to_world(anchor);
+        let w = c.screen_to_world(anchor).unwrap();
         let mut m = Motion::idle();
         m.zoom_by(&c, 2.0, anchor);
         assert!(m.is_active());
@@ -230,7 +232,7 @@ mod tests {
         }
         assert!(!m.is_active());
         assert_eq!(c.zoom, 13.0);
-        let s = c.world_to_screen(w);
+        let s = c.world_to_screen(w).unwrap();
         assert!((s[0] - anchor[0]).abs() < 0.5 && (s[1] - anchor[1]).abs() < 0.5);
     }
 

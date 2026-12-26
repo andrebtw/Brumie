@@ -20,8 +20,18 @@ pub const MIN_PIXEL_RATIO: f64 = 0.5;
 /// Largest accepted [`Camera::pixel_ratio`].
 pub const MAX_PIXEL_RATIO: f64 = 4.0;
 
-/// A 2D map camera. Zoom 0 shows the whole world in 256 logical px, that is
-/// `256 * pixel_ratio` screen pixels.
+/// Largest camera pitch (degrees from looking straight down).
+pub const MAX_PITCH_DEG: f64 = 60.0;
+/// Eye distance from the screen plane, in screen heights. With this and
+/// [`MAX_PITCH_DEG`] the horizon is never on screen.
+pub const CAMERA_DISTANCE_SCREENS: f64 = 1.5;
+/// Smallest depth ([`Camera::depth`]) a point may have to be projected;
+/// nearer points are behind the camera.
+pub const MIN_DEPTH: f64 = 0.05;
+
+/// A map camera looking down at the ground, turned by `bearing_deg` and tilted
+/// by `pitch_deg`. Zoom 0 shows the whole world in 256 logical px, that is
+/// `256 * pixel_ratio` screen pixels (at the screen center when tilted).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub center: WorldPoint,
@@ -31,6 +41,12 @@ pub struct Camera {
     /// Screen pixels per logical pixel (display density). Use
     /// [`Camera::effective_pixel_ratio`] to read it: bad values count as 1.
     pub pixel_ratio: f64,
+    /// Compass direction at the top of the screen (0 = north up, 90 = east
+    /// up). Use [`Camera::effective_bearing`] to read it.
+    pub bearing_deg: f64,
+    /// 0 = looking straight down, up to [`MAX_PITCH_DEG`]. Use
+    /// [`Camera::effective_pitch`] to read it.
+    pub pitch_deg: f64,
 }
 
 /// A tile to draw and the tile to fetch for it.
@@ -53,6 +69,24 @@ fn clamp_zoom(z: f64) -> f64 {
 
 fn clamp_unit(v: f64) -> f64 {
     if v.is_nan() { 0.5 } else { v.clamp(0.0, 1.0) }
+}
+
+fn wrap_bearing(b: f64) -> f64 {
+    if !b.is_finite() {
+        return 0.0;
+    }
+    let b = b % 360.0;
+    let b = if b < 0.0 { b + 360.0 } else { b };
+    // A tiny negative input wraps to exactly 360.0; -0.0 becomes 0.0.
+    if b >= 360.0 { 0.0 } else { b + 0.0 }
+}
+
+fn clamp_pitch(p: f64) -> f64 {
+    if p.is_nan() {
+        0.0
+    } else {
+        p.clamp(0.0, MAX_PITCH_DEG)
+    }
 }
 
 impl Camera {
@@ -83,35 +117,139 @@ impl Camera {
         (self.width as f64 / 2.0, self.height as f64 / 2.0)
     }
 
-    pub fn world_to_screen(&self, p: WorldPoint) -> [f32; 2] {
-        let c = self.center_clamped();
-        let s = self.scale();
-        let (hx, hy) = self.half();
-        [((p.x - c.x) * s + hx) as f32, ((p.y - c.y) * s + hy) as f32]
+    /// The bearing used in every computation: 0 if not finite, otherwise
+    /// wrapped to `[0, 360)`.
+    pub fn effective_bearing(&self) -> f64 {
+        wrap_bearing(self.bearing_deg)
     }
 
-    pub fn screen_to_world(&self, s: [f32; 2]) -> WorldPoint {
+    /// The pitch used in every computation: 0 if NaN, otherwise clamped to
+    /// `0..=MAX_PITCH_DEG`.
+    pub fn effective_pitch(&self) -> f64 {
+        clamp_pitch(self.pitch_deg)
+    }
+
+    /// Eye distance in screen px (at least 1.5 px, so a zero-height camera
+    /// stays finite).
+    fn eye_distance(&self) -> f64 {
+        CAMERA_DISTANCE_SCREENS * f64::from(self.height.max(1))
+    }
+
+    /// `(cos, sin)` of the bearing and of the pitch.
+    fn trig(&self) -> ((f64, f64), (f64, f64)) {
+        let b = self.effective_bearing().to_radians();
+        let t = self.effective_pitch().to_radians();
+        ((libm::cos(b), libm::sin(b)), (libm::cos(t), libm::sin(t)))
+    }
+
+    /// Local px (`(p - center) * scale`, not rotated) turned so the bearing
+    /// points to screen up: `(x, y)`, y toward the screen bottom.
+    fn rotated(&self, p: WorldPoint) -> (f64, f64) {
+        let c = self.center_clamped();
+        let s = self.scale();
+        let (lx, ly) = ((p.x - c.x) * s, (p.y - c.y) * s);
+        let ((cb, sb), _) = self.trig();
+        (lx * cb + ly * sb, -lx * sb + ly * cb)
+    }
+
+    /// Projective depth `W = (D - y sin(pitch)) / D` of a ground point:
+    /// above 1 beyond the screen center (top), below 1 nearer (bottom),
+    /// 1.0 everywhere at pitch 0.
+    pub fn depth(&self, p: WorldPoint) -> f64 {
+        let (_, y) = self.rotated(p);
+        let (_, (_, st)) = self.trig();
+        1.0 - y * st / self.eye_distance()
+    }
+
+    /// Screen position of a ground point; `None` when its depth is at most
+    /// [`MIN_DEPTH`] (behind the camera).
+    pub fn world_to_screen(&self, p: WorldPoint) -> Option<[f32; 2]> {
+        let (x, y) = self.rotated(p);
+        let (_, (ct, st)) = self.trig();
+        let w = 1.0 - y * st / self.eye_distance();
+        if !(w.is_finite() && w > MIN_DEPTH) {
+            return None;
+        }
+        let (hx, hy) = self.half();
+        Some([(hx + x / w) as f32, (hy + y * ct / w) as f32])
+    }
+
+    /// Local px offset (`(p - center) * scale`, not rotated) of the ground
+    /// under screen offset `(u, v)` from the screen center; `None` above the
+    /// horizon.
+    fn local_at(&self, u: f64, v: f64) -> Option<(f64, f64)> {
+        let ((cb, sb), (ct, st)) = self.trig();
+        let d = self.eye_distance();
+        let denom = d * ct + v * st;
+        if !(denom.is_finite() && denom > 0.0) {
+            return None;
+        }
+        // `v * (d / denom)` keeps y == v exactly at pitch 0.
+        let y = v * (d / denom);
+        let x = u * (1.0 - y * st / d);
+        let (lx, ly) = (x * cb - y * sb, x * sb + y * cb);
+        (lx.is_finite() && ly.is_finite()).then_some((lx, ly))
+    }
+
+    fn ground_at(&self, s: [f64; 2]) -> Option<WorldPoint> {
+        let (hx, hy) = self.half();
+        let (lx, ly) = self.local_at(s[0] - hx, s[1] - hy)?;
         let c = self.center_clamped();
         let sc = self.scale();
+        Some(WorldPoint {
+            x: c.x + lx / sc,
+            y: c.y + ly / sc,
+        })
+    }
+
+    /// The ground point under screen position `s`; `None` above the horizon.
+    pub fn screen_to_world(&self, s: [f32; 2]) -> Option<WorldPoint> {
+        self.ground_at([f64::from(s[0]), f64::from(s[1])])
+    }
+
+    fn center_for_f64(&self, anchor: WorldPoint, screen: [f64; 2]) -> WorldPoint {
         let (hx, hy) = self.half();
+        let Some((lx, ly)) = self.local_at(screen[0] - hx, screen[1] - hy) else {
+            return self.center_clamped();
+        };
+        let s = self.scale();
         WorldPoint {
-            x: c.x + (s[0] as f64 - hx) / sc,
-            y: c.y + (s[1] as f64 - hy) / sc,
+            x: clamp_unit(anchor.x - lx / s),
+            y: clamp_unit(anchor.y - ly / s),
         }
+    }
+
+    /// The center that puts ground point `anchor` at screen position `screen`
+    /// with this zoom, bearing and pitch (clamped to the world; the current
+    /// center when `screen` is above the horizon).
+    pub fn center_for(&self, anchor: WorldPoint, screen: [f32; 2]) -> WorldPoint {
+        self.center_for_f64(anchor, [f64::from(screen[0]), f64::from(screen[1])])
+    }
+
+    fn drag_f64(&mut self, from: [f64; 2], to: [f64; 2]) {
+        if let Some(g) = self.ground_at(from) {
+            self.center = self.center_for_f64(g, to);
+        }
+        self.zoom = clamp_zoom(self.zoom);
+    }
+
+    /// Moves the camera so the ground point under `from` ends under `to`.
+    /// Nothing moves when either is above the horizon.
+    pub fn drag(&mut self, from: [f32; 2], to: [f32; 2]) {
+        self.drag_f64(
+            [f64::from(from[0]), f64::from(from[1])],
+            [f64::from(to[0]), f64::from(to[1])],
+        );
     }
 
     /// Drags the map by `(dx, dy)` screen pixels (content follows the finger).
     pub fn pan_pixels(&mut self, dx: f32, dy: f32) {
-        let c = self.center_clamped();
-        let s = self.scale();
-        self.center = WorldPoint {
-            x: clamp_unit(c.x - dx as f64 / s),
-            y: clamp_unit(c.y - dy as f64 / s),
-        };
-        self.zoom = clamp_zoom(self.zoom);
+        let (hx, hy) = self.half();
+        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        self.drag_f64([hx - dx, hy - dy], [hx, hy]);
     }
 
-    /// Multiplies the scale by `factor`, keeping the world point under
+    /// Multiplies the scale by `factor`, keeping the ground point under
     /// `screen` fixed. Non-positive or non-finite factors are ignored.
     pub fn zoom_at(&mut self, factor: f64, screen: [f32; 2]) {
         if !(factor.is_finite() && factor > 0.0) {
@@ -119,12 +257,75 @@ impl Camera {
         }
         let anchor = self.screen_to_world(screen);
         self.zoom = clamp_zoom(clamp_zoom(self.zoom) + libm::log2(factor));
-        let s = self.scale();
+        if let Some(anchor) = anchor {
+            self.center = self.center_for(anchor, screen);
+        }
+    }
+
+    /// Adds `delta_deg` to the bearing (wrapped), keeping the ground point
+    /// under `anchor` fixed. Positive turns the view clockwise, like a right
+    /// turn: the map content turns counterclockwise on screen. A non-finite
+    /// delta is ignored.
+    pub fn rotate_about(&mut self, delta_deg: f64, anchor: [f32; 2]) {
+        if !delta_deg.is_finite() {
+            return;
+        }
+        let ground = self.screen_to_world(anchor);
+        self.bearing_deg = wrap_bearing(self.effective_bearing() + delta_deg);
+        if let Some(g) = ground {
+            self.center = self.center_for(g, anchor);
+        }
+    }
+
+    /// Adds `delta_deg` to the pitch (clamped), about the screen center. A
+    /// non-finite delta is ignored.
+    pub fn tilt_by(&mut self, delta_deg: f64) {
+        if delta_deg.is_finite() {
+            self.pitch_deg = clamp_pitch(self.effective_pitch() + delta_deg);
+        }
+    }
+
+    /// Column-major matrix taking local px `(x, y, 1)`, with local px =
+    /// `(p - center) * scale` (not rotated), to clip space `(x, y, w)`:
+    /// clip x and y over w give normalized device coordinates (y up).
+    pub fn local_to_clip(&self) -> [[f64; 3]; 3] {
+        let ((cb, sb), (ct, st)) = self.trig();
         let (hx, hy) = self.half();
-        self.center = WorldPoint {
-            x: clamp_unit(anchor.x - (screen[0] as f64 - hx) / s),
-            y: clamp_unit(anchor.y - (screen[1] as f64 - hy) / s),
-        };
+        let (hx, hy) = (hx.max(0.5), hy.max(0.5));
+        let d = self.eye_distance();
+        [
+            [cb / hx, sb * ct / hy, sb * st / d],
+            [sb / hx, -cb * ct / hy, -cb * st / d],
+            [0.0, 0.0, 1.0],
+        ]
+    }
+
+    /// Column-major matrix taking `tile`'s mesh units (`0..extent` across the
+    /// tile) to clip space `(x, y, w)`; computed in f64, rounded at the end.
+    pub fn tile_clip_matrix(&self, tile: TileId, extent: f64) -> [[f32; 3]; 3] {
+        let n = libm::exp2(f64::from(tile.z.min(31)));
+        let c = self.center_clamped();
+        let s = self.scale();
+        let k = s / (extent * n);
+        let ox = (f64::from(tile.x) / n - c.x) * s;
+        let oy = (f64::from(tile.y) / n - c.y) * s;
+        let m = self.local_to_clip();
+        // m * [[k, 0, 0], [0, k, 0], [ox, oy, 1]], column-major.
+        let mut out = [[0.0f32; 3]; 3];
+        for r in 0..3 {
+            out[0][r] = (m[0][r] * k) as f32;
+            out[1][r] = (m[1][r] * k) as f32;
+            out[2][r] = (m[0][r] * ox + m[1][r] * oy + m[2][r]) as f32;
+        }
+        out
+    }
+
+    /// The ground under the screen corners: top-left, top-right,
+    /// bottom-right, bottom-left.
+    pub fn footprint(&self) -> [WorldPoint; 4] {
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        let at = |s: [f64; 2]| self.ground_at(s).unwrap_or_else(|| self.center_clamped());
+        [at([0.0, 0.0]), at([w, 0.0]), at([w, h]), at([0.0, h])]
     }
 
     /// Tiles covering the viewport, nearest the center first; at most
@@ -195,6 +396,8 @@ mod tests {
             width: w,
             height: h,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 
@@ -206,24 +409,26 @@ mod tests {
             width: 800,
             height: 600,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         };
-        assert_eq!(c.world_to_screen(c.center), [400.0, 300.0]);
+        assert_eq!(c.world_to_screen(c.center).unwrap(), [400.0, 300.0]);
     }
 
     #[test]
     fn screen_world_round_trip() {
         let c = cam(12.3, 800, 600);
-        let w = c.screen_to_world([123.0, 456.0]);
-        let s = c.world_to_screen(w);
+        let w = c.screen_to_world([123.0, 456.0]).unwrap();
+        let s = c.world_to_screen(w).unwrap();
         assert!((s[0] - 123.0).abs() < 1e-2 && (s[1] - 456.0).abs() < 1e-2);
     }
 
     #[test]
     fn zoom_at_keeps_point_under_cursor() {
         let mut c = cam(10.0, 800, 600);
-        let before = c.screen_to_world([100.0, 50.0]);
+        let before = c.screen_to_world([100.0, 50.0]).unwrap();
         c.zoom_at(2.0, [100.0, 50.0]);
-        let after = c.screen_to_world([100.0, 50.0]);
+        let after = c.screen_to_world([100.0, 50.0]).unwrap();
         assert!((before.x - after.x).abs() < 1e-9 && (before.y - after.y).abs() < 1e-9);
         assert!((c.zoom - 11.0).abs() < 1e-9);
     }
@@ -260,6 +465,8 @@ mod tests {
             width: 4000,
             height: 4000,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 
@@ -298,10 +505,13 @@ mod tests {
             x: 0.5 + 0.001,
             y: 0.5 - 0.0005,
         };
-        let (a, b) = (c1.world_to_screen(w), c2.world_to_screen(w));
+        let (a, b) = (
+            c1.world_to_screen(w).unwrap(),
+            c2.world_to_screen(w).unwrap(),
+        );
         assert!(((b[0] - 400.0) - 2.0 * (a[0] - 400.0)).abs() < 1e-3);
         assert!(((b[1] - 300.0) - 2.0 * (a[1] - 300.0)).abs() < 1e-3);
-        let back = c2.screen_to_world(b);
+        let back = c2.screen_to_world(b).unwrap();
         assert!((back.x - w.x).abs() < 1e-9 && (back.y - w.y).abs() < 1e-9);
         // A 100 px drag moves the center half as far at ratio 2.
         let (mut p1, mut p2) = (c1, c2);
@@ -310,9 +520,9 @@ mod tests {
         assert!(((0.5 - p2.center.x) * 2.0 - (0.5 - p1.center.x)).abs() < 1e-12);
         // zoom_at keeps the anchor fixed at ratio 2 too.
         let mut z = c2;
-        let before = z.screen_to_world([100.0, 50.0]);
+        let before = z.screen_to_world([100.0, 50.0]).unwrap();
         z.zoom_at(2.0, [100.0, 50.0]);
-        let after = z.screen_to_world([100.0, 50.0]);
+        let after = z.screen_to_world([100.0, 50.0]).unwrap();
         assert!((before.x - after.x).abs() < 1e-9 && (before.y - after.y).abs() < 1e-9);
     }
 
@@ -343,6 +553,232 @@ mod tests {
         assert_eq!(with_ratio(base, 2.8).effective_pixel_ratio(), 2.8);
     }
 
+    fn tilted(bearing: f64, pitch: f64) -> Camera {
+        Camera {
+            center: WorldPoint { x: 0.52, y: 0.36 },
+            zoom: 15.3,
+            width: 1080,
+            height: 2340,
+            pixel_ratio: 2.75,
+            bearing_deg: bearing,
+            pitch_deg: pitch,
+        }
+    }
+
+    fn dist_px(a: [f32; 2], b: [f32; 2]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    }
+
+    fn dist_world(a: WorldPoint, b: WorldPoint) -> f64 {
+        libm::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+    }
+
+    #[test]
+    fn flat_camera_is_unchanged() {
+        let c = tilted(0.0, 0.0);
+        let s = 256.0 * 2.75 * libm::exp2(15.3);
+        let (hx, hy) = (540.0, 1170.0);
+        for i in 0..20 {
+            let f = i as f64;
+            let p = WorldPoint {
+                x: 0.52 + (f - 10.0) * 3e-5,
+                y: 0.36 + (7.0 - f) * 2e-5,
+            };
+            let old = [
+                ((p.x - 0.52) * s + hx) as f32,
+                ((p.y - 0.36) * s + hy) as f32,
+            ];
+            let d = dist_px(c.world_to_screen(p).unwrap(), old);
+            assert!(d < 1e-3, "point {i}: {d} px");
+            let px = [(f * 53.0) as f32, (2300.0 - f * 97.0) as f32];
+            let back = c.screen_to_world(px).unwrap();
+            let old = WorldPoint {
+                x: 0.52 + (px[0] as f64 - hx) / s,
+                y: 0.36 + (px[1] as f64 - hy) / s,
+            };
+            let d = dist_world(back, old) * s;
+            assert!(d < 1e-3, "pixel {i}: {d} px");
+            assert_eq!(c.depth(p), 1.0);
+        }
+    }
+
+    #[test]
+    fn bearing_points_heading_up() {
+        let c = tilted(90.0, 0.0);
+        let east = WorldPoint {
+            x: 0.52 + 1e-5,
+            y: 0.36,
+        };
+        let mid = c.world_to_screen(c.center).unwrap();
+        let s = c.world_to_screen(east).unwrap();
+        assert!(
+            (s[0] - mid[0]).abs() < 1e-3,
+            "{} px sideways",
+            s[0] - mid[0]
+        );
+        assert!(s[1] < mid[1] - 1.0, "{} px", mid[1] - s[1]);
+    }
+
+    #[test]
+    fn tilted_round_trip() {
+        let c = tilted(37.0, 55.0);
+        for i in 0..9 {
+            for j in 0..9 {
+                let px = [i as f32 * 1080.0 / 8.0, j as f32 * 2340.0 / 8.0];
+                let w = c.screen_to_world(px).unwrap();
+                let back = c.world_to_screen(w).unwrap();
+                let d = dist_px(back, px);
+                assert!(d < 1e-2, "grid {i},{j}: {d} px");
+            }
+        }
+    }
+
+    #[test]
+    fn tilt_shrinks_the_far_side() {
+        let c = tilted(0.0, 50.0);
+        let top = c.depth(c.screen_to_world([540.0, 0.0]).unwrap());
+        let bottom = c.depth(c.screen_to_world([540.0, 2340.0]).unwrap());
+        assert!(top > 1.0 && 1.0 > bottom, "top {top}, bottom {bottom}");
+    }
+
+    #[test]
+    fn footprint_is_a_trapezoid_when_tilted() {
+        let c = tilted(0.0, 60.0);
+        let [tl, tr, br, bl] = c.footprint();
+        let s = c.scale();
+        let top = tr.x - tl.x;
+        let bottom = br.x - bl.x;
+        assert!(
+            top > bottom && bottom > 0.0,
+            "{} vs {} px",
+            top * s,
+            bottom * s
+        );
+        assert!((tl.y - tr.y).abs() * s < 1e-6, "{} px", (tl.y - tr.y) * s);
+        assert!((bl.y - br.y).abs() * s < 1e-6, "{} px", (bl.y - br.y) * s);
+        assert!(tl.y < bl.y);
+    }
+
+    #[test]
+    fn matrix_matches_world_to_screen() {
+        let c = tilted(37.0, 55.0);
+        let (hx, hy) = (540.0f64, 1170.0f64);
+        let extent = 4096.0;
+        let tiles: Vec<TileId> = c
+            .visible_tiles(0, 16)
+            .into_iter()
+            .take(3)
+            .map(|r| r.draw)
+            .collect();
+        assert_eq!(tiles.len(), 3);
+        for t in tiles {
+            let m = c.tile_clip_matrix(t, extent);
+            let n = (1u64 << t.z) as f64;
+            for (mx, my) in [(0.0, 0.0), (extent, 0.0), (extent, extent), (0.0, extent)] {
+                let p = WorldPoint {
+                    x: (t.x as f64 + mx / extent) / n,
+                    y: (t.y as f64 + my / extent) / n,
+                };
+                let s = c.world_to_screen(p).unwrap();
+                let want = [(s[0] as f64 - hx) / hx, -(s[1] as f64 - hy) / hy];
+                let (mx, my) = (mx as f32, my as f32);
+                let clip = [
+                    m[0][0] * mx + m[1][0] * my + m[2][0],
+                    m[0][1] * mx + m[1][1] * my + m[2][1],
+                    m[0][2] * mx + m[1][2] * my + m[2][2],
+                ];
+                let got = [(clip[0] / clip[2]) as f64, (clip[1] / clip[2]) as f64];
+                let d = libm::fmax((got[0] - want[0]).abs(), (got[1] - want[1]).abs());
+                assert!(d < 1e-4, "tile corner off by {d} clip units");
+            }
+        }
+    }
+
+    #[test]
+    fn drag_keeps_ground_under_finger() {
+        let mut c = tilted(20.0, 45.0);
+        let (a, b) = ([300.0, 1500.0], [420.0, 900.0]);
+        let ground = c.screen_to_world(a).unwrap();
+        c.drag(a, b);
+        let d = dist_world(c.screen_to_world(b).unwrap(), ground);
+        assert!(d < 1e-9, "{} px", d * c.scale());
+    }
+
+    #[test]
+    fn rotate_about_keeps_anchor() {
+        let mut c = tilted(345.0, 40.0);
+        let a = [200.0, 1800.0];
+        let ground = c.screen_to_world(a).unwrap();
+        c.rotate_about(30.0, a);
+        let d = dist_world(c.screen_to_world(a).unwrap(), ground);
+        assert!(d < 1e-9, "{} px", d * c.scale());
+        assert!(
+            (c.effective_bearing() - 15.0).abs() < 1e-9,
+            "{}",
+            c.effective_bearing()
+        );
+    }
+
+    #[test]
+    fn center_for_places_anchor() {
+        let mut c = tilted(123.0, 35.0);
+        let anchor = WorldPoint {
+            x: 0.52 + 4e-5,
+            y: 0.36 - 1e-5,
+        };
+        let screen = [700.0, 1900.0];
+        c.center = c.center_for(anchor, screen);
+        let d = dist_px(c.world_to_screen(anchor).unwrap(), screen);
+        assert!(d < 1e-3, "{d} px");
+    }
+
+    #[test]
+    fn bad_bearing_and_pitch_are_sanitized() {
+        let bearings = [
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (720.0, 0.0),
+            (-90.0, 270.0),
+            (350.0 + 20.0, 10.0),
+        ];
+        let pitches = [
+            (f64::NAN, 0.0),
+            (89.0, 60.0),
+            (-5.0, 0.0),
+            (f64::INFINITY, 60.0),
+        ];
+        for (b, want_b) in bearings {
+            for (p, want_p) in pitches {
+                let mut c = tilted(b, p);
+                let eb = c.effective_bearing();
+                let ep = c.effective_pitch();
+                assert!((eb - want_b).abs() < 1e-9, "bearing {b}: {eb}");
+                assert!((0.0..360.0).contains(&eb), "bearing {b}: {eb}");
+                assert_eq!(ep, want_p, "pitch {p}");
+                // Nothing panics, and the screen stays on the ground.
+                for px in [[0.0, 0.0], [1080.0, 2340.0], [540.0, 1170.0]] {
+                    let w = c.screen_to_world(px).unwrap();
+                    assert!(c.world_to_screen(w).is_some());
+                    assert!(c.depth(w).is_finite());
+                }
+                let _ = c.footprint();
+                let _ = c.local_to_clip();
+                let _ = c.tile_clip_matrix(TileId { z: 3, x: 4, y: 2 }, 4096.0);
+                let _ = c.center_for(c.center, [10.0, 10.0]);
+                let _ = c.visible_tiles(0, 14);
+                c.drag([0.0, 0.0], [5.0, 5.0]);
+                c.rotate_about(f64::NAN, [3.0, 3.0]);
+                c.rotate_about(10.0, [3.0, 3.0]);
+                c.tilt_by(f64::NAN);
+                c.tilt_by(100.0);
+                assert_eq!(c.effective_pitch(), 60.0);
+                c.zoom_at(2.0, [1.0, 1.0]);
+                c.pan_pixels(4.0, -4.0);
+            }
+        }
+    }
+
     #[test]
     fn extreme_state_does_not_panic() {
         let c = Camera {
@@ -354,6 +790,8 @@ mod tests {
             width: 0,
             height: 0,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         };
         assert!(!c.visible_tiles(5, 2).is_empty());
         let mut c = c;

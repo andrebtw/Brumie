@@ -79,6 +79,8 @@ impl App {
                 width: 1,
                 height: 1,
                 pixel_ratio: 1.0,
+                bearing_deg: 0.0,
+                pitch_deg: 0.0,
             },
             pack,
             workers,
@@ -385,7 +387,9 @@ impl App {
     fn right_click(&mut self) {
         // The click position stays in this function; it is never printed.
         let Some(c) = self.cursor else { return };
-        let at = self.camera.screen_to_world([c.x as f32, c.y as f32]);
+        let Some(at) = self.camera.screen_to_world([c.x as f32, c.y as f32]) else {
+            return;
+        };
         let has_routing = self.pack.routing().is_some();
         if let Some(req) = self.route_ui.on_right_click(has_routing, at) {
             self.submit(req);

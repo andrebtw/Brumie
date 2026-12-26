@@ -280,6 +280,8 @@ impl MapView {
             width: 0,
             height: 0,
             pixel_ratio: f64::from(pixel_ratio),
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         };
         Arc::new(MapView {
             pack,

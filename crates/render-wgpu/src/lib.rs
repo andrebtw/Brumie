@@ -729,15 +729,18 @@ impl MapRenderer {
     }
 }
 
-/// Screen positions of `tile`'s top-left and bottom-right corners.
+/// Screen positions of `tile`'s top-left and bottom-right corners (flat
+/// camera only; a corner behind the camera maps to NaN, an empty rect).
 fn tile_screen(camera: &Camera, tile: TileId) -> ([f32; 2], [f32; 2]) {
     let o = tile_origin(tile);
     let s = tile_size(tile.z);
-    let p0 = camera.world_to_screen(o);
-    let p1 = camera.world_to_screen(WorldPoint {
-        x: o.x + s,
-        y: o.y + s,
-    });
+    let p0 = camera.world_to_screen(o).unwrap_or([f32::NAN; 2]);
+    let p1 = camera
+        .world_to_screen(WorldPoint {
+            x: o.x + s,
+            y: o.y + s,
+        })
+        .unwrap_or([f32::NAN; 2]);
     (p0, p1)
 }
 

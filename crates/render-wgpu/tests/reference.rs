@@ -95,6 +95,8 @@ impl Synthetic {
             width: 256,
             height: 256,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 }
@@ -262,6 +264,8 @@ fn clermont(pack_bytes: &[u8]) -> (PackTiles<'_>, Camera) {
         width: 512,
         height: 512,
         pixel_ratio: 1.0,
+        bearing_deg: 0.0,
+        pitch_deg: 0.0,
     };
     (PackTiles(tiles), camera)
 }

@@ -373,7 +373,9 @@ fn overlay_runs(
     }
     let mut prev: Option<[f64; 2]> = None;
     for &w in &line.points {
-        let [x, y] = camera.world_to_screen(w);
+        let Some([x, y]) = camera.world_to_screen(w) else {
+            continue;
+        };
         if !(x.is_finite() && y.is_finite()) {
             continue;
         }
@@ -1013,6 +1015,8 @@ mod tests {
             width: 256,
             height: 256,
             pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 
@@ -1035,7 +1039,10 @@ mod tests {
 
     fn line_px(camera: &Camera, pts: &[[f32; 2]], width_px: f32) -> OverlayLine {
         OverlayLine {
-            points: pts.iter().map(|&p| camera.screen_to_world(p)).collect(),
+            points: pts
+                .iter()
+                .map(|&p| camera.screen_to_world(p).unwrap())
+                .collect(),
             color: Rgba([139, 92, 246, 255]),
             width_px,
         }
