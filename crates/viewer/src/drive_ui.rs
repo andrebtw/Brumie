@@ -11,18 +11,16 @@ use std::time::Instant;
 use brumie_core::geo::{LonLat, project};
 use brumie_core::nav::{NavState, NavStatus, Trip, is_decision, wrong_exits};
 use brumie_core::routing::{Graph, GraphId, ManeuverKind, Route, RoutingSource};
-use brumie_core::style::{NAV_BLUE, Rgba};
+use brumie_core::style::{NAV_BLUE, OverlayColors};
 use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
-use brumie_render_wgpu::OverlayLine;
+use brumie_render_wgpu::{Casing, MapOverlay, OverlayLine, Puck};
 
-use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, shift, side_exit};
+use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, bearing, side_exit};
 
-/// The dot away from the route: the last fix, in grey.
-const OFF_ROUTE_GREY: Rgba = Rgba([0x8A, 0x8F, 0x98, 0xFF]);
-const ROUTE_WIDTH_PX: f32 = 8.0;
-const DOT_WIDTH_PX: f32 = 16.0;
-/// The dot is a line this long (its round caps make the dot).
-const DOT_LENGTH_M: f64 = 0.5;
+/// Route fill and casing widths, and the driven trail's, from the mockup.
+const ROUTE_WIDTH_PX: f32 = 12.0;
+const ROUTE_CASING_PX: f32 = 17.0;
+const TRAIL_WIDTH_PX: f32 = 14.0;
 /// How far a wrong turn drives before it ends (or a dead end does).
 pub(crate) const OFF_ROAD_M: f64 = 3000.0;
 /// A longer frame (a stall, a hidden window) counts as this long, so the
@@ -208,9 +206,10 @@ pub struct Drive {
     /// Index in [`TIME_SPEEDS`].
     speed: usize,
     last_tick: Instant,
-    /// The last fix's position, for the grey dot. Only the latest: no
-    /// trace is kept.
+    /// The last fix's position and heading, for the puck while off the
+    /// route. Only the latest: no trace is kept.
     last_fix: Option<LonLat>,
+    last_heading: f32,
     /// The generation whose route the simulator drives.
     driven_generation: u32,
     /// True while the simulator drives the current route point for point
@@ -240,6 +239,7 @@ impl Drive {
             speed: 0,
             last_tick: now,
             last_fix: None,
+            last_heading: 0.0,
             on_route_path: true,
         }
     }
@@ -268,6 +268,7 @@ impl Drive {
             return false;
         };
         self.last_fix = Some(fix.pos);
+        self.last_heading = fix.bearing_deg;
         let before = self.state.generation;
         self.state = self.driver.update(&fix, workers);
         if self.state.generation != before
@@ -383,28 +384,70 @@ impl Drive {
         )
     }
 
-    /// The driven route in navigation blue, then the position dot: blue at
-    /// the match on the route, grey at the last fix otherwise.
-    pub fn lines(&self) -> Vec<OverlayLine> {
-        let route = self.driver.route();
-        let mut out = vec![OverlayLine {
-            points: route.shape.iter().map(|&p| project(p)).collect(),
-            color: NAV_BLUE,
-            width_px: ROUTE_WIDTH_PX,
-        }];
-        let on_route = matches!(self.state.status, NavStatus::OnRoute | NavStatus::Arrived);
-        let dot = match (on_route, self.state.matched) {
-            (true, Some(m)) => Some((m.pos, NAV_BLUE)),
-            _ => self.last_fix.map(|p| (p, OFF_ROUTE_GREY)),
+    /// What the map shows: the driven part of the route in the trail color,
+    /// the rest in navigation blue with its casing, the pin at the
+    /// destination and the puck (at the match on the route, at the last fix
+    /// when off it).
+    pub fn overlay(&self, night: bool) -> MapOverlay {
+        let colors = if night {
+            OverlayColors::NIGHT
+        } else {
+            OverlayColors::DAY
         };
-        if let Some((p, color)) = dot {
-            out.push(OverlayLine {
-                points: vec![project(p), project(shift(p, DOT_LENGTH_M, 0.0))],
-                color,
-                width_px: DOT_WIDTH_PX,
-            });
+        let route = self.driver.route();
+        let shape = &route.shape;
+        let on_route = matches!(self.state.status, NavStatus::OnRoute | NavStatus::Arrived);
+        let line = |points: &[LonLat], color, casing| OverlayLine {
+            points: points.iter().map(|&p| project(p)).collect(),
+            color,
+            width_px: if casing {
+                ROUTE_WIDTH_PX
+            } else {
+                TRAIL_WIDTH_PX
+            },
+            casing: casing.then_some(Casing {
+                color: colors.route_casing,
+                width_px: ROUTE_CASING_PX,
+            }),
+        };
+        let (lines, puck) = match self.state.matched.filter(|_| on_route) {
+            Some(m) => {
+                let i = (m.shape_index as usize + 1).min(shape.len());
+                let mut trail: Vec<LonLat> = shape[..i].to_vec();
+                trail.push(m.pos);
+                let mut rest = vec![m.pos];
+                rest.extend_from_slice(&shape[i..]);
+                // The heading of the matched segment (the last one at the end).
+                let k = (m.shape_index as usize).min(shape.len().saturating_sub(2));
+                let heading = match shape.get(k..k + 2) {
+                    Some(&[a, b]) => bearing(a, b) as f32,
+                    _ => self.last_heading,
+                };
+                let puck = Puck {
+                    pos: project(m.pos),
+                    heading_deg: heading,
+                };
+                (
+                    vec![
+                        line(&trail, colors.trail, false),
+                        line(&rest, NAV_BLUE, true),
+                    ],
+                    Some(puck),
+                )
+            }
+            None => {
+                let puck = self.last_fix.map(|p| Puck {
+                    pos: project(p),
+                    heading_deg: self.last_heading,
+                });
+                (vec![line(shape, NAV_BLUE, true)], puck)
+            }
+        };
+        MapOverlay {
+            lines,
+            puck,
+            pin: shape.last().map(|&p| project(p)),
         }
-        out
     }
 }
 
@@ -798,10 +841,19 @@ mod tests {
         assert!(switches >= 1, "the missed turn gave a new route");
         assert!(d.driver.last_reroute().is_some());
         assert_eq!(d.panel()[0], "Arrived");
-        // The lines: the route in navigation blue, then the dot.
-        let lines = d.lines();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].color == NAV_BLUE && lines[0].width_px == 8.0);
-        assert!(lines[1].points.len() == 2 && lines[1].width_px == 16.0);
+        // Arrived: the whole route is driven, the rest is a point at the end.
+        let o = d.overlay(false);
+        assert_eq!(o.lines.len(), 2);
+        assert!(o.lines[0].color == OverlayColors::DAY.trail && o.lines[0].casing.is_none());
+        assert_eq!(o.lines[0].width_px, 14.0);
+        let rest = &o.lines[1];
+        assert!(rest.color == NAV_BLUE && rest.width_px == 12.0);
+        assert_eq!(rest.casing.map(|c| c.width_px), Some(17.0));
+        assert!(o.puck.is_some() && o.pin.is_some());
+        let night = d.overlay(true);
+        assert_eq!(
+            night.lines[1].casing.map(|c| c.color),
+            Some(OverlayColors::NIGHT.route_casing)
+        );
     }
 }

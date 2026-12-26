@@ -80,6 +80,26 @@ pub const NAV_BLUE: Rgba = rgb(0x2F, 0x6B, 0xFF);
 pub const HAZARD_ORANGE: Rgba = rgb(0xFF, 0x7A, 0x2F);
 pub const CLOSURE_RED: Rgba = rgb(0xE5, 0x33, 0x2A);
 
+/// Colors of the navigation overlay that depend on day or night.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayColors {
+    /// Outline of the driven route, under its navigation-blue fill.
+    pub route_casing: Rgba,
+    /// The part of the route already driven.
+    pub trail: Rgba,
+}
+
+impl OverlayColors {
+    pub const DAY: Self = Self {
+        route_casing: rgb(0x1E, 0x48, 0xB8),
+        trail: rgb(0xA9, 0xB0, 0xBB),
+    };
+    pub const NIGHT: Self = Self {
+        route_casing: rgb(0x0B, 0x1F, 0x5C),
+        trail: rgb(0x4B, 0x51, 0x5B),
+    };
+}
+
 /// Fixed color of each route type (docs/design/README.md).
 pub fn route_color(t: crate::routing::RouteType) -> Rgba {
     use crate::routing::RouteType as T;
@@ -334,6 +354,17 @@ fn filter_matches(filter: &Filter, layer: &Layer, f: &Feature) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlay_colors_match_the_design_note() {
+        assert_eq!(OverlayColors::DAY.route_casing.0, [0x1E, 0x48, 0xB8, 0xFF]);
+        assert_eq!(
+            OverlayColors::NIGHT.route_casing.0,
+            [0x0B, 0x1F, 0x5C, 0xFF]
+        );
+        assert_eq!(OverlayColors::DAY.trail.0, [0xA9, 0xB0, 0xBB, 0xFF]);
+        assert_eq!(OverlayColors::NIGHT.trail.0, [0x4B, 0x51, 0x5B, 0xFF]);
+    }
+
     use super::*;
     use crate::mvt::GeomType;
     use alloc::string::String;

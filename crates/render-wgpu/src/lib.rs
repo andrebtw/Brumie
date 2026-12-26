@@ -3,14 +3,16 @@
 //! The core never depends on this crate.
 
 pub mod cache;
+pub mod overlay;
 pub mod prep;
 pub mod tessellate;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
+pub use overlay::{MapOverlay, Puck};
 pub use prep::{PREP_RESULTS_CAP, PrepJob, PreparedTile, TilePrep};
 pub use tessellate::{
-    DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine, TILE_VERTEX_BUDGET,
-    TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
+    Casing, DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine,
+    TILE_VERTEX_BUDGET, TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
 use brumie_core::geo::TileId;
@@ -94,7 +96,7 @@ pub const HAZE_HEIGHT: f32 = 0.38;
 
 /// Uniform slot of the ground overlays (lines drawn in local px).
 const GROUND_SLOT: u64 = MAX_VISIBLE_TILES as u64;
-/// Uniform slot of the screen-space overlays (haze), after the ground ones.
+/// Uniform slot of the screen-space overlays (haze, pin, puck), after the ground ones.
 const SCREEN_SLOT: u64 = GROUND_SLOT + 1;
 
 /// A clip rect that keeps everything.
@@ -287,10 +289,10 @@ pub struct MapRenderer {
     msaa: Option<Msaa>,
     cache: TileCache<Option<GpuTile>>,
     style: StyleGeneration,
-    overlay_lines: Vec<OverlayLine>,
+    overlay: MapOverlay,
     /// The ground overlay mesh (lines, in local px).
     ground: Option<FrameBuffers>,
-    /// The screen-space overlay mesh (haze, in screen px).
+    /// The screen-space overlay mesh (haze, pin and puck, in screen px).
     screen: Option<FrameBuffers>,
     /// The keys last given to the worker, to skip identical `want` calls.
     last_wanted: Vec<CacheKey>,
@@ -432,7 +434,7 @@ impl MapRenderer {
             msaa: None,
             cache: TileCache::new(),
             style: StyleGeneration::default(),
-            overlay_lines: Vec::new(),
+            overlay: MapOverlay::default(),
             ground: None,
             screen: None,
             last_wanted: Vec::new(),
@@ -453,10 +455,11 @@ impl MapRenderer {
         self.switch_timeout = timeout;
     }
 
-    /// Sets the lines drawn on the ground above the map, in order (the last
-    /// one is on top). They are re-tessellated in local px on every frame.
-    pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
-        self.overlay_lines = lines;
+    /// Sets what is drawn above the map: ground lines in order (the last
+    /// one is on top), then the haze, the pin and the puck. Lines are
+    /// re-tessellated in local px on every frame, markers in screen px.
+    pub fn set_overlay(&mut self, overlay: MapOverlay) {
+        self.overlay = overlay;
     }
 
     /// Tessellates the ground and screen-space overlays for `camera`,
@@ -470,10 +473,10 @@ impl MapRenderer {
         background: Rgba,
         srgb: bool,
     ) -> (u32, u32) {
-        let ground = if self.overlay_lines.is_empty() {
+        let ground = if self.overlay.lines.is_empty() {
             0
         } else {
-            let mesh = tessellate_overlay(&self.overlay_lines, camera);
+            let mesh = tessellate_overlay(&self.overlay.lines, camera);
             FrameBuffers::upload(
                 &mut self.ground,
                 device,
@@ -491,7 +494,13 @@ impl MapRenderer {
                 bytemuck::bytes_of(&u),
             );
         }
-        let mesh = screen_mesh(camera, background);
+        let mut mesh = screen_mesh(camera, background);
+        if let Some(pin) = self.overlay.pin {
+            overlay::append(&mut mesh, overlay::pin_mesh(camera, pin));
+        }
+        if let Some(puck) = self.overlay.puck {
+            overlay::append(&mut mesh, overlay::puck_mesh(camera, puck));
+        }
         let screen = FrameBuffers::upload(
             &mut self.screen,
             device,
@@ -958,14 +967,14 @@ pub fn render_to_rgba(camera: &Camera, style: &Style, source: &dyn TileSource) -
     render_to_rgba_on(HeadlessBackend::Vulkan, camera, style, source)
 }
 
-/// [`render_to_rgba`] with overlay lines drawn above the map.
+/// [`render_to_rgba`] with an overlay drawn above the map.
 pub fn render_to_rgba_with_overlay(
     camera: &Camera,
     style: &Style,
     source: &dyn TileSource,
-    lines: Vec<OverlayLine>,
+    overlay: MapOverlay,
 ) -> Option<Vec<u8>> {
-    render_headless(HeadlessBackend::Vulkan, camera, style, source, lines)
+    render_headless(HeadlessBackend::Vulkan, camera, style, source, overlay)
 }
 
 /// [`render_to_rgba`] on a chosen backend. The target starts zeroed
@@ -976,7 +985,7 @@ pub fn render_to_rgba_on(
     style: &Style,
     source: &dyn TileSource,
 ) -> Option<Vec<u8>> {
-    render_headless(backend, camera, style, source, Vec::new())
+    render_headless(backend, camera, style, source, MapOverlay::default())
 }
 
 fn render_headless(
@@ -984,13 +993,13 @@ fn render_headless(
     camera: &Camera,
     style: &Style,
     source: &dyn TileSource,
-    lines: Vec<OverlayLine>,
+    overlay: MapOverlay,
 ) -> Option<Vec<u8>> {
     with_headless_device(backend, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
         renderer.set_style_switch_timeout(None);
-        renderer.set_overlay_lines(lines);
+        renderer.set_overlay(overlay);
         renderer.render(
             device,
             queue,

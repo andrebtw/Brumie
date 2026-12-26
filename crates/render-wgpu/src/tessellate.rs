@@ -4,7 +4,7 @@
 use brumie_core::geo::WorldPoint;
 use brumie_core::mvt::{Feature, Geometry, Layer, Tile, decode_geometry};
 use brumie_core::style::{Paint, Rgba, Style};
-use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PIXEL_RATIO, MIN_DEPTH, MIN_PIXEL_RATIO};
+use brumie_core::view::{Camera, MAX_PIXEL_RATIO, MIN_DEPTH, MIN_PIXEL_RATIO};
 use core::ops::Range;
 use lyon_tessellation::geom::point;
 use lyon_tessellation::path::Path;
@@ -304,6 +304,43 @@ pub struct OverlayLine {
     pub points: Vec<WorldPoint>,
     pub color: Rgba,
     pub width_px: f32,
+    pub casing: Option<Casing>,
+}
+
+/// The outline of an [`OverlayLine`], drawn just under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Casing {
+    pub color: Rgba,
+    /// Total width, line included, so it must be wider than the line.
+    pub width_px: f32,
+}
+
+/// One stroked polyline: an overlay line or its casing.
+struct Stroke<'a> {
+    points: &'a [WorldPoint],
+    color: Rgba,
+    width_px: f32,
+}
+
+/// The strokes of `lines` in drawing order: each casing right before its
+/// line, so it lies under it and under every later line.
+fn strokes(lines: &[OverlayLine]) -> Vec<Stroke<'_>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for l in lines {
+        if let Some(c) = l.casing {
+            out.push(Stroke {
+                points: &l.points,
+                color: c.color,
+                width_px: c.width_px,
+            });
+        }
+        out.push(Stroke {
+            points: &l.points,
+            color: l.color,
+            width_px: l.width_px,
+        });
+    }
+    out
 }
 
 /// Liang-Barsky: the parameter range `(t0, t1)` of the part of segment `a-b`
@@ -355,36 +392,20 @@ fn clip_half_plane(
     (t0 <= t1).then_some((t0, t1))
 }
 
-/// Local px (`(p - center) * scale`, not rotated: the
-/// input of [`Camera::local_to_clip`]) and the area where ground overlays
-/// are kept.
-pub(crate) struct GroundFrame {
-    center: WorldPoint,
-    scale: f64,
+/// The area where ground overlays are kept, in local px
+/// ([`Camera::world_to_local`], the input of [`Camera::local_to_clip`]).
+pub(crate) struct GroundFrame<'a> {
+    camera: &'a Camera,
     /// Bounding box of [`Camera::footprint`] in local px.
     bbox: [f64; 4],
     /// Depth `w = depth[0] x + depth[1] y + depth[2]` of a local px point.
     depth: [f64; 3],
 }
 
-impl GroundFrame {
-    /// The frame of `camera`. Center and scale are read the way the core's
-    /// camera reads them (center clamped to the world, NaN at 0.5; zoom
-    /// clamped to `0..=MAX_CAMERA_ZOOM`, NaN at 0), so local px match
-    /// `local_to_clip`.
-    pub(crate) fn new(camera: &Camera) -> Self {
-        let unit = |v: f64| if v.is_nan() { 0.5 } else { v.clamp(0.0, 1.0) };
-        let zoom = if camera.zoom.is_nan() {
-            0.0
-        } else {
-            camera.zoom.clamp(0.0, MAX_CAMERA_ZOOM)
-        };
+impl<'a> GroundFrame<'a> {
+    pub(crate) fn new(camera: &'a Camera) -> Self {
         let mut f = GroundFrame {
-            center: WorldPoint {
-                x: unit(camera.center.x),
-                y: unit(camera.center.y),
-            },
-            scale: 256.0 * camera.effective_pixel_ratio() * zoom.exp2(),
+            camera,
             bbox: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
             depth: [0.0; 3],
         };
@@ -404,10 +425,7 @@ impl GroundFrame {
 
     /// Local px of a ground point.
     pub(crate) fn local(&self, p: WorldPoint) -> [f64; 2] {
-        [
-            (p.x - self.center.x) * self.scale,
-            (p.y - self.center.y) * self.scale,
-        ]
+        self.camera.world_to_local(p)
     }
 }
 
@@ -421,7 +439,7 @@ impl GroundFrame {
 /// Stops as soon as `left_points` or `left_runs` is used up, and subtracts
 /// what it keeps from both, so the scratch it holds is bounded by them.
 fn overlay_runs(
-    line: &OverlayLine,
+    line: &Stroke,
     camera: &Camera,
     frame: &GroundFrame,
     left_points: &mut usize,
@@ -459,7 +477,7 @@ fn overlay_runs(
         return runs;
     }
     let mut prev: Option<[f64; 2]> = None;
-    for &w in &line.points {
+    for &w in line.points {
         let q = frame.local(w);
         if !(q[0].is_finite() && q[1].is_finite()) {
             continue;
@@ -504,11 +522,16 @@ fn overlay_runs(
 /// geometry and earlier lines are cut first. Only visible (clipped) points
 /// count. Lines with a NaN, non-positive or infinite width are skipped
 /// without using any of the caps.
+#[cfg(test)]
 fn overlay_ground_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<Vec<[f32; 2]>>> {
+    ground_runs(&strokes(lines), camera)
+}
+
+fn ground_runs(strokes: &[Stroke], camera: &Camera) -> Vec<Vec<Vec<[f32; 2]>>> {
     let frame = GroundFrame::new(camera);
     let mut left_points = MAX_OVERLAY_POINTS;
     let mut left_runs = MAX_OVERLAY_RUNS;
-    let mut out: Vec<Vec<Vec<[f32; 2]>>> = lines
+    let mut out: Vec<Vec<Vec<[f32; 2]>>> = strokes
         .iter()
         .rev()
         .map(|l| overlay_runs(l, camera, &frame, &mut left_points, &mut left_runs))
@@ -524,10 +547,11 @@ fn overlay_ground_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<Vec<
 /// [`OVERLAY_VERTEX_BUDGET`] vertices are used, handed out from the last line
 /// backwards; `draws` is empty.
 pub fn tessellate_overlay(lines: &[OverlayLine], camera: &Camera) -> TileMesh {
-    let ground = overlay_ground_points(lines, camera);
+    let strokes = strokes(lines);
+    let ground = ground_runs(&strokes, camera);
     let mut buf: VertexBuffers<Vertex, u32> = VertexBuffers::new();
     let mut stroke = StrokeTessellator::new();
-    for (line, runs) in lines.iter().zip(&ground) {
+    for (line, runs) in strokes.iter().zip(&ground) {
         let width =
             line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX) * camera.effective_pixel_ratio() as f32;
         if runs.is_empty() || !(width.is_finite() && width > 0.0) {
@@ -1135,6 +1159,7 @@ mod tests {
                 .collect(),
             color: Rgba([139, 92, 246, 255]),
             width_px,
+            casing: None,
         }
     }
 
@@ -1204,6 +1229,117 @@ mod tests {
     }
 
     #[test]
+    fn casing_draws_under_its_line() {
+        let camera = cam256();
+        let mut line = line_px(&camera, &[[40.0, 100.0], [200.0, 100.0]], 8.0);
+        line.color = Rgba([10, 20, 30, 255]);
+        let plain = tessellate_overlay(core::slice::from_ref(&line), &camera);
+        let casing = Casing {
+            color: Rgba([200, 210, 220, 255]),
+            width_px: 14.0,
+        };
+        line.casing = Some(casing);
+        let mesh = tessellate_overlay(&[line.clone()], &camera);
+        let rows = |color: Rgba| {
+            let ys: Vec<f32> = mesh
+                .vertices
+                .iter()
+                .filter(|v| v.color == color.0)
+                .map(|v| v.pos[1])
+                .collect();
+            let min = ys.iter().copied().fold(f32::MAX, f32::min);
+            let max = ys.iter().copied().fold(f32::MIN, f32::max);
+            (
+                max - min,
+                mesh.vertices.iter().position(|v| v.color == color.0),
+            )
+        };
+        let (casing_w, casing_first) = rows(casing.color);
+        let (line_w, line_first) = rows(line.color);
+        assert!((casing_w - 14.0).abs() < 0.2, "casing {casing_w}");
+        assert!((line_w - 8.0).abs() < 0.2, "line {line_w}");
+        assert!(casing_first.unwrap() < line_first.unwrap());
+        // The line's own triangles are what they were without a casing.
+        let n = plain.vertices.len();
+        assert_eq!(
+            &mesh.vertices[mesh.vertices.len() - n..],
+            &plain.vertices[..]
+        );
+    }
+
+    #[test]
+    fn a_casing_goes_under_the_next_line_too() {
+        let camera = cam256();
+        let mut a = line_px(&camera, &[[40.0, 100.0], [200.0, 100.0]], 8.0);
+        a.casing = Some(Casing {
+            color: Rgba([1, 2, 3, 255]),
+            width_px: 14.0,
+        });
+        let mut b = line_px(&camera, &[[40.0, 120.0], [200.0, 120.0]], 8.0);
+        b.color = Rgba([9, 9, 9, 255]);
+        let mesh = tessellate_overlay(&[a, b], &camera);
+        let first_b = mesh.vertices.iter().position(|v| v.color == [9, 9, 9, 255]);
+        let casing_a = mesh
+            .vertices
+            .iter()
+            .rposition(|v| v.color == [1, 2, 3, 255]);
+        assert!(casing_a.unwrap() < first_b.unwrap());
+    }
+
+    #[test]
+    fn ground_lines_behind_the_camera_are_clipped() {
+        let camera = Camera {
+            width: 400,
+            height: 800,
+            pitch_deg: 60.0,
+            bearing_deg: 20.0,
+            ..cam256()
+        };
+        let h = f64::from(camera.height);
+        let (cb, sb) = (
+            camera.effective_bearing().to_radians().cos(),
+            camera.effective_bearing().to_radians().sin(),
+        );
+        let at0 = camera.world_to_local(camera.center);
+        let at1 = camera.world_to_local(WorldPoint {
+            x: camera.center.x + 1.0,
+            ..camera.center
+        });
+        let scale = at1[0] - at0[0];
+        // Straight along the view direction: `ahead` screen heights up.
+        let at = |ahead: f64| WorldPoint {
+            x: camera.center.x + (ahead * h * sb) / scale,
+            y: camera.center.y - (ahead * h * cb) / scale,
+        };
+        for casing in [
+            None,
+            Some(Casing {
+                color: Rgba([1, 2, 3, 255]),
+                width_px: 40.0,
+            }),
+        ] {
+            let line = OverlayLine {
+                points: vec![at(-5.0), at(2.0)],
+                color: Rgba([139, 92, 246, 255]),
+                width_px: 20.0,
+                casing,
+            };
+            let mesh = tessellate_overlay(&[line], &camera);
+            assert!(!mesh.vertices.is_empty());
+            assert_eq!(
+                mesh.vertices.iter().any(|v| v.color == [1, 2, 3, 255]),
+                casing.is_some()
+            );
+            let m = camera.local_to_clip();
+            for v in &mesh.vertices {
+                let (x, y) = (f64::from(v.pos[0]), f64::from(v.pos[1]));
+                let w = m[0][2] * x + m[1][2] * y + m[2][2];
+                assert!(w > MIN_DEPTH, "depth {w}");
+            }
+        }
+    }
+
+    #[test]
     fn ground_overlay_stays_in_front_of_the_camera() {
         // Lines reaching 5 screen heights behind the center, at every
         // bearing: no vertex may come near the camera plane, so nothing
@@ -1219,7 +1355,12 @@ mod tests {
                         pitch_deg: pitch,
                         ..cam256()
                     };
-                    let frame = GroundFrame::new(&camera);
+                    let at0 = camera.world_to_local(camera.center);
+                    let at1 = camera.world_to_local(WorldPoint {
+                        x: camera.center.x + 1.0,
+                        ..camera.center
+                    });
+                    let scale = at1[0] - at0[0];
                     let (cb, sb) = (
                         camera.effective_bearing().to_radians().cos(),
                         camera.effective_bearing().to_radians().sin(),
@@ -1229,14 +1370,15 @@ mod tests {
                     let at = |x: f64, y: f64| {
                         let (x, y) = (x * h, y * h);
                         WorldPoint {
-                            x: camera.center.x + (x * cb - y * sb) / frame.scale,
-                            y: camera.center.y + (x * sb + y * cb) / frame.scale,
+                            x: camera.center.x + (x * cb - y * sb) / scale,
+                            y: camera.center.y + (x * sb + y * cb) / scale,
                         }
                     };
                     let line = |points, width_px| OverlayLine {
                         points,
                         color: Rgba([139, 92, 246, 255]),
                         width_px,
+                        casing: None,
                     };
                     let lines = [
                         line(vec![at(0.0, 5.0), at(0.0, -2.0)], 12.0),

@@ -271,11 +271,11 @@ impl App {
     /// runs, else the route choices.
     fn routes_changed(&mut self) {
         if let Some(g) = self.gfx.as_mut() {
-            let lines = match &self.drive {
-                Some(d) => d.lines(),
-                None => self.route_ui.lines(),
+            let overlay = match &self.drive {
+                Some(d) => d.overlay(self.is_night),
+                None => self.route_ui.overlay(),
             };
-            g.map.set_overlay_lines(lines);
+            g.map.set_overlay(overlay);
             g.window.request_redraw();
         }
     }
@@ -428,7 +428,8 @@ impl App {
             }
             KeyAction::ToggleNight => {
                 self.is_night = !self.is_night;
-                self.request_redraw();
+                // The route casing has a color for each.
+                self.routes_changed();
             }
             KeyAction::Drive(DriveKey::StartStop) => self.start_stop(),
             KeyAction::Drive(key) => self.drive_key(key),

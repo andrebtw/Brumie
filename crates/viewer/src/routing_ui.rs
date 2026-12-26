@@ -9,7 +9,7 @@ use brumie_core::geo::{LonLat, WorldPoint, project, unproject};
 use brumie_core::nav::Trip;
 use brumie_core::routing::{Route, RouteCard, RouteError, RouteOptions, RouteType};
 use brumie_core::style::route_color;
-use brumie_render_wgpu::OverlayLine;
+use brumie_render_wgpu::{MapOverlay, OverlayLine};
 
 /// Line width of the selected route and of the others, in pixels.
 const SELECTED_WIDTH_PX: f32 = 8.0;
@@ -343,6 +343,7 @@ impl RouteUi {
             points: c.route.shape.iter().map(|&p| project(p)).collect(),
             color: route_color(c.types.first().copied().unwrap_or(c.route.route_type)),
             width_px,
+            casing: None,
         };
         let mut out: Vec<OverlayLine> = shown
             .iter()
@@ -354,6 +355,20 @@ impl RouteUi {
             out.push(line(c, SELECTED_WIDTH_PX));
         }
         out
+    }
+
+    /// The lines and the pin at the selected route's destination.
+    pub fn overlay(&self) -> MapOverlay {
+        let pin = self
+            .current_cards()
+            .get(self.selected)
+            .and_then(|c| c.route.shape.last())
+            .map(|&p| project(p));
+        MapOverlay {
+            lines: self.lines(),
+            puck: None,
+            pin,
+        }
     }
 }
 

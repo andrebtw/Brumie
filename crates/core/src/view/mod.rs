@@ -177,6 +177,15 @@ impl Camera {
         Some([(hx + x / w) as f32, (hy + y * ct / w) as f32])
     }
 
+    /// Local px of a ground point: `(p - center) * scale`, not rotated, with
+    /// the center clamped to the world. This is what
+    /// [`Camera::local_to_clip`] takes.
+    pub fn world_to_local(&self, p: WorldPoint) -> [f64; 2] {
+        let c = self.center_clamped();
+        let s = self.scale();
+        [(p.x - c.x) * s, (p.y - c.y) * s]
+    }
+
     /// Local px offset (`(p - center) * scale`, not rotated) of the ground
     /// under screen offset `(u, v)` from the screen center; `None` above the
     /// horizon.
@@ -704,6 +713,43 @@ mod tests {
 
     fn dist_world(a: WorldPoint, b: WorldPoint) -> f64 {
         libm::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+    }
+
+    #[test]
+    fn local_px_through_local_to_clip_match_world_to_screen() {
+        for (bearing, pitch) in [(0.0, 0.0), (37.0, 55.0), (200.0, 60.0)] {
+            let c = tilted(bearing, pitch);
+            let m = c.local_to_clip();
+            for (dx, dy) in [(0.0, 0.0), (0.0003, -0.0004), (-0.0002, -0.0001)] {
+                let p = WorldPoint {
+                    x: c.center.x + dx,
+                    y: c.center.y + dy,
+                };
+                let [x, y] = c.world_to_local(p);
+                let clip = |r: usize| m[0][r] * x + m[1][r] * y + m[2][r];
+                let w = clip(2);
+                let Some(s) = c.world_to_screen(p) else {
+                    continue;
+                };
+                let sx = (clip(0) / w + 1.0) / 2.0 * f64::from(c.width);
+                let sy = (1.0 - clip(1) / w) / 2.0 * f64::from(c.height);
+                assert!(
+                    (sx - f64::from(s[0])).abs() < 0.05 && (sy - f64::from(s[1])).abs() < 0.05,
+                    "bearing {bearing} pitch {pitch}: {sx},{sy} vs {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn world_to_local_clamps_the_center() {
+        let mut c = tilted(0.0, 0.0);
+        c.center = WorldPoint {
+            x: f64::NAN,
+            y: 2.0,
+        };
+        let [x, y] = c.world_to_local(WorldPoint { x: 0.5, y: 1.0 });
+        assert!(x == 0.0 && y == 0.0);
     }
 
     #[test]

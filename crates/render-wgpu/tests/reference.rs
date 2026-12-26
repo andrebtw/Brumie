@@ -7,12 +7,11 @@ use brumie_core::mvt::{
 };
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::Rgba;
-use brumie_core::style::Style;
+use brumie_core::style::{NAV_BLUE, OverlayColors, Rgba, Style};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
-    HeadlessBackend, OverlayLine, TileSource, render_to_rgba, render_to_rgba_on,
-    render_to_rgba_with_overlay,
+    Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
+    render_to_rgba_on, render_to_rgba_with_overlay,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -140,7 +139,7 @@ fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
 /// Renders and compares against `tests/ref/<name>`: every channel within 2,
 /// except at most 0.1 % of pixels.
 fn check(name: &str, camera: &Camera, style: &Style, source: &dyn TileSource) {
-    check_with(name, camera, style, source, Vec::new());
+    check_with(name, camera, style, source, MapOverlay::default());
 }
 
 fn check_with(
@@ -148,9 +147,9 @@ fn check_with(
     camera: &Camera,
     style: &Style,
     source: &dyn TileSource,
-    lines: Vec<OverlayLine>,
+    overlay: MapOverlay,
 ) {
-    let Some(img) = render_to_rgba_with_overlay(camera, style, source, lines) else {
+    let Some(img) = render_to_rgba_with_overlay(camera, style, source, overlay) else {
         eprintln!("SKIPPED {name}: no wgpu adapter (Vulkan fallback/lavapipe) available");
         return;
     };
@@ -214,11 +213,13 @@ fn route_lines() {
             points: vec![at(0.1, 0.9), at(0.4, 0.5), at(0.6, 0.6), at(0.9, 0.15)],
             color: Rgba([0x8B, 0x5C, 0xF6, 0xFF]),
             width_px: 5.0,
+            casing: None,
         },
         OverlayLine {
             points: vec![at(0.1, 0.15), at(0.5, 0.45), at(0.9, 0.85)],
             color: Rgba([0x1F, 0xA4, 0x63, 0xFF]),
             width_px: 8.0,
+            casing: None,
         },
     ];
     check_with(
@@ -226,7 +227,10 @@ fn route_lines() {
         &cam,
         &Style::day(),
         &Synthetic::new(),
-        lines,
+        MapOverlay {
+            lines,
+            ..MapOverlay::default()
+        },
     );
 }
 
@@ -545,4 +549,72 @@ fn worker_feed_matches_inline_frame() {
         worker == inline,
         "worker frame differs from the inline frame"
     );
+}
+
+/// A drive on the synthetic tile, tilted: the driven trail behind the puck,
+/// the route with a turn ahead in navigation blue with its casing, the pin
+/// at the end.
+fn driving(name: &str, night: bool) {
+    let o = tile_origin(SYNTH_TILE);
+    let t = tile_size(SYNTH_TILE.z);
+    let at = |fx: f64, fy: f64| WorldPoint {
+        x: o.x + t * fx,
+        y: o.y + t * fy,
+    };
+    let colors = if night {
+        OverlayColors::NIGHT
+    } else {
+        OverlayColors::DAY
+    };
+    // The first leg runs along bearing 20, the camera's.
+    let (sb, cb) = (20f64.to_radians().sin(), 20f64.to_radians().cos());
+    let leg = |len: f64| at(0.40 + sb * len, 0.85 - cb * len);
+    let (start, turn, end) = (leg(0.0), leg(0.5), at(0.85, 0.12));
+    let puck = leg(0.35);
+    let camera = Camera {
+        center: leg(0.5),
+        zoom: 15.0,
+        width: 360,
+        height: 640,
+        pixel_ratio: 1.0,
+        bearing_deg: 20.0,
+        pitch_deg: 50.0,
+    };
+    let line = |points, color, width_px, casing| OverlayLine {
+        points,
+        color,
+        width_px,
+        casing,
+    };
+    let overlay = MapOverlay {
+        lines: vec![
+            line(vec![start, puck], colors.trail, 14.0, None),
+            line(
+                vec![puck, turn, at(0.62, 0.30), end],
+                NAV_BLUE,
+                12.0,
+                Some(Casing {
+                    color: colors.route_casing,
+                    width_px: 17.0,
+                }),
+            ),
+        ],
+        puck: Some(Puck {
+            pos: puck,
+            heading_deg: 20.0,
+        }),
+        pin: Some(end),
+    };
+    let style = if night { Style::night() } else { Style::day() };
+    check_with(name, &camera, &style, &Synthetic::new(), overlay);
+}
+
+#[test]
+fn driving_day() {
+    driving("driving_day.png", false);
+}
+
+#[test]
+fn driving_night() {
+    driving("driving_night.png", true);
 }

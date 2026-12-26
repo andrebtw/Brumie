@@ -60,7 +60,7 @@ pub(crate) fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
 }
 
 /// Degrees clockwise from north, in [0, 360).
-fn bearing(a: LonLat, b: LonLat) -> f64 {
+pub(crate) fn bearing(a: LonLat, b: LonLat) -> f64 {
     let (e, n) = delta_m(a, b);
     e.atan2(n).to_degrees().rem_euclid(360.0)
 }
