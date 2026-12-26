@@ -28,6 +28,9 @@ pub const CAMERA_DISTANCE_SCREENS: f64 = 1.5;
 /// Smallest depth ([`Camera::depth`]) a point may have to be projected;
 /// nearer points are behind the camera.
 pub const MIN_DEPTH: f64 = 0.05;
+/// Most zoom levels a far tile of [`Camera::visible_tiles`] drops below the
+/// base zoom.
+pub const LOD_LEVELS: u8 = 3;
 
 /// A map camera looking down at the ground, turned by `bearing_deg` and tilted
 /// by `pitch_deg`. Zoom 0 shows the whole world in 256 logical px, that is
@@ -328,66 +331,194 @@ impl Camera {
         [at([0.0, 0.0]), at([w, 0.0]), at([w, h]), at([0.0, h])]
     }
 
-    /// Tiles covering the viewport, nearest the center first; at most
-    /// [`MAX_VISIBLE_TILES`], never empty. The tile zoom is `floor(zoom)`
-    /// clamped to `[min_zoom, max_zoom]`, lowered while the count is too big.
+    /// Tiles covering [`Camera::footprint`], disjoint and of mixed zooms,
+    /// nearest first (smallest corner depth, then distance to the center);
+    /// at most [`MAX_VISIBLE_TILES`], never empty.
+    ///
+    /// The base zoom `z0` is `floor(zoom)` clamped to `[min_zoom, max_zoom]`.
+    /// A tile whose corners' smallest depth is `w` gets zoom
+    /// `z0 - floor(log2(w))`, at most [`LOD_LEVELS`] below `z0` (never below
+    /// `min_zoom`). While the count is too big `z0` is lowered; at `min_zoom`
+    /// a 16x16 window around the center tile is the last resort.
     pub fn visible_tiles(&self, min_zoom: u8, max_zoom: u8) -> Vec<TileRequest> {
         let hi = max_zoom.min(31);
         let lo = min_zoom.min(hi);
+        let quad = self.footprint();
         let c = self.center_clamped();
-        let s = self.scale();
-        let (hx, hy) = self.half();
-        let (rx, ry) = (hx / s, hy / s);
-        let (minx, maxx) = (c.x - rx, c.x + rx);
-        let (miny, maxy) = (c.y - ry, c.y + ry);
+        let mut z0 = (libm::floor(clamp_zoom(self.zoom)) as u8).clamp(lo, hi);
+        let mut out = loop {
+            if let Some(out) = self.cover(&quad, z0, lo) {
+                break out;
+            }
+            if z0 > lo {
+                z0 -= 1;
+            } else {
+                break center_window(&quad, c, z0);
+            }
+        };
+        if out.is_empty() {
+            let t = crate::geo::tile_containing(c, z0);
+            out.push(TileRequest { draw: t, source: t });
+        }
+        let dist = |t: TileId| {
+            let n = (1u64 << t.z) as f64;
+            let dx = (t.x as f64 + 0.5) / n - c.x;
+            let dy = (t.y as f64 + 0.5) / n - c.y;
+            dx * dx + dy * dy
+        };
+        out.sort_by(|a, b| {
+            let (a, b) = (a.draw, b.draw);
+            self.min_corner_depth(a)
+                .total_cmp(&self.min_corner_depth(b))
+                .then(dist(a).total_cmp(&dist(b)))
+                .then((a.z, a.y, a.x).cmp(&(b.z, b.y, b.x)))
+        });
+        out
+    }
 
-        let mut z = (libm::floor(clamp_zoom(self.zoom)) as u8).clamp(lo, hi);
-        loop {
-            let n = (1u64 << z) as f64;
-            let range = |a: f64, b: f64| {
-                let top = n - 1.0;
-                let a0 = libm::floor(a * n).clamp(0.0, top);
-                let b0 = (libm::ceil(b * n) - 1.0).clamp(a0, top);
-                (a0 as u32, b0 as u32)
-            };
-            let (x0, mut x1) = range(minx, maxx);
-            let (y0, mut y1) = range(miny, maxy);
-            let count = (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64;
-            let (mut x0, mut y0) = (x0, y0);
-            if count > MAX_VISIBLE_TILES as u64 {
-                if z > lo {
-                    z -= 1;
-                    continue;
-                }
-                // Last resort: a 16x16 window around the center tile.
-                let cx = libm::floor(c.x * n).clamp(0.0, n - 1.0) as u32;
-                let cy = libm::floor(c.y * n).clamp(0.0, n - 1.0) as u32;
-                x0 = x0.max(cx.saturating_sub(7));
-                x1 = x1.min(cx.saturating_add(8)).max(x0);
-                y0 = y0.max(cy.saturating_sub(7));
-                y1 = y1.min(cy.saturating_add(8)).max(y0);
+    /// Tiles from `z0 - LOD_LEVELS` (not below `lo`) to `z0` covering `quad`;
+    /// `None` when more than [`MAX_VISIBLE_TILES`] would be needed.
+    fn cover(&self, quad: &[WorldPoint; 4], z0: u8, lo: u8) -> Option<Vec<TileRequest>> {
+        let zmin = z0.saturating_sub(LOD_LEVELS).max(lo);
+        let (x0, x1, y0, y1) = tile_range(quad, zmin);
+        let count = (x1 - x0 + 1) as usize * (y1 - y0 + 1) as usize;
+        if count > MAX_VISIBLE_TILES {
+            return None;
+        }
+        // Depth first: each split replaces one tile by four, at most
+        // `z0 - zmin <= LOD_LEVELS` levels deep, so the stack stays below
+        // `count + 3 * LOD_LEVELS`.
+        let mut stack = Vec::with_capacity(count + 3 * usize::from(LOD_LEVELS));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                stack.push(TileId { z: zmin, x, y });
             }
-            let mut out = Vec::new();
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let t = TileId { z, x, y };
-                    out.push(TileRequest { draw: t, source: t });
-                }
+        }
+        let mut out = Vec::new();
+        while let Some(t) = stack.pop() {
+            if !intersects(quad, t) {
+                continue;
             }
-            let dist = |r: &TileRequest| {
-                let dx = (r.draw.x as f64 + 0.5) / n - c.x;
-                let dy = (r.draw.y as f64 + 0.5) / n - c.y;
-                dx * dx + dy * dy
-            };
-            out.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
-            return out;
+            if t.z < self.wanted_zoom(t, z0, zmin) {
+                let (x, y, z) = (t.x * 2, t.y * 2, t.z + 1);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    stack.push(TileId {
+                        z,
+                        x: x + dx,
+                        y: y + dy,
+                    });
+                }
+            } else if out.len() == MAX_VISIBLE_TILES {
+                return None;
+            } else {
+                out.push(TileRequest { draw: t, source: t });
+            }
+        }
+        Some(out)
+    }
+
+    /// Smallest [`Camera::depth`] of the tile's corners.
+    fn min_corner_depth(&self, t: TileId) -> f64 {
+        tile_corners(t)
+            .into_iter()
+            .map(|p| self.depth(p))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// `z0 - floor(log2(w))` for the smallest depth `w` (at least 1) of the
+    /// tile's corners, not below `zmin`.
+    fn wanted_zoom(&self, t: TileId, z0: u8, zmin: u8) -> u8 {
+        let w = self.min_corner_depth(t);
+        let w = if w > 1.0 { w } else { 1.0 };
+        let drop = libm::floor(libm::log2(w)).min(f64::from(z0));
+        let drop = if drop.is_finite() { drop as u8 } else { z0 };
+        (z0 - drop).max(zmin)
+    }
+}
+
+/// Corners of `t` in world units: top-left, top-right, bottom-right,
+/// bottom-left.
+fn tile_corners(t: TileId) -> [WorldPoint; 4] {
+    let n = (1u64 << t.z) as f64;
+    let (x0, y0) = (f64::from(t.x) / n, f64::from(t.y) / n);
+    let (x1, y1) = ((f64::from(t.x) + 1.0) / n, (f64::from(t.y) + 1.0) / n);
+    [
+        WorldPoint { x: x0, y: y0 },
+        WorldPoint { x: x1, y: y0 },
+        WorldPoint { x: x1, y: y1 },
+        WorldPoint { x: x0, y: y1 },
+    ]
+}
+
+/// Inclusive tile ranges `(x0, x1, y0, y1)` at zoom `z` overlapping the
+/// bounding box of `quad`, clamped to the world (at least one tile).
+fn tile_range(quad: &[WorldPoint; 4], z: u8) -> (u32, u32, u32, u32) {
+    let n = (1u64 << z) as f64;
+    let range = |v: [f64; 4]| {
+        let a = v.iter().copied().fold(f64::INFINITY, f64::min);
+        let b = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let top = n - 1.0;
+        let a0 = libm::floor(a * n).clamp(0.0, top);
+        let b0 = (libm::ceil(b * n) - 1.0).clamp(a0, top);
+        (a0 as u32, b0 as u32)
+    };
+    let (x0, x1) = range(quad.map(|p| p.x));
+    let (y0, y1) = range(quad.map(|p| p.y));
+    (x0, x1, y0, y1)
+}
+
+/// Last resort: the tiles of a 16x16 window around the center tile that
+/// overlap `quad`.
+fn center_window(quad: &[WorldPoint; 4], c: WorldPoint, z: u8) -> Vec<TileRequest> {
+    let (x0, x1, y0, y1) = tile_range(quad, z);
+    let ct = crate::geo::tile_containing(c, z);
+    let x0 = x0.max(ct.x.saturating_sub(7));
+    let x1 = x1.min(ct.x.saturating_add(8)).max(x0);
+    let y0 = y0.max(ct.y.saturating_sub(7));
+    let y1 = y1.min(ct.y.saturating_add(8)).max(y0);
+    let mut out = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let t = TileId { z, x, y };
+            if intersects(quad, t) {
+                out.push(TileRequest { draw: t, source: t });
+            }
         }
     }
+    out
+}
+
+/// Whether tile `t` and the convex `quad` overlap with a positive area
+/// (separating-axis test: touching edges do not count).
+fn intersects(quad: &[WorldPoint; 4], t: TileId) -> bool {
+    let corners = tile_corners(t);
+    let apart = |ax: f64, ay: f64| {
+        let span = |pts: &[WorldPoint; 4]| {
+            pts.iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                    let d = p.x * ax + p.y * ay;
+                    (lo.min(d), hi.max(d))
+                })
+        };
+        let (a0, a1) = span(&corners);
+        let (b0, b1) = span(quad);
+        a1 <= b0 || b1 <= a0
+    };
+    if apart(1.0, 0.0) || apart(0.0, 1.0) {
+        return false;
+    }
+    (0..4).all(|i| {
+        let (p, q) = (quad[i], quad[(i + 1) % 4]);
+        let (ex, ey) = (q.x - p.x, q.y - p.y);
+        // A zero-length edge gives no axis.
+        (ex == 0.0 && ey == 0.0) || !apart(-ey, ex)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn cam(zoom: f64, w: u32, h: u32) -> Camera {
         Camera {
@@ -797,5 +928,270 @@ mod tests {
         let mut c = c;
         c.zoom_at(f64::NAN, [0.0, 0.0]);
         c.pan_pixels(1e9, -1e9);
+    }
+
+    /// The tile selection before tilted views (Task 4), kept to check that a
+    /// flat, north-up camera still gets exactly the same tiles.
+    fn old_visible_tiles(cam: &Camera, min_zoom: u8, max_zoom: u8) -> Vec<TileRequest> {
+        let hi = max_zoom.min(31);
+        let lo = min_zoom.min(hi);
+        let c = cam.center_clamped();
+        let s = cam.scale();
+        let (hx, hy) = cam.half();
+        let (rx, ry) = (hx / s, hy / s);
+        let (minx, maxx) = (c.x - rx, c.x + rx);
+        let (miny, maxy) = (c.y - ry, c.y + ry);
+
+        let mut z = (libm::floor(clamp_zoom(cam.zoom)) as u8).clamp(lo, hi);
+        loop {
+            let n = (1u64 << z) as f64;
+            let range = |a: f64, b: f64| {
+                let top = n - 1.0;
+                let a0 = libm::floor(a * n).clamp(0.0, top);
+                let b0 = (libm::ceil(b * n) - 1.0).clamp(a0, top);
+                (a0 as u32, b0 as u32)
+            };
+            let (x0, mut x1) = range(minx, maxx);
+            let (y0, mut y1) = range(miny, maxy);
+            let count = (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64;
+            let (mut x0, mut y0) = (x0, y0);
+            if count > MAX_VISIBLE_TILES as u64 {
+                if z > lo {
+                    z -= 1;
+                    continue;
+                }
+                let cx = libm::floor(c.x * n).clamp(0.0, n - 1.0) as u32;
+                let cy = libm::floor(c.y * n).clamp(0.0, n - 1.0) as u32;
+                x0 = x0.max(cx.saturating_sub(7));
+                x1 = x1.min(cx.saturating_add(8)).max(x0);
+                y0 = y0.max(cy.saturating_sub(7));
+                y1 = y1.min(cy.saturating_add(8)).max(y0);
+            }
+            let mut out = Vec::new();
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let t = TileId { z, x, y };
+                    out.push(TileRequest { draw: t, source: t });
+                }
+            }
+            let dist = |r: &TileRequest| {
+                let dx = (r.draw.x as f64 + 0.5) / n - c.x;
+                let dy = (r.draw.y as f64 + 0.5) / n - c.y;
+                dx * dx + dy * dy
+            };
+            out.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
+            return out;
+        }
+    }
+
+    #[test]
+    fn flat_view_keeps_todays_tiles() {
+        let mut cams: Vec<(Camera, u8, u8)> = vec![
+            (cam(1.0, 512, 512), 0, 14),
+            (cam(17.5, 800, 600), 0, 14),
+            (off_center(), 0, 14),
+            (off_center(), 10, 14),
+            (cam(12.0, 1024, 720), 0, 14),
+            (with_ratio(cam(12.0, 2048, 1440), 2.0), 0, 14),
+            (cam(11.3, 800, 600), 0, 14),
+            (tilted(0.0, 0.0), 0, 16),
+            (tilted(0.0, 0.0), 0, 14),
+        ];
+        for z in [0.0, 3.0, 8.0, 10.0, 14.0, 20.0] {
+            cams.push((cam(z, 4000, 4000), 0, 14));
+        }
+        let extreme = Camera {
+            center: WorldPoint {
+                x: f64::NAN,
+                y: 9.0,
+            },
+            zoom: f64::INFINITY,
+            width: 0,
+            height: 0,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        cams.push((extreme, 5, 2));
+        for (i, (c, lo, hi)) in cams.iter().enumerate() {
+            let new = c.visible_tiles(*lo, *hi);
+            let old = old_visible_tiles(c, *lo, *hi);
+            assert_eq!(new, old, "camera {i}: {} vs {} tiles", new.len(), old.len());
+        }
+    }
+
+    /// Phone in portrait, tilted to the maximum and turned.
+    fn driving() -> Camera {
+        let mut c = tilted(30.0, 60.0);
+        c.zoom = 16.4;
+        c
+    }
+
+    fn tile_holds(t: TileId, p: WorldPoint) -> bool {
+        let n = (1u64 << t.z) as f64;
+        let (fx, fy) = (p.x * n, p.y * n);
+        libm::floor(fx) == f64::from(t.x) && libm::floor(fy) == f64::from(t.y)
+    }
+
+    fn tile_under(tiles: &[TileRequest], p: WorldPoint) -> Vec<TileId> {
+        tiles
+            .iter()
+            .map(|r| r.draw)
+            .filter(|t| tile_holds(*t, p))
+            .collect()
+    }
+
+    #[test]
+    fn tilted_view_covers_the_footprint() {
+        let c = driving();
+        let tiles = c.visible_tiles(0, 16);
+        for i in 0..20 {
+            for j in 0..40 {
+                let px = [
+                    (i as f32 + 0.5) * 1080.0 / 20.0,
+                    (j as f32 + 0.5) * 2340.0 / 40.0,
+                ];
+                let g = c.screen_to_world(px).unwrap();
+                let n = tile_under(&tiles, g).len();
+                assert_eq!(n, 1, "grid {i},{j}: under {n} tiles");
+            }
+        }
+    }
+
+    #[test]
+    fn far_tiles_use_lower_zoom() {
+        let c = driving();
+        let tiles = c.visible_tiles(0, 16);
+        let bottom = tile_under(&tiles, c.screen_to_world([540.0, 2339.0]).unwrap());
+        let top = tile_under(&tiles, c.screen_to_world([540.0, 1.0]).unwrap());
+        assert_eq!(bottom.len(), 1);
+        assert_eq!(top.len(), 1);
+        assert_eq!(bottom[0].z, 16, "bottom tile z{}", bottom[0].z);
+        assert!(top[0].z <= 15, "top tile z{}", top[0].z);
+        let low = tiles.iter().map(|r| r.draw.z).min().unwrap();
+        assert!(low >= 13, "lowest tile z{low}");
+        assert!(tiles.iter().all(|r| r.draw == r.source));
+    }
+
+    fn is_ancestor(a: TileId, b: TileId) -> bool {
+        a.z < b.z && (b.x >> (b.z - a.z)) == a.x && (b.y >> (b.z - a.z)) == a.y
+    }
+
+    #[test]
+    fn tiles_are_disjoint() {
+        let tiles = driving().visible_tiles(0, 16);
+        for a in &tiles {
+            for b in &tiles {
+                assert!(
+                    !is_ancestor(a.draw, b.draw),
+                    "z{} tile holds a returned z{} tile",
+                    a.draw.z,
+                    b.draw.z
+                );
+            }
+            let same = tiles.iter().filter(|b| b.draw == a.draw).count();
+            assert_eq!(same, 1, "z{} tile returned {same} times", a.draw.z);
+        }
+    }
+
+    #[test]
+    fn tilted_count_is_small() {
+        let n = driving().visible_tiles(0, 16).len();
+        assert!(n <= 64, "{n} tiles");
+        let mut c = driving();
+        c.center = crate::geo::project(crate::geo::LonLat {
+            lon: 3.08,
+            lat: 45.78,
+        });
+        c.zoom = 10.0;
+        let t = c.visible_tiles(0, 14);
+        assert!(
+            !t.is_empty() && t.len() <= MAX_VISIBLE_TILES,
+            "{} tiles",
+            t.len()
+        );
+    }
+
+    /// Area of `poly` clipped to the screen rectangle (Sutherland-Hodgman).
+    fn on_screen_area(poly: Vec<[f64; 2]>, w: f64, h: f64) -> f64 {
+        let mut poly = poly;
+        // Inside test and edge crossing for each screen side.
+        let sides: [(usize, f64, bool); 4] =
+            [(0, 0.0, true), (0, w, false), (1, 0.0, true), (1, h, false)];
+        for (axis, at, keep_above) in sides {
+            let inside = |p: [f64; 2]| {
+                if keep_above {
+                    p[axis] >= at
+                } else {
+                    p[axis] <= at
+                }
+            };
+            let mut next = Vec::new();
+            for k in 0..poly.len() {
+                let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+                if inside(a) {
+                    next.push(a);
+                }
+                if inside(a) != inside(b) {
+                    let t = (at - a[axis]) / (b[axis] - a[axis]);
+                    next.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            poly = next;
+            if poly.is_empty() {
+                return 0.0;
+            }
+        }
+        let mut area = 0.0;
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            area += a[0] * b[1] - b[0] * a[1];
+        }
+        area.abs() / 2.0
+    }
+
+    #[test]
+    fn rotated_flat_view_skips_corner_tiles() {
+        let c = tilted(45.0, 0.0);
+        let tiles = c.visible_tiles(0, 16);
+        let z = tiles[0].draw.z;
+        assert!(tiles.iter().all(|r| r.draw.z == z && r.draw == r.source));
+        let n = (1u64 << z) as f64;
+        let fp = c.footprint();
+        let span = |v: [f64; 4]| {
+            let lo = libm::floor(v.iter().copied().fold(f64::INFINITY, f64::min) * n);
+            let hi = libm::ceil(v.iter().copied().fold(f64::NEG_INFINITY, f64::max) * n);
+            (hi - lo) as usize
+        };
+        let boxed = span(fp.map(|p| p.x)) * span(fp.map(|p| p.y));
+        assert!(
+            tiles.len() < boxed,
+            "{} tiles, box holds {boxed}",
+            tiles.len()
+        );
+        for i in 0..=10 {
+            for j in 0..=20 {
+                let px = [i as f32 * 1079.0 / 10.0, j as f32 * 2339.0 / 20.0];
+                let n = tile_under(&tiles, c.screen_to_world(px).unwrap()).len();
+                assert_eq!(n, 1, "grid {i},{j}: under {n} tiles");
+            }
+        }
+        for r in &tiles {
+            let t = r.draw;
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            let poly = corners
+                .iter()
+                .map(|(dx, dy)| {
+                    let p = WorldPoint {
+                        x: (f64::from(t.x) + dx) / n,
+                        y: (f64::from(t.y) + dy) / n,
+                    };
+                    let s = c.world_to_screen(p).unwrap();
+                    [f64::from(s[0]), f64::from(s[1])]
+                })
+                .collect();
+            let area = on_screen_area(poly, 1080.0, 2340.0);
+            assert!(area > 0.0, "z{z} tile off screen: {area} px2");
+        }
     }
 }
