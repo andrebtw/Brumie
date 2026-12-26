@@ -36,7 +36,39 @@ pub enum Filter {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Paint {
     Fill(Rgba),
-    Line { color: Rgba, width_px: f32 },
+    Line { color: Rgba, width: Width },
+}
+
+/// Line width in logical px, by style zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Width {
+    Fixed(f32),
+    /// `(style zoom, px)` ascending; linear between stops, constant outside.
+    Stops(&'static [(u8, f32)]),
+}
+
+impl Width {
+    pub fn at(&self, style_zoom: u8) -> f32 {
+        match *self {
+            Width::Fixed(w) => w,
+            Width::Stops(stops) => {
+                let Some(&(z0, w0)) = stops.first() else {
+                    return 0.0;
+                };
+                if style_zoom <= z0 {
+                    return w0;
+                }
+                for pair in stops.windows(2) {
+                    let ((za, wa), (zb, wb)) = (pair[0], pair[1]);
+                    if style_zoom <= zb {
+                        let t = f32::from(style_zoom - za) / f32::from(zb - za);
+                        return wa + (wb - wa) * t;
+                    }
+                }
+                stops[stops.len() - 1].1
+            }
+        }
+    }
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
@@ -75,6 +107,8 @@ struct Palette {
     secondary: Rgba,
     tertiary: Rgba,
     minor: Rgba,
+    casing: Rgba,
+    major_casing: Rgba,
 }
 
 const DAY: Palette = Palette {
@@ -85,12 +119,14 @@ const DAY: Palette = Palette {
     park: rgb(0xCF, 0xE3, 0xC4),
     building: rgb(0xDA, 0xD6, 0xCE),
     boundary: rgb(0x9A, 0x94, 0x9E),
-    motorway: rgb(0xF2, 0xB8, 0x4B),
-    trunk: rgb(0xF5, 0xCB, 0x6E),
+    motorway: rgb(0xE3, 0xE0, 0xEF),
+    trunk: rgb(0xEE, 0xEC, 0xF4),
     primary: rgb(0xFF, 0xFF, 0xFF),
     secondary: rgb(0xFB, 0xFB, 0xF8),
     tertiary: rgb(0xF7, 0xF6, 0xF2),
     minor: rgb(0xFA, 0xF9, 0xF6),
+    casing: rgb(0xE4, 0xE0, 0xD8),
+    major_casing: rgb(0xBC, 0xB7, 0xD0),
 };
 
 const NIGHT: Palette = Palette {
@@ -101,12 +137,14 @@ const NIGHT: Palette = Palette {
     park: rgb(0x17, 0x21, 0x1D),
     building: rgb(0x1E, 0x22, 0x28),
     boundary: rgb(0x5A, 0x5F, 0x68),
-    motorway: rgb(0x6B, 0x5A, 0x3A),
-    trunk: rgb(0x5C, 0x50, 0x3A),
+    motorway: rgb(0x5A, 0x56, 0x6E),
+    trunk: rgb(0x4A, 0x47, 0x59),
     primary: rgb(0x4A, 0x4F, 0x58),
     secondary: rgb(0x3E, 0x43, 0x4B),
     tertiary: rgb(0x36, 0x3A, 0x42),
     minor: rgb(0x2E, 0x32, 0x39),
+    casing: rgb(0x0C, 0x0E, 0x11),
+    major_casing: rgb(0x2C, 0x2A, 0x38),
 };
 
 fn rule(layer: &'static str, filter: Filter, paint: Paint, order: i16, min_zoom: u8) -> Rule {
@@ -120,11 +158,117 @@ fn rule(layer: &'static str, filter: Filter, paint: Paint, order: i16, min_zoom:
 }
 
 fn line(color: Rgba, width_px: f32) -> Paint {
-    Paint::Line { color, width_px }
+    Paint::Line {
+        color,
+        width: Width::Fixed(width_px),
+    }
+}
+
+/// One road class: filter, first zoom, fill widths (also the base for the
+/// casing widths) and whether it is a major (motorway/trunk) road.
+struct Road {
+    filter: Filter,
+    min_zoom: u8,
+    major: bool,
+    fill: &'static [(u8, f32)],
+    /// Fill stops plus an extra stop at z12, and +2.0 px from z13 (+1.0 below).
+    casing: &'static [(u8, f32)],
+}
+
+// Casing = fill + 1.0 px below z13, + 2.0 px from z13. Fill is linear between
+// its stops, so the casing carries an extra z12 stop (fill(12) + 1.0).
+const ROADS: [Road; 6] = [
+    Road {
+        filter: Filter::In("class", &["minor", "service", "track", "path"]),
+        min_zoom: 12,
+        major: false,
+        fill: &[(10, 1.0), (13, 2.0), (15, 3.5), (17, 8.0)],
+        casing: &[(10, 2.0), (12, 2.666_667), (13, 4.0), (15, 5.5), (17, 10.0)],
+    },
+    Road {
+        filter: Filter::Eq("class", "tertiary"),
+        min_zoom: 9,
+        major: false,
+        fill: &[(10, 1.0), (13, 3.0), (15, 5.0), (17, 10.0)],
+        casing: &[(10, 2.0), (12, 3.333_333), (13, 5.0), (15, 7.0), (17, 12.0)],
+    },
+    Road {
+        filter: Filter::Eq("class", "secondary"),
+        min_zoom: 8,
+        major: false,
+        fill: &[(10, 1.5), (13, 3.5), (15, 6.0), (17, 11.0)],
+        casing: &[(10, 2.5), (12, 3.833_333), (13, 5.5), (15, 8.0), (17, 13.0)],
+    },
+    Road {
+        filter: Filter::Eq("class", "primary"),
+        min_zoom: 6,
+        major: false,
+        fill: &[(10, 2.0), (13, 4.0), (15, 7.0), (17, 12.0)],
+        casing: &[(10, 3.0), (12, 4.333_333), (13, 6.0), (15, 9.0), (17, 14.0)],
+    },
+    Road {
+        filter: Filter::Eq("class", "trunk"),
+        min_zoom: 5,
+        major: true,
+        fill: &[(10, 2.5), (13, 4.5), (15, 7.0), (17, 12.0)],
+        casing: &[(10, 3.5), (12, 4.833_333), (13, 6.5), (15, 9.0), (17, 14.0)],
+    },
+    Road {
+        filter: Filter::Eq("class", "motorway"),
+        min_zoom: 4,
+        major: true,
+        fill: &[(10, 2.5), (13, 5.0), (15, 8.0), (17, 14.0)],
+        casing: &[
+            (10, 3.5),
+            (12, 5.166_667),
+            (13, 7.0),
+            (15, 10.0),
+            (17, 16.0),
+        ],
+    },
+];
+
+fn road_color(i: usize, p: &Palette) -> Rgba {
+    [
+        p.minor,
+        p.tertiary,
+        p.secondary,
+        p.primary,
+        p.trunk,
+        p.motorway,
+    ][i]
+}
+
+fn casing_rule(i: usize, p: &Palette) -> Rule {
+    let r = &ROADS[i];
+    let color = if r.major { p.major_casing } else { p.casing };
+    let width = Width::Stops(r.casing);
+    rule(
+        "transportation",
+        r.filter.clone(),
+        Paint::Line { color, width },
+        20 + i as i16,
+        r.min_zoom,
+    )
+}
+
+fn fill_rule(i: usize, p: &Palette) -> Rule {
+    let r = &ROADS[i];
+    let width = Width::Stops(r.fill);
+    rule(
+        "transportation",
+        r.filter.clone(),
+        Paint::Line {
+            color: road_color(i, p),
+            width,
+        },
+        30 + i as i16,
+        r.min_zoom,
+    )
 }
 
 fn build(p: &Palette) -> Style {
-    use Filter::{Any, Eq, In};
+    use Filter::Any;
     use Paint::Fill;
     let rules = alloc::vec![
         rule("landcover", Any, Fill(p.landcover), 0, 0),
@@ -133,48 +277,19 @@ fn build(p: &Palette) -> Style {
         rule("water", Any, Fill(p.water), 3, 0),
         rule("building", Any, Fill(p.building), 4, 14),
         rule("boundary", Any, line(p.boundary, 1.0), 5, 0),
-        rule(
-            "transportation",
-            In("class", &["minor", "service", "track", "path"]),
-            line(p.minor, 2.0),
-            10,
-            12
-        ),
-        rule(
-            "transportation",
-            Eq("class", "tertiary"),
-            line(p.tertiary, 3.0),
-            11,
-            9
-        ),
-        rule(
-            "transportation",
-            Eq("class", "secondary"),
-            line(p.secondary, 3.5),
-            12,
-            8
-        ),
-        rule(
-            "transportation",
-            Eq("class", "primary"),
-            line(p.primary, 4.0),
-            13,
-            6
-        ),
-        rule(
-            "transportation",
-            Eq("class", "trunk"),
-            line(p.trunk, 4.5),
-            14,
-            5
-        ),
-        rule(
-            "transportation",
-            Eq("class", "motorway"),
-            line(p.motorway, 5.0),
-            15,
-            4
-        ),
+        // Casings (orders 20..=25) all draw under fills (30..=35).
+        casing_rule(0, p),
+        casing_rule(1, p),
+        casing_rule(2, p),
+        casing_rule(3, p),
+        casing_rule(4, p),
+        casing_rule(5, p),
+        fill_rule(0, p),
+        fill_rule(1, p),
+        fill_rule(2, p),
+        fill_rule(3, p),
+        fill_rule(4, p),
+        fill_rule(5, p),
     ];
     Style {
         background: p.background,
@@ -263,6 +378,99 @@ mod tests {
         )
     }
 
+    fn road_rules(s: &Style) -> Vec<&Rule> {
+        s.rules
+            .iter()
+            .filter(|r| r.layer == "transportation")
+            .collect()
+    }
+
+    fn line_parts(r: &Rule) -> (Rgba, Width) {
+        match r.paint {
+            Paint::Line { color, width } => (color, width),
+            Paint::Fill(_) => panic!("road rule is a fill"),
+        }
+    }
+
+    #[test]
+    fn road_colors_exact() {
+        let c = |h: u32| rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        // (day fill, night fill, day casing, night casing)
+        let want = [
+            ("motorway", 0xE3E0EF, 0x5A566E, 0xBCB7D0, 0x2C2A38),
+            ("trunk", 0xEEECF4, 0x4A4759, 0xBCB7D0, 0x2C2A38),
+        ];
+        for (class, dfill, nfill, dcase, ncase) in want {
+            for (s, fill, case) in [(Style::day(), dfill, dcase), (Style::night(), nfill, ncase)] {
+                let rules: Vec<_> = road_rules(&s)
+                    .into_iter()
+                    .filter(|r| r.filter == Filter::Eq("class", class))
+                    .collect();
+                assert_eq!(rules.len(), 2);
+                let (lo, hi) = if rules[0].order < rules[1].order {
+                    (rules[0], rules[1])
+                } else {
+                    (rules[1], rules[0])
+                };
+                assert_eq!(line_parts(lo).0, c(case));
+                assert_eq!(line_parts(hi).0, c(fill));
+            }
+        }
+    }
+
+    #[test]
+    fn every_road_class_has_a_casing() {
+        for (s, casing, major) in [
+            (Style::day(), rgb(0xE4, 0xE0, 0xD8), rgb(0xBC, 0xB7, 0xD0)),
+            (Style::night(), rgb(0x0C, 0x0E, 0x11), rgb(0x2C, 0x2A, 0x38)),
+        ] {
+            let rules = road_rules(&s);
+            assert_eq!(rules.len(), 12);
+            let fills: Vec<_> = rules.iter().filter(|r| r.order >= 30).collect();
+            let cases: Vec<_> = rules.iter().filter(|r| r.order < 30).collect();
+            assert_eq!((fills.len(), cases.len()), (6, 6));
+            let max_case = cases.iter().map(|r| r.order).max().unwrap();
+            let min_fill = fills.iter().map(|r| r.order).min().unwrap();
+            assert!(max_case < min_fill);
+            for f in fills {
+                let same: Vec<_> = cases
+                    .iter()
+                    .filter(|c| c.filter == f.filter && c.min_zoom == f.min_zoom)
+                    .collect();
+                assert_eq!(same.len(), 1);
+                let is_major = matches!(f.filter, Filter::Eq("class", "motorway" | "trunk"));
+                let want = if is_major { major } else { casing };
+                assert_eq!(line_parts(same[0]).0, want);
+            }
+        }
+    }
+
+    #[test]
+    fn casing_is_wider_than_fill() {
+        let s = Style::day();
+        let rules = road_rules(&s);
+        for f in rules.iter().filter(|r| r.order >= 30) {
+            let c = rules
+                .iter()
+                .find(|c| c.order < 30 && c.filter == f.filter)
+                .unwrap();
+            for z in 10..=18u8 {
+                let extra = if z >= 13 { 2.0 } else { 1.0 };
+                let (cw, fw) = (line_parts(c).1.at(z), line_parts(f).1.at(z));
+                assert!((cw - (fw + extra)).abs() < 1e-4, "zoom {z}: {cw} vs {fw}");
+            }
+        }
+    }
+
+    #[test]
+    fn width_stops_interpolate() {
+        let w = Width::Stops(&[(10, 2.0), (12, 4.0)]);
+        assert_eq!(w.at(9), 2.0);
+        assert_eq!(w.at(11), 3.0);
+        assert_eq!(w.at(14), 4.0);
+        assert_eq!(Width::Fixed(3.0).at(5), 3.0);
+    }
+
     #[test]
     fn night_background_is_graphite() {
         assert_eq!(Style::night().background, Rgba([0x11, 0x14, 0x18, 0xff]));
@@ -284,7 +492,7 @@ mod tests {
         let (l, f) = road_layer("minor");
         let s = Style::day();
         assert_eq!(s.matching(&l, &f, 11).count(), 0);
-        assert_eq!(s.matching(&l, &f, 12).count(), 1);
+        assert_eq!(s.matching(&l, &f, 12).count(), 2); // casing + fill
         let b = Layer {
             name: "building".into(),
             ..l.clone()

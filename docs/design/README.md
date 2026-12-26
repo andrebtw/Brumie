@@ -54,3 +54,28 @@ Reserved, never used for a route type:
 | Closure red `#E5332A` | Closed roads, restrictions, end navigation |
 
 Once driving starts, the active route switches to navigation blue.
+
+## Map colors
+
+Roads are drawn as a casing (outline) under a fill. Every casing draws under
+every fill, so crossings read cleanly. Values are in `crates/core/src/style.rs`.
+
+| Road | Fill day | Fill night | Casing day | Casing night |
+|---|---|---|---|---|
+| Motorway | `#E3E0EF` lavender | `#5A566E` | `#BCB7D0` | `#2C2A38` |
+| Trunk | `#EEECF4` | `#4A4759` | `#BCB7D0` | `#2C2A38` |
+| Other roads | white to light grey (unchanged) | greys (unchanged) | `#E4E0D8` | `#0C0E11` |
+
+Fill widths in logical px at zoom 10 / 13 / 15 / 17 (linear between, constant
+outside). Casing is the fill plus 1 px below zoom 13 and plus 2 px from zoom 13.
+
+| Road | 10 | 13 | 15 | 17 |
+|---|---|---|---|---|
+| Motorway | 2.5 | 5 | 8 | 14 |
+| Trunk | 2.5 | 4.5 | 7 | 12 |
+| Primary | 2 | 4 | 7 | 12 |
+| Secondary | 1.5 | 3.5 | 6 | 11 |
+| Tertiary | 1 | 3 | 5 | 10 |
+| Minor, service, track, path (from zoom 12) | 1 | 2 | 3.5 | 8 |
+
+Draw order: casings 20 to 25 (minor to motorway), fills 30 to 35.

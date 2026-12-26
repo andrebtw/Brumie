@@ -210,8 +210,8 @@ fn tessellate_budgeted(
                     false
                 })
             }
-            Paint::Line { color, width_px } => {
-                let width = width_px * units_per_px;
+            Paint::Line { color, width } => {
+                let width = width.at(style_zoom) * units_per_px;
                 if !(width.is_finite() && width > 0.0) {
                     continue;
                 }
@@ -1023,7 +1023,8 @@ mod tests {
         };
         let mesh = tessellate_tile(&tile, &Style::day(), 14, 14, 1.0);
         let orders: Vec<i16> = mesh.draws.iter().map(|d| d.order).collect();
-        assert_eq!(orders, vec![0, 3, 15]);
+        // Motorway: casing 25 under fill 35.
+        assert_eq!(orders, vec![0, 3, 25, 35]);
         for w in mesh.draws.windows(2) {
             assert_eq!(w[0].indices.end, w[1].indices.start);
         }
@@ -1079,17 +1080,19 @@ mod tests {
                 .map(|v| (v.pos[1] - 2048.0).abs())
                 .fold(0.0f32, f32::max)
         };
-        // Motorway is 5 px wide: 5 * 4096 / 256 = 80 units at the tile's zoom.
+        // The widest stroke is the motorway casing: 8.5 px at style zoom 14,
+        // 8.5 * 4096 / 256 = 136 units wide at the tile's zoom.
         let same = tessellate_tile(&line(4096), &Style::day(), 14, 14, 1.0);
         assert!(
-            (half_width(&same) - 40.0).abs() < 0.5,
+            (half_width(&same) - 68.0).abs() < 0.5,
             "{}",
             half_width(&same)
         );
-        // Two zoom levels past the tile: a quarter of that in tile units.
+        // Style zoom 15 is two levels past the tile: casing 10 px, so 40 units
+        // wide (4 units per px).
         let over = tessellate_tile(&line(4096), &Style::day(), 15, 13, 1.0);
         assert!(
-            (half_width(&over) - 10.0).abs() < 0.5,
+            (half_width(&over) - 20.0).abs() < 0.5,
             "{}",
             half_width(&over)
         );
