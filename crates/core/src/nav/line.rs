@@ -45,12 +45,12 @@ pub(crate) struct RouteLine {
 
 /// The vector from `a` to `b` in metres (east, north), longitude scaled by
 /// `k` (see [`scale`]).
-fn local(a: LonLat, b: LonLat, k: f64) -> (f64, f64) {
+pub(crate) fn local(a: LonLat, b: LonLat, k: f64) -> (f64, f64) {
     ((b.lon - a.lon) * k * M_PER_DEG, (b.lat - a.lat) * M_PER_DEG)
 }
 
 /// Longitude scale (cos of the latitude) for a segment.
-fn scale(a: LonLat, b: LonLat) -> f64 {
+pub(crate) fn scale(a: LonLat, b: LonLat) -> f64 {
     libm::cos(((a.lat + b.lat) / 2.0).to_radians())
 }
 
@@ -106,6 +106,37 @@ impl RouteLine {
     pub(crate) fn along_of_index(&self, i: u32) -> f64 {
         let i = usize::try_from(i).unwrap_or(usize::MAX);
         self.cum.get(i).copied().unwrap_or_else(|| self.length_m())
+    }
+
+    /// The point `along_m` metres from the start (clamped to the line), the
+    /// bearing there and the index of its segment's first point. An empty
+    /// line gives the origin.
+    pub(crate) fn point_at(&self, along_m: f64) -> (LonLat, f32, u32) {
+        let n = self.pts.len();
+        if n == 0 {
+            return (LonLat { lon: 0.0, lat: 0.0 }, 0.0, 0);
+        }
+        if n == 1 {
+            return (self.pts[0], 0.0, 0);
+        }
+        let a = if along_m.is_nan() {
+            0.0
+        } else {
+            along_m.clamp(0.0, self.length_m())
+        };
+        let i = self
+            .cum
+            .partition_point(|&c| c <= a)
+            .saturating_sub(1)
+            .min(n - 2);
+        let (c0, c1) = (self.cum[i], self.cum[i + 1]);
+        let t = if c1 > c0 { (a - c0) / (c1 - c0) } else { 0.0 };
+        let (p, q) = (self.pts[i], self.pts[i + 1]);
+        let point = LonLat {
+            lon: p.lon + (q.lon - p.lon) * t,
+            lat: p.lat + (q.lat - p.lat) * t,
+        };
+        (point, self.bearing[i], u32::try_from(i).unwrap_or(u32::MAX))
     }
 
     /// The best match of `p` on the part of the line from `from_m` to
@@ -273,6 +304,22 @@ mod tests {
                 .project(at(0.0, 0.0), 0.0, 1.0, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn point_at_walks_the_line() {
+        let l = l_line();
+        let (p, b, seg) = l.point_at(400.0);
+        assert!((b - 90.0).abs() < 0.1 && seg == 0);
+        assert!(l.project(p, 0.0, 2000.0, None).unwrap().distance_m < 0.5);
+        let (_, b, seg) = l.point_at(1200.0);
+        assert!((b - 180.0).abs() < 0.1 && seg == 1);
+        // Clamped at both ends.
+        let (p, _, seg) = l.point_at(1e9);
+        assert!(seg == 1 && l.project(p, 0.0, 2000.0, None).unwrap().along_m > 1499.0);
+        let (_, _, seg) = l.point_at(-5.0);
+        assert_eq!(seg, 0);
+        assert_eq!(l.point_at(f64::NAN).2, 0);
     }
 
     #[test]

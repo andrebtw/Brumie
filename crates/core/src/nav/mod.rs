@@ -95,10 +95,12 @@ use crate::geo::LonLat;
 use crate::routing::{GraphId, Route, RouteError, RouteOptions, RouteType};
 use line::{Projection, WRONG_WAY_DEG};
 
+mod glide;
 mod jobs;
 mod junction;
 mod line;
 
+pub use glide::{GLIDE_BLEND_TAU_S, GLIDE_EXTRAPOLATE_MAX_S, Glide, PuckPose, split_route};
 use jobs::Jobs;
 pub use jobs::{MAX_PENDING_JOBS, NavJob, NavJobKind};
 pub use junction::{MAX_WRONG_EXITS, exits_after, is_decision, wrong_exits};
