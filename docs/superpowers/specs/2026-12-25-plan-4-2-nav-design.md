@@ -66,6 +66,10 @@ code). Rejected by the owner in favour of two threads.
 - Switch: on the **first fix** that is past the junction, nearer to the
   wrong exit's road than to the route by a clear margin, and heading along
   it. Target (§8): the new route shows within one frame of that decision.
+  Amendment (owner, 2026-12-26, after simulated-GPS measurements showed
+  false switches with poor GPS): the switch needs **two consecutive fixes**
+  that each meet these conditions for the same ready route (about 1 s more
+  on a real missed turn; one GPS jump can no longer switch).
 - **Toll alternative:** one background route at trip start and after each
   reroute, so the toll toggle switches at once.
 
