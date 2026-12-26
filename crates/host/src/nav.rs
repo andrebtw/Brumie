@@ -434,9 +434,14 @@ mod tests {
         )
         .expect("a route from the wrong exit");
         let (p, b) = along_shape(&exit_route, 30.0);
-        // From 50 m before the junction to 30 m down the exit at 12 m/s.
+        // From 50 m before the junction to 30 m down the exit at 12 m/s:
+        // the first fix on the exit does not switch yet.
         t += ((junction_m - along + 30.0) / 12.0 * 1000.0) as u64;
         let st = d.update(&fix(p, 12.0, b, t), &w);
+        assert_eq!(st.generation, g, "switched on the first fix");
+        // One second later, 12 m farther down it: switches.
+        let (p, b) = along_shape(&exit_route, 42.0);
+        let st = d.update(&fix(p, 12.0, b, t + 1000), &w);
         assert_eq!(st.generation, g + 1);
         assert_eq!(d.last_reroute(), Some(RerouteTiming::Ready));
     }

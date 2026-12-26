@@ -62,11 +62,18 @@
 //!
 //! **Instant switch.** On every fix with a known heading, before the away
 //! test, the fix is projected on each ready route's first [`READY_MATCH_M`].
-//! It switches to that route when the projection is at least 10 m along,
+//! The fix is on a ready route when the projection is at least 10 m along,
 //! within `max(25 m, accuracy)`, the heading within
 //! [`OFF_ROUTE_HEADING_DEG`] of the segment there, and the fix is nearer to
-//! it than to the route by `max(`[`SWITCH_MARGIN_M`]`, accuracy / 2)`. A car
-//! stopped at the junction has no heading, so it never switches.
+//! it than to the route by `max(`[`SWITCH_MARGIN_M`]`, accuracy / 2)` (the
+//! nearest such route when several are). It switches to that route on the
+//! second fix in a row on it, matched where that fix is; the first is
+//! matched on the route like any other fix, so one GPS jump never switches.
+//! A fix on no ready route (or with no heading) starts the count again, held
+//! fixes neither count nor reset it, and it also starts again when the ready
+//! routes are dropped (or replaced by the next junction's) and on any route
+//! switch. A car stopped at the junction has no heading, so it never
+//! switches.
 //!
 //! # Toll toggle
 //!
@@ -266,6 +273,9 @@ pub struct NavSession {
     /// Routes from the wrong exits of one junction, at most
     /// [`MAX_WRONG_EXITS`] (room allocated once).
     ready: Vec<Ready>,
+    /// The exit of the ready route the last fix was on (one fix of the two
+    /// an instant switch needs).
+    switch_candidate: Option<GraphId>,
     /// The `seq` of the queued `TollAlternative` with no result yet.
     toll_outstanding: Option<u32>,
     /// The trip with the toll toggle flipped, ready to switch to.
@@ -320,6 +330,7 @@ impl NavSession {
             pending_junction: None,
             junction_queued: None,
             ready: Vec::with_capacity(MAX_WRONG_EXITS),
+            switch_candidate: None,
             toll_outstanding: None,
             toll_alt: None,
             jobs: Jobs::new(),
@@ -371,11 +382,9 @@ impl NavSession {
                 }
             }
         };
-        if let Some(h) = heading {
-            let route_m = p.map_or(f64::INFINITY, |p| p.distance_m);
-            if self.switch_to_ready(fix, h, route_m) {
-                return self.state;
-            }
+        let route_m = p.map_or(f64::INFINITY, |p| p.distance_m);
+        if self.switch_to_ready(fix, heading, route_m) {
+            return self.state;
         }
         let Some(p) = p else {
             return self.state;
@@ -515,7 +524,7 @@ impl NavSession {
             return false;
         };
         if self.ready.first().is_some_and(|r| r.maneuver != maneuver) {
-            self.ready.clear();
+            self.drop_ready();
         }
         let line = RouteLine::new(&route.shape);
         let ready = Ready {
@@ -526,6 +535,10 @@ impl NavSession {
         };
         if let Some(slot) = self.ready.iter_mut().find(|r| r.exit == exit) {
             *slot = ready;
+            // The last fix was matched on the route this one replaces.
+            if self.switch_candidate == Some(exit) {
+                self.switch_candidate = None;
+            }
         } else if self.ready.len() < MAX_WRONG_EXITS {
             self.ready.push(ready);
         } else {
@@ -602,8 +615,7 @@ impl NavSession {
                 NavJobKind::TollAlternative { .. } | NavJobKind::Junction { .. }
             )
         });
-        self.ready.clear();
-        self.set_ready_count();
+        self.drop_ready();
         self.junction_queued = None;
         let start = self
             .route
@@ -684,8 +696,7 @@ impl NavSession {
         self.reroute_forced = false;
         self.retry_at_ms = None;
         self.jobs.keep_generation(self.generation);
-        self.ready.clear();
-        self.set_ready_count();
+        self.drop_ready();
         self.junction_queued = None;
         self.toll_alt = None;
         self.set_progress(0.0, 0);
@@ -693,10 +704,15 @@ impl NavSession {
         self.queue_toll_alternative();
     }
 
-    /// The instant switch (see the module docs): switches to the ready route
-    /// that `fix`, heading `heading`, is on and returns true. `route_m` is
-    /// the fix's distance to the route.
-    fn switch_to_ready(&mut self, fix: &Fix, heading: f32, route_m: f64) -> bool {
+    /// The instant switch (see the module docs): when `fix`, heading
+    /// `heading`, is on the ready route the fix before was on, switches to it
+    /// and returns true; otherwise keeps the route it is on (if any) for the
+    /// next fix. `route_m` is the fix's distance to the route.
+    fn switch_to_ready(&mut self, fix: &Fix, heading: Option<f32>, route_m: f64) -> bool {
+        let Some(heading) = heading else {
+            self.switch_candidate = None;
+            return false;
+        };
         let accuracy = f64::from(fix.accuracy_m);
         let near = READY_NEAR_M.max(accuracy);
         let margin = SWITCH_MARGIN_M.max(accuracy / 2.0);
@@ -718,8 +734,14 @@ impl NavSession {
             }
         }
         let Some((i, q)) = best else {
+            self.switch_candidate = None;
             return false;
         };
+        let exit = self.ready[i].exit;
+        if self.switch_candidate != Some(exit) {
+            self.switch_candidate = Some(exit);
+            return false;
+        }
         let r = self.ready.swap_remove(i);
         self.switch_to(r.route, r.line);
         self.match_at(&q, fix.time_ms);
@@ -745,8 +767,7 @@ impl NavSession {
         if let Some(r) = self.ready.first()
             && along_m >= self.maneuver_along(r.maneuver) + READY_MATCH_M
         {
-            self.ready.clear();
-            self.set_ready_count();
+            self.drop_ready();
         }
         self.pending_junction = self.next_decision(along_m);
         // Routed now, a junction's routes would have the toggle's old options.
@@ -799,6 +820,13 @@ impl NavSession {
             },
         );
         self.toll_outstanding = Some(seq);
+    }
+
+    /// Drops the ready routes, and the fix counted toward a switch to one.
+    fn drop_ready(&mut self) {
+        self.ready.clear();
+        self.switch_candidate = None;
+        self.set_ready_count();
     }
 
     fn set_ready_count(&mut self) {
@@ -1912,18 +1940,23 @@ mod tests {
 
     /// The block's wrong exit east at the turn and the route from it.
     fn east_exit(bytes: &[u8], r: &Route) -> (GraphId, Route) {
+        exit_to(bytes, r, at(1500.0, 0.0))
+    }
+
+    /// The block's wrong exit at the turn that ends at `end`, and the route
+    /// from it.
+    fn exit_to(bytes: &[u8], r: &Route, end: LonLat) -> (GraphId, Route) {
         let sec = RoutingSection::open(bytes).unwrap();
         let mut g = Graph::new(&sec);
         let exits = wrong_exits(&mut g, r, 1);
         let exit = exits
             .into_iter()
             .find(|&e| {
-                let end = g.edge(e).unwrap().end;
-                let p = g.node(end).unwrap().pos;
-                (p.lon - at(1500.0, 0.0).lon).abs() < 1e-6
-                    && (p.lat - at(1500.0, 0.0).lat).abs() < 1e-6
+                let to = g.edge(e).unwrap().end;
+                let p = g.node(to).unwrap().pos;
+                (p.lon - end.lon).abs() < 1e-6 && (p.lat - end.lat).abs() < 1e-6
             })
-            .expect("the east exit");
+            .expect("the exit");
         let ready = route_from_edge(
             &sec,
             exit,
@@ -1963,9 +1996,16 @@ mod tests {
     }
 
     #[test]
-    fn wrong_exit_switches_on_first_fix() {
+    fn wrong_exit_switches_on_second_fix() {
         let (mut s, ready, t) = block_ready();
         let g = s.generation();
+        // The first fix down the exit only marks it.
+        let f = on_east_exit(18.0, 12.0, 90.0, t + 118.0 / 12.0);
+        let st = s.update(&f);
+        assert_eq!(st.generation, g, "switched on the first fix");
+        assert_eq!(st.ready_routes, 1);
+        assert_eq!(st.status, NavStatus::OnRoute);
+        // The second switches.
         let f = on_east_exit(30.0, 12.0, 90.0, t + 130.0 / 12.0);
         let st = s.update(&f);
         assert_eq!(s.generation(), g + 1);
@@ -1997,13 +2037,13 @@ mod tests {
         let g = s.generation();
         let mut t = t + 100.0 / 12.0;
         // Stopped at the red light, the GPS drifting along the wrong exit:
-        // no speed, or no bearing.
+        // no speed, or no bearing (each twice in a row at least).
         for (i, (east_m, speed, bearing)) in [
             (15.0, 0.0, 90.0),
-            (18.0, 0.0, f32::NAN),
             (20.0, 1.0, 90.0),
-            (22.0, 12.0, f32::NAN),
             (15.0, f32::NAN, 90.0),
+            (18.0, 0.0, f32::NAN),
+            (22.0, 12.0, f32::NAN),
         ]
         .into_iter()
         .enumerate()
@@ -2021,9 +2061,76 @@ mod tests {
                 .any(|j| matches!(j.kind, NavJobKind::Reroute { .. })),
             "no reroute"
         );
-        // Moving off along it: switches.
+        // Moving off along it: switches on the second fix.
         let st = s.update(&on_east_exit(35.0, 8.0, 90.0, t + 3.0));
+        assert_eq!(st.generation, g);
+        let st = s.update(&on_east_exit(43.0, 8.0, 90.0, t + 4.0));
         assert_eq!(st.generation, g + 1);
+    }
+
+    #[test]
+    fn one_jump_toward_a_wrong_exit_never_switches() {
+        let (mut s, _, _) = block_ready();
+        let g = s.generation();
+        // Through the turn at 12 m/s, one fix a second; twice a single fix
+        // jumps 30 m down the east exit.
+        let mut jumps = 0;
+        for (i, along) in [990.0, 1002.0, 1014.0, 1026.0, 1038.0]
+            .into_iter()
+            .enumerate()
+        {
+            let t = along / 12.0;
+            let f = if i % 2 == 1 {
+                jumps += 1;
+                on_east_exit(30.0, 12.0, 90.0, t)
+            } else {
+                fix_on(s.route(), along, 3.0, 12.0, None, t)
+            };
+            let st = s.update(&f);
+            assert_eq!(st.generation, g, "fix {i}: switched");
+            assert_eq!(st.ready_routes, 1, "fix {i}");
+            assert_eq!(st.status, NavStatus::OnRoute, "fix {i}");
+        }
+        assert_eq!(jumps, 2);
+        assert!(take_reroutes(&mut s).is_empty());
+    }
+
+    #[test]
+    fn alternating_ready_routes_do_not_switch() {
+        let (bytes, r) = block();
+        let (east, east_route) = east_exit(&bytes, &r);
+        let (north, north_route) = exit_to(&bytes, &r, at(1000.0, 500.0));
+        let mut s = NavSession::new(r, trip(block_dest()));
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0], 12.0);
+        let g = s.generation();
+        assert!(s.accept_ready(g, 1, east, Ok(east_route.clone())));
+        assert!(s.accept_ready(g, 1, north, Ok(north_route)));
+        assert_eq!(s.state().ready_routes, 2);
+        let mut t = 1000.0 / 12.0;
+        // Each fix fits one exit, never the same as the fix before.
+        for i in 0..4 {
+            t += 1.0;
+            let f = if i % 2 == 0 {
+                on_east_exit(30.0, 12.0, 90.0, t)
+            } else {
+                Fix {
+                    pos: at(999.0, 30.0),
+                    speed_mps: 12.0,
+                    bearing_deg: 0.0,
+                    accuracy_m: 5.0,
+                    time_ms: (t * 1000.0) as u64,
+                }
+            };
+            let st = s.update(&f);
+            assert_eq!(st.generation, g, "fix {i}: switched");
+            assert_eq!(st.ready_routes, 2, "fix {i}");
+        }
+        // Twice the same exit: switches to it.
+        let st = s.update(&on_east_exit(40.0, 12.0, 90.0, t + 1.0));
+        assert_eq!(st.generation, g, "one fix");
+        let st = s.update(&on_east_exit(50.0, 12.0, 90.0, t + 2.0));
+        assert_eq!(st.generation, g + 1);
+        assert!(*s.route() == east_route, "the east exit's route");
     }
 
     #[test]
@@ -2358,12 +2465,29 @@ mod tests {
         assert!(rerouting_at.is_some(), "never went off route");
     }
 
-    /// Asserts that `f` does not switch `s` to its ready route.
+    /// Asserts that `f`, and the same fix 1 s later, do not switch `s` to
+    /// its ready route.
     fn no_switch(s: &mut NavSession, f: &Fix, what: &str) {
         let g = s.generation();
-        let st = s.update(f);
-        assert_eq!(st.generation, g, "{what}: switched");
-        assert_eq!(st.ready_routes, 1, "{what}");
+        let mut f = *f;
+        for i in 0..2 {
+            let st = s.update(&f);
+            assert_eq!(st.generation, g, "{what}, fix {i}: switched");
+            assert_eq!(st.ready_routes, 1, "{what}, fix {i}");
+            f.time_ms += 1000;
+        }
+    }
+
+    /// Asserts that `f` does not switch `s` and the same fix 1 s later
+    /// switches it to its ready route.
+    fn switches_on_second(s: &mut NavSession, f: &Fix, what: &str) {
+        let g = s.generation();
+        let mut f = *f;
+        let st = s.update(&f);
+        assert_eq!(st.generation, g, "{what}: switched on the first fix");
+        f.time_ms += 1000;
+        let st = s.update(&f);
+        assert_eq!(st.generation, g.wrapping_add(1), "{what}");
     }
 
     #[test]
@@ -2387,9 +2511,8 @@ mod tests {
         let t = 900.0 / 12.0;
         let f = fix_on(&ready, 8.0, 1.0, 12.0, None, t + 1.0);
         no_switch(&mut s, &f, "8 m along");
-        let f = fix_on(&ready, 20.0, 1.0, 12.0, None, t + 2.0);
-        let st = s.update(&f);
-        assert_eq!(st.generation, 1, "20 m along switches");
+        let f = fix_on(&ready, 20.0, 1.0, 12.0, None, t + 3.0);
+        switches_on_second(&mut s, &f, "20 m along");
     }
 
     #[test]
@@ -2401,9 +2524,8 @@ mod tests {
         no_switch(&mut s, &f, "30 m off");
         // An accuracy of 35 m widens the window to 35 m.
         f.accuracy_m = 35.0;
-        f.time_ms += 1000;
-        let st = s.update(&f);
-        assert_eq!(st.generation, 1, "30 m off, accuracy 35 m");
+        f.time_ms += 2000;
+        switches_on_second(&mut s, &f, "30 m off, accuracy 35 m");
     }
 
     #[test]
@@ -2412,9 +2534,8 @@ mod tests {
         // 50 degrees off the east exit's bearing.
         let f = on_east_exit(30.0, 12.0, 140.0, t + 130.0 / 12.0);
         no_switch(&mut s, &f, "heading 140");
-        let f = on_east_exit(35.0, 12.0, 130.0, t + 135.0 / 12.0);
-        let st = s.update(&f);
-        assert_eq!(st.generation, 1, "heading 130 switches");
+        let f = on_east_exit(35.0, 12.0, 130.0, t + 147.0 / 12.0);
+        switches_on_second(&mut s, &f, "heading 130");
     }
 
     #[test]
@@ -2426,14 +2547,13 @@ mod tests {
         f.pos = at(1012.0, 3.0);
         no_switch(&mut s, &f, "a 9.4 m margin");
         // 20 m along, 5 m off: 15.6 m nearer, under half an accuracy of 40 m.
-        let mut f = on_east_exit(20.0, 12.0, 90.0, t + 1.0);
+        let mut f = on_east_exit(20.0, 12.0, 90.0, t + 2.0);
         f.pos = at(1020.0, 5.0);
         f.accuracy_m = 40.0;
         no_switch(&mut s, &f, "a 15.6 m margin, accuracy 40 m");
         // The same at accuracy 5 m switches.
         f.accuracy_m = 5.0;
-        f.time_ms += 1000;
-        let st = s.update(&f);
-        assert_eq!(st.generation, 1, "a 15.6 m margin, accuracy 5 m");
+        f.time_ms += 2000;
+        switches_on_second(&mut s, &f, "a 15.6 m margin, accuracy 5 m");
     }
 }
