@@ -58,9 +58,15 @@ Version numbers start at v0.1. Nothing is called v1 yet.
 
 | Release | Content |
 |---|---|
-| **v0.1** | France only. Offline map, offline search, car routing with route types and colors, toll toggle, turn-by-turn navigation (voice, lanes, speed limits, rerouting), hazard reports |
+| **v0.1** | France only. Offline map, offline search, car routing with route types and colors, toll toggle, turn-by-turn navigation (voice, lanes, speed limits, rerouting), hazard reports, fuel prices |
 | **v0.2** | Sessions (shared pins) |
 | **Later** | `.brm` mod files, police reports (after legal check), federated relays, anti-spam tokens, truck mode, 2D software renderer, ESP32-P4 port |
+
+Fuel prices (owner decision, 2026-12-26): v0.1 shows the price of the
+user's chosen fuel type on fuel station labels. Prices come from French open
+data (prix-carburants, Licence Ouverte), downloaded France-wide like the
+hazard feed, so nothing about the user is sent. Built as its own plan after
+the Android app's last step (Plan 4.4).
 
 Distribution: Google Play and F-Droid. The Android app uses the system
 `LocationManager`, never Google Play Services. iOS through the App Store.

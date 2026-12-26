@@ -94,7 +94,8 @@ Full product design: `docs/superpowers/specs/2026-12-18-brumie-product-design.md
   held by a fiscal host or association, funded by donations and grants.
 - Releases start at v0.1 (nothing is called v1 yet):
   - v0.1, France only: offline map, search, car routing, turn-by-turn
-    navigation, hazard reports (no police, no speed cameras).
+    navigation, hazard reports (no police, no speed cameras), fuel prices
+    for the user's chosen fuel type (open data, own plan after Plan 4.4).
   - v0.2: sessions (shared pins, end-to-end encrypted, QR/text code fallback).
   - Later: `.brm` mods, police reports after a legal check, federated relays,
     anonymous anti-spam tokens, truck mode, microcontrollers.
