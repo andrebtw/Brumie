@@ -3,24 +3,30 @@
 //! The core never depends on this crate.
 
 pub mod cache;
+pub mod prep;
 pub mod tessellate;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
+pub use prep::{PREP_RESULTS_CAP, PrepJob, PreparedTile, TilePrep};
 pub use tessellate::{
     DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine, TILE_VERTEX_BUDGET,
     TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
 use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
-use brumie_core::mvt;
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::{Rgba, Style};
 use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_VISIBLE_TILES};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
 /// MSAA sample count of the map pass.
 const SAMPLE_COUNT: u32 = 4;
+
+/// Wall time per frame spent uploading prepared tiles in worker mode. At
+/// least one upload is done when any is ready.
+pub const UPLOAD_BUDGET_MS: f64 = 2.0;
 
 /// What one [`MapRenderer::render`] call left for later frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +34,21 @@ pub struct RenderOutcome {
     /// Visible tiles not prepared yet because of the frame's tile budget.
     /// Draw another frame while this is not 0.
     pub pending_tiles: usize,
+    /// Tiles uploaded to the GPU (or prepared, in inline mode) this frame.
+    pub uploaded_tiles: usize,
+}
+
+/// Where a frame gets its tiles from.
+pub enum TileFeed<'a> {
+    /// Tiles are prepared inside `render` (tests and reference images), at
+    /// most `max_new_tiles` of them; `usize::MAX` prepares every visible tile.
+    Inline {
+        source: &'a dyn TileSource,
+        max_new_tiles: usize,
+    },
+    /// Tiles come from a worker thread; `render` uploads what is ready
+    /// within [`UPLOAD_BUDGET_MS`] and asks for the missing ones.
+    Worker(&'a TilePrep),
 }
 
 /// Where the renderer gets decompressed MVT tiles from.
@@ -111,12 +132,14 @@ pub struct MapRenderer {
     style: StyleGeneration,
     overlay_lines: Vec<OverlayLine>,
     overlay: Option<OverlayBuffers>,
+    /// The keys last given to the worker, to skip identical `want` calls.
+    last_wanted: Vec<CacheKey>,
 }
 
 /// Counts style changes so cached tiles of an old style are never reused.
 #[derive(Default)]
 struct StyleGeneration {
-    last: Option<Style>,
+    last: Option<Arc<Style>>,
     generation: u64,
 }
 
@@ -124,13 +147,18 @@ impl StyleGeneration {
     /// Returns the generation of `style`, bumping it when `style` differs
     /// from the previous one.
     fn update(&mut self, style: &Style) -> u64 {
-        if self.last.as_ref() != Some(style) {
+        if self.last.as_deref() != Some(style) {
             if self.last.is_some() {
                 self.generation += 1;
             }
-            self.last = Some(style.clone());
+            self.last = Some(Arc::new(style.clone()));
         }
         self.generation
+    }
+
+    /// The style last given to `update`.
+    fn current(&self) -> Option<Arc<Style>> {
+        self.last.clone()
     }
 }
 
@@ -225,6 +253,7 @@ impl MapRenderer {
             style: StyleGeneration::default(),
             overlay_lines: Vec::new(),
             overlay: None,
+            last_wanted: Vec::new(),
         }
     }
 
@@ -341,21 +370,9 @@ impl MapRenderer {
         }
     }
 
-    /// Decodes, tessellates and uploads one tile. `None` if there is nothing
-    /// to draw (missing tile, undecodable tile, or no matching features).
-    fn prepare(
-        device: &wgpu::Device,
-        source: &dyn TileSource,
-        id: TileId,
-        style: &Style,
-        zs: u8,
-    ) -> Option<GpuTile> {
-        let bytes = source.tile(id)?;
-        let tile = mvt::decode(&bytes).ok()?;
-        let mesh = tessellate_tile(&tile, style, zs, id.z);
-        if mesh.indices.is_empty() {
-            return None;
-        }
+    /// Uploads a prepared mesh. `None` if the mesh does not fit the device's
+    /// buffer limits.
+    fn upload(device: &wgpu::Device, mesh: &TileMesh) -> Option<GpuTile> {
         // The tessellation budget keeps meshes far below these limits, but an
         // over-limit buffer would raise a wgpu validation error, which panics
         // by default: skip the tile instead.
@@ -384,17 +401,23 @@ impl MapRenderer {
         })
     }
 
+    /// True when a prepared tile waits in `prep` to be uploaded.
+    pub fn has_ready_tiles(&self, prep: &TilePrep) -> bool {
+        prep.has_results()
+    }
+
     /// Draws one frame into `target`, which must be `camera.width` ×
     /// `camera.height` pixels in the format given to [`MapRenderer::new`].
     ///
-    /// Prepares (decodes, tessellates, uploads) at most `max_new_tiles`
-    /// uncached tiles, the most central first; the other visible tiles that
-    /// are not cached yet are counted in [`RenderOutcome::pending_tiles`] and
-    /// drawn this frame from cached meshes of the same area at another zoom
-    /// (same tile at another style zoom, an ancestor, or children of the
-    /// same style generation) where there are some. `usize::MAX` prepares
-    /// every visible tile at once.
-    #[allow(clippy::too_many_arguments)]
+    /// With [`TileFeed::Inline`], prepares (decodes, tessellates, uploads) at
+    /// most `max_new_tiles` uncached tiles, the most central first. With
+    /// [`TileFeed::Worker`], uploads the tiles the worker finished (within
+    /// [`UPLOAD_BUDGET_MS`]) and asks it for the visible ones still missing.
+    /// The visible tiles that are not cached yet are counted in
+    /// [`RenderOutcome::pending_tiles`] and drawn this frame from cached
+    /// meshes of the same area at another zoom (same tile at another style
+    /// zoom, an ancestor, or children of the same style generation) where
+    /// there are some.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -402,41 +425,98 @@ impl MapRenderer {
         target: &wgpu::TextureView,
         camera: &Camera,
         style: &Style,
-        source: &dyn TileSource,
-        max_new_tiles: usize,
+        feed: TileFeed<'_>,
     ) -> RenderOutcome {
         if camera.width == 0 || camera.height == 0 {
             return RenderOutcome::default();
         }
         let generation = self.style.update(style);
         let zs = style_zoom(camera.zoom);
-        let (lo, hi) = source.zoom_range();
+        let (lo, hi) = match &feed {
+            TileFeed::Inline { source, .. } => source.zoom_range(),
+            TileFeed::Worker(prep) => prep.zoom_range(),
+        };
         let requests = camera.visible_tiles(lo, hi);
         let (w, h) = (camera.width, camera.height);
         let srgb = self.format != self.format.remove_srgb_suffix();
 
-        // Prepare missing tiles, at most `max_new_tiles` of them. `requests`
-        // is sorted nearest the camera center first, so the budget goes to
-        // the most central tiles; the rest wait for later frames. At most
-        // MAX_VISIBLE_TILES == MAX_CACHED_TILES are visible and they are the
-        // most recently used, so preparing one never evicts another visible
-        // tile.
-        let mut budget = max_new_tiles;
         let mut pending_tiles = 0;
-        for req in &requests {
-            let key = CacheKey {
-                tile: req.source,
-                generation,
-                style_zoom: zs,
-            };
-            if self.cache.get(&key).is_none() {
-                if budget == 0 {
-                    pending_tiles += 1;
-                    continue;
+        let mut uploaded_tiles = 0;
+        match feed {
+            TileFeed::Inline {
+                source,
+                max_new_tiles,
+            } => {
+                // Prepare missing tiles, at most `max_new_tiles` of them.
+                // `requests` is sorted nearest the camera center first, so the
+                // budget goes to the most central tiles; the rest wait for
+                // later frames. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
+                // are visible and they are the most recently used, so
+                // preparing one never evicts another visible tile.
+                let mut budget = max_new_tiles;
+                for req in &requests {
+                    let key = CacheKey {
+                        tile: req.source,
+                        generation,
+                        style_zoom: zs,
+                    };
+                    if self.cache.get(&key).is_none() {
+                        if budget == 0 {
+                            pending_tiles += 1;
+                            continue;
+                        }
+                        budget -= 1;
+                        let gpu = prep::build_mesh(source, req.source, style, zs)
+                            .and_then(|m| Self::upload(device, &m));
+                        self.cache.insert(key, gpu);
+                        uploaded_tiles += 1;
+                    }
                 }
-                budget -= 1;
-                let gpu = Self::prepare(device, source, req.source, style, zs);
-                self.cache.insert(key, gpu);
+            }
+            TileFeed::Worker(prep) => {
+                // Upload what is ready until the time budget is spent. Only
+                // tiles that are visible now, in the current style, go into
+                // the cache: anything else would evict a visible tile.
+                let started = Instant::now();
+                let budget = Duration::from_secs_f64(UPLOAD_BUDGET_MS / 1000.0);
+                while let Some(done) = prep.try_recv() {
+                    let wanted = done.key.generation == generation
+                        && done.key.style_zoom == zs
+                        && requests.iter().any(|r| r.source == done.key.tile);
+                    if wanted {
+                        let gpu = done.mesh.and_then(|m| Self::upload(device, &m));
+                        self.cache.insert(done.key, gpu);
+                        uploaded_tiles += 1;
+                    }
+                    if started.elapsed() >= budget {
+                        break;
+                    }
+                }
+                // Ask for every visible tile still missing, nearest first.
+                let pixel_ratio = camera.effective_pixel_ratio() as f32;
+                let mut jobs = Vec::new();
+                for req in &requests {
+                    let key = CacheKey {
+                        tile: req.source,
+                        generation,
+                        style_zoom: zs,
+                    };
+                    if self.cache.get(&key).is_none() {
+                        pending_tiles += 1;
+                        if let Some(style) = self.style.current() {
+                            jobs.push(PrepJob {
+                                key,
+                                style,
+                                pixel_ratio,
+                            });
+                        }
+                    }
+                }
+                let keys: Vec<CacheKey> = jobs.iter().map(|j| j.key).collect();
+                if keys != self.last_wanted {
+                    prep.want(jobs);
+                    self.last_wanted = keys;
+                }
             }
         }
 
@@ -555,7 +635,10 @@ impl MapRenderer {
             pass.set_scissor_rect(0, 0, w, h);
         }
         queue.submit([encoder.finish()]);
-        RenderOutcome { pending_tiles }
+        RenderOutcome {
+            pending_tiles,
+            uploaded_tiles,
+        }
     }
 }
 
@@ -731,8 +814,10 @@ fn render_headless(
             &target.view,
             &target.camera,
             style,
-            source,
-            usize::MAX,
+            TileFeed::Inline {
+                source,
+                max_new_tiles: usize::MAX,
+            },
         );
         target.read(device, queue)
     })
@@ -768,8 +853,10 @@ pub fn render_budgeted_frames(
                 &target.view,
                 &target.camera,
                 style,
-                source,
-                max_new_tiles,
+                TileFeed::Inline {
+                    source,
+                    max_new_tiles,
+                },
             );
             frames.push(BudgetedFrame {
                 pending_tiles: outcome.pending_tiles,
@@ -781,6 +868,38 @@ pub fn render_budgeted_frames(
         }
         frames
     })
+}
+
+/// Test helper: renders frames of one camera with a worker-fed renderer on
+/// the headless Vulkan fallback device until no tile is pending (at most
+/// `max_frames` frames, 1 ms apart) and returns the last frame. `None` if no
+/// adapter is available or tiles are still pending after `max_frames`.
+pub fn render_worker_frames(
+    camera: &Camera,
+    style: &Style,
+    source: Arc<dyn TileSource + Send + Sync>,
+    max_frames: usize,
+) -> Option<Vec<u8>> {
+    with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
+        let target = HeadlessTarget::new(device, camera);
+        let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        let prep = TilePrep::spawn(source, Arc::new(|| {}));
+        for _ in 0..max_frames {
+            let outcome = renderer.render(
+                device,
+                queue,
+                &target.view,
+                &target.camera,
+                style,
+                TileFeed::Worker(&prep),
+            );
+            if outcome.pending_tiles == 0 {
+                return Some(target.read(device, queue));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    })?
 }
 
 /// Test helper: renders one frame per `(camera, max_new_tiles)` step with
@@ -809,8 +928,10 @@ pub fn render_frame_sequence(
                 &target.view,
                 &camera,
                 style,
-                source,
-                *max_new_tiles,
+                TileFeed::Inline {
+                    source,
+                    max_new_tiles: *max_new_tiles,
+                },
             );
             frames.push(BudgetedFrame {
                 pending_tiles: outcome.pending_tiles,

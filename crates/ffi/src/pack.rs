@@ -4,8 +4,10 @@
 //! Errors carry no strings: they never echo a path, an OS message or file
 //! content across the FFI, and the app localizes them.
 
+use brumie_core::geo::TileId;
 use brumie_core::pack::{PackError, PublicKey};
 use brumie_host::{LoadError, LoadedPack, load_pack};
+use brumie_render_wgpu::TileSource;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -103,6 +105,16 @@ impl PackHandle {
     /// The opened pack, for the map view.
     pub(crate) fn loaded(&self) -> &LoadedPack {
         &self.pack
+    }
+}
+
+/// The pack's map tiles, for the tile worker.
+impl TileSource for PackHandle {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        TileSource::tile(&self.pack, id)
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        TileSource::zoom_range(&self.pack)
     }
 }
 

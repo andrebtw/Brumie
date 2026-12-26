@@ -15,6 +15,7 @@ use brumie_render_wgpu::{
     render_to_rgba_with_overlay,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SYNTH_TILE: TileId = TileId {
     z: 14,
@@ -453,4 +454,26 @@ fn zoom_out_within_the_pack_keeps_the_center() {
     );
     eprintln!("{name}: pending {pending}, center background {b:.3} budgeted vs {f:.3} full");
     assert!(b <= f + 0.05, "{name}: center {b:.3} background vs {f:.3}");
+}
+
+#[test]
+fn worker_feed_matches_inline_frame() {
+    // The worker-fed frame, once every tile arrived, equals the inline one.
+    let bytes: &'static [u8] = Box::leak(
+        std::fs::read(testdata("clermont.brumiepack"))
+            .unwrap()
+            .into_boxed_slice(),
+    );
+    let (tiles, camera) = clermont(bytes);
+    let style = Style::day();
+    let Some(inline) = render_to_rgba(&camera, &style, &tiles) else {
+        eprintln!("SKIPPED worker_feed_matches_inline_frame: no wgpu adapter available");
+        return;
+    };
+    let worker = brumie_render_wgpu::render_worker_frames(&camera, &style, Arc::new(tiles), 200)
+        .expect("worker frame finished within 200 frames");
+    assert!(
+        worker == inline,
+        "worker frame differs from the inline frame"
+    );
 }

@@ -11,7 +11,7 @@ use brumie_core::geo::{project, unproject};
 use brumie_core::style::Style;
 use brumie_core::view::Camera;
 use brumie_host::{Job, JobResult, LoadedPack, RoutingWorkers};
-use brumie_render_wgpu::MapRenderer;
+use brumie_render_wgpu::{MapRenderer, TileFeed, TilePrep};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -31,6 +31,8 @@ const PIXELS_PER_ZOOM: f64 = 200.0;
 pub enum UserEvent {
     /// A routing worker has a result to collect.
     Routing,
+    /// The tile worker finished a tile: draw it.
+    Tiles,
 }
 
 struct Gfx {
@@ -46,6 +48,7 @@ struct Gfx {
 pub struct App {
     pack: Arc<LoadedPack>,
     workers: RoutingWorkers,
+    tiles: TilePrep,
     status: String,
     attribution: String,
     camera: Camera,
@@ -65,7 +68,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(pack: Arc<LoadedPack>, workers: RoutingWorkers) -> Self {
+    fn new(pack: Arc<LoadedPack>, workers: RoutingWorkers, tiles: TilePrep) -> Self {
         let (center, zoom) = pack.start_view();
         Self {
             status: status_line(pack.is_official(), pack.manifest()),
@@ -79,6 +82,7 @@ impl App {
             },
             pack,
             workers,
+            tiles,
             day: Style::day(),
             night: Style::night(),
             is_night: false,
@@ -102,13 +106,20 @@ impl App {
         // The routing threads wake the loop through the proxy. It takes no
         // lock, so dropping the workers (which joins them) cannot deadlock.
         let proxy = event_loop.create_proxy();
+        let tile_proxy = proxy.clone();
         let workers = RoutingWorkers::spawn(
             pack.clone(),
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::Routing);
             }),
         );
-        let mut app = Self::new(pack, workers);
+        let tiles = TilePrep::spawn(
+            pack.clone(),
+            Arc::new(move || {
+                let _ = tile_proxy.send_event(UserEvent::Tiles);
+            }),
+        );
+        let mut app = Self::new(pack, workers, tiles);
         event_loop
             .run_app(&mut app)
             .map_err(|e| format!("event loop failed: {e}"))?;
@@ -224,15 +235,14 @@ impl App {
         } else {
             &self.day
         };
-        // The viewer prepares every visible tile at once (no budget).
+        // Tiles are prepared on the worker; the loop wakes when one is done.
         g.map.render(
             &g.device,
             &g.queue,
             &view,
             &self.camera,
             style,
-            &*self.pack,
-            usize::MAX,
+            TileFeed::Worker(&self.tiles),
         );
         g.overlay.draw(
             &g.device,
@@ -248,8 +258,9 @@ impl App {
         );
         g.window.pre_present_notify();
         g.queue.present(frame);
-        // The car keeps moving until it arrives.
-        if self.drive.as_ref().is_some_and(Drive::moving) {
+        // The car keeps moving until it arrives; finished tiles left over
+        // after the upload budget need another frame.
+        if self.drive.as_ref().is_some_and(Drive::moving) || g.map.has_ready_tiles(&self.tiles) {
             g.window.request_redraw();
         }
     }
@@ -558,6 +569,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Routing => self.drain_routing(),
+            UserEvent::Tiles => self.request_redraw(),
         }
     }
 

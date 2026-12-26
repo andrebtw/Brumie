@@ -27,15 +27,10 @@ use crate::pack::PackHandle;
 use crate::stats::{FrameStats, FrameTimer};
 use brumie_core::style::Style;
 use brumie_core::view::{Camera, Motion};
-use brumie_render_wgpu::MapRenderer;
+use brumie_render_wgpu::{MapRenderer, TileFeed, TilePrep};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-
-/// Uncached tiles prepared per frame; the rest wait for the next frames.
-/// Preparing a tile (decode, tessellate, upload) is the costly part of a
-/// frame, so this bounds the frame time while new tiles come in.
-pub const MAX_NEW_TILES_PER_FRAME: usize = 2;
 
 /// Consecutive frames that may fail to get a surface texture (outdated or
 /// lost surface) and still ask for another frame. Past this the view waits
@@ -196,6 +191,12 @@ struct Inner {
     /// steps the motion by 0 instead of by the idle gap.
     previous_frame_nanos: Option<i64>,
     failed_acquires: u32,
+    /// The camera and the dark flag of the last frame that reached the
+    /// screen; `None` when the screen content is unknown (after an attach, a
+    /// resize or a device recovery).
+    last_drawn: Option<(Camera, bool)>,
+    /// Prepares tiles off the render thread; spawned on the first attach.
+    prep: Option<TilePrep>,
     /// Errors the device reports on its own; shared with every device made.
     gpu_errors: Arc<GpuErrors>,
     // Field order is drop order: the surface goes before the device.
@@ -241,6 +242,8 @@ impl AttachedSurface {
 enum Drawn {
     /// A frame was presented; `pending` tiles still wait for a later frame.
     Frame { pending: usize },
+    /// Nothing changed since the last frame: it was not drawn.
+    Skipped,
     /// No texture this time, but the next frame should get one.
     Retry,
     /// Nothing to draw into.
@@ -288,6 +291,8 @@ impl MapView {
                 night: Style::night(),
                 previous_frame_nanos: None,
                 failed_acquires: 0,
+                last_drawn: None,
+                prep: None,
                 gpu_errors: GpuErrors::new(),
                 surface: None,
                 gpu: None,
@@ -303,7 +308,7 @@ impl MapView {
     /// registry whatever happens: on error it is released at once.
     pub fn attach_surface(&self, window_id: u64, width: u32, height: u32) -> Result<(), MapError> {
         let window = take_window(window_id).ok_or(MapError::NoWindow)?;
-        self.lock().attach(window, width, height)
+        self.lock().attach(window, width, height, &self.pack)
     }
 
     /// The surface's new size in pixels.
@@ -316,6 +321,7 @@ impl MapView {
             s.configure(&gpu.device);
         }
         inner.failed_acquires = 0;
+        inner.last_drawn = None;
     }
 
     /// Drops the wgpu surface, then releases its native window. The camera,
@@ -325,6 +331,7 @@ impl MapView {
         // Drops the surface first, then the window (field order).
         inner.surface = None;
         inner.previous_frame_nanos = None;
+        inner.last_drawn = None;
     }
 
     pub fn set_dark(&self, dark: bool) {
@@ -354,12 +361,14 @@ impl MapView {
             });
             // `Motion::step` clamps dt (negative counts as 0, long gaps are cut).
             inner.motion.step(&mut inner.camera, dt);
-            let drawn = inner.draw(self.pack.loaded());
+            let drawn = inner.draw(input != PendingInput::NONE);
+            let tiles_in_flight = inner.prep.as_ref().is_some_and(|p| p.in_flight() > 0);
             let more = match drawn {
                 Drawn::Frame { pending } => {
                     inner.failed_acquires = 0;
-                    pending > 0
+                    pending > 0 || tiles_in_flight
                 }
+                Drawn::Skipped => tiles_in_flight,
                 Drawn::Retry => {
                     inner.failed_acquires += 1;
                     inner.failed_acquires <= MAX_ACQUIRE_RETRIES
@@ -443,9 +452,16 @@ impl MapView {
 }
 
 impl Inner {
-    fn attach(&mut self, window: PlatformWindow, width: u32, height: u32) -> Result<(), MapError> {
+    fn attach(
+        &mut self,
+        window: PlatformWindow,
+        width: u32,
+        height: u32,
+        pack: &Arc<PackHandle>,
+    ) -> Result<(), MapError> {
         // At most one surface: drop the old one (and its window) first.
         self.surface = None;
+        self.last_drawn = None;
         self.previous_frame_nanos = None;
         self.failed_acquires = 0;
         let instance = self.instance.get_or_insert_with(|| {
@@ -472,6 +488,11 @@ impl Inner {
                 queue,
                 renderer: None,
             });
+        }
+        if self.prep.is_none() {
+            // The wake-up is a no-op: `render_frame` keeps asking for frames
+            // while a tile is in flight.
+            self.prep = Some(TilePrep::spawn(pack.clone(), Arc::new(|| {})));
         }
         let gpu = self.gpu.as_mut().expect("created above");
         if !gpu.adapter.is_surface_supported(&surface) {
@@ -517,6 +538,7 @@ impl Inner {
             return;
         };
         gpu.renderer = None;
+        self.last_drawn = None;
         // Anything the old device reports from here on (its loss, its drop)
         // is stale.
         self.gpu_errors.next_generation();
@@ -533,8 +555,22 @@ impl Inner {
         }
     }
 
+    /// Whether a frame can be left undrawn: the screen shows the current
+    /// camera and style, nothing moves or was touched, and no finished tile
+    /// waits for an upload.
+    fn can_skip(
+        last_drawn: Option<(Camera, bool)>,
+        now: (Camera, bool),
+        changing: bool,
+        has_ready_tiles: bool,
+    ) -> bool {
+        !changing && !has_ready_tiles && last_drawn == Some(now)
+    }
+
     /// Draws one frame into the attached surface, if any.
-    fn draw(&mut self, source: &brumie_host::LoadedPack) -> Drawn {
+    ///
+    /// `input_applied` tells whether gestures changed the camera this frame.
+    fn draw(&mut self, input_applied: bool) -> Drawn {
         if self.gpu_errors.take_fatal() {
             self.recover_device();
         }
@@ -543,10 +579,24 @@ impl Inner {
         };
         if s.reconfigure {
             s.configure(&gpu.device);
+            self.last_drawn = None;
         }
         if !s.configured {
             return Drawn::Nothing;
         }
+        let (Some(renderer), Some(prep)) = (gpu.renderer.as_mut(), self.prep.as_ref()) else {
+            return Drawn::Nothing;
+        };
+        if Self::can_skip(
+            self.last_drawn,
+            (self.camera, self.dark),
+            input_applied || self.motion.is_active(),
+            renderer.has_ready_tiles(prep),
+        ) {
+            return Drawn::Skipped;
+        }
+        // Until a frame is presented below, the screen content is unknown.
+        self.last_drawn = None;
         let frame = match s.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
@@ -562,9 +612,6 @@ impl Inner {
                 return Drawn::Nothing;
             }
         };
-        let Some(renderer) = gpu.renderer.as_mut() else {
-            return Drawn::Nothing;
-        };
         // Draw for the texture actually acquired, as the viewer does.
         self.camera.width = frame.texture.width();
         self.camera.height = frame.texture.height();
@@ -578,10 +625,10 @@ impl Inner {
             &view,
             &self.camera,
             style,
-            source,
-            MAX_NEW_TILES_PER_FRAME,
+            TileFeed::Worker(prep),
         );
         gpu.queue.present(frame);
+        self.last_drawn = Some((self.camera, self.dark));
         Drawn::Frame {
             pending: outcome.pending_tiles,
         }
@@ -738,6 +785,33 @@ mod tests {
         assert!(m.camera_zoom().is_finite());
         assert_eq!(m.gpu_error_count(), 0);
         assert_eq!(m.last_gpu_error(), None);
+    }
+
+    #[test]
+    fn idle_frame_is_not_drawn() {
+        // No surface on the desktop: nothing is ever drawn, and idle frames
+        // stay idle.
+        let m = sized_map();
+        assert!(!m.render_frame(0));
+        assert!(!m.render_frame(8_333_333));
+        assert_eq!(m.frames_rendered(), 0);
+    }
+
+    #[test]
+    fn a_frame_is_skipped_only_when_nothing_changed() {
+        let cam = camera(&sized_map());
+        let moved = Camera {
+            zoom: cam.zoom + 0.1,
+            ..cam
+        };
+        let skip = Inner::can_skip;
+        let drawn = Some((cam, false));
+        assert!(skip(drawn, (cam, false), false, false));
+        assert!(!skip(None, (cam, false), false, false), "never drawn");
+        assert!(!skip(drawn, (moved, false), false, false), "camera moved");
+        assert!(!skip(drawn, (cam, true), false, false), "style changed");
+        assert!(!skip(drawn, (cam, false), true, false), "input or motion");
+        assert!(!skip(drawn, (cam, false), false, true), "tile to upload");
     }
 
     /// A map whose camera has a size (no surface sets one on the desktop).
