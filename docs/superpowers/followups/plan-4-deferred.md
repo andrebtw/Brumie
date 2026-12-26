@@ -84,32 +84,39 @@ over the last 120 frames.
 
 ## Stutter input for 7.3 (tiles)
 
+Plan 4.3a Task 1 (7d20338) moved tile preparation to a worker thread with an
+upload time budget; Task 2 fixed the gaps below. **S23 re-measurement:
+pending (phone, batched with the Plan 4.3a owner check).** Target: p95 under
+8.3 ms for (a) the first 5 s after opening Puy-de-Dôme, (b) pan and fling over
+Clermont, (c) double taps across whole zooms; (d) day/night switch to be
+looked at. Numbers from Plan 4.2 for comparison:
+
 - p95 16.7 ms during pan + fling on Clermont while new tiles load
   (`MAX_NEW_TILES_PER_FRAME = 2`): more than 5 % of frames take two vsyncs.
-- Puy-de-Dôme's first seconds: 46 fps, p95 58.4 ms, cpu p95 21.6 ms. Two
-  new tiles per frame cost up to about 20 ms there. A time budget per
-  frame (rather than a tile count) or preparing tiles off the render thread
-  would fix both.
-- Tiles at pixel ratio 2.75 are large (about 700–1400 px), so a missing
-  tile shows as a big background rectangle until it is prepared.
-- Whole-zoom crossings: the cache key holds `style_zoom = floor(zoom)`, so
-  each double tap (+1 level), each pinch across a whole level and each
-  day/night switch makes every visible tile miss the cache, and with 2 new
-  tiles per frame most of the map was background for about 4–8 frames.
-  Since the final-review fix wave, a pending tile is drawn from a cached
-  mesh of the same style generation: the same tile at another style zoom
-  (overzoom past the pack's max zoom), else its nearest cached ancestor
-  (zoom in), else its cached children (zoom out), clipped to the tile. The
-  tile still counts as pending and is prepared within the budget. Limits:
-  the stand-in is tessellated for the old zoom (the old level's detail and
-  line widths; a parent is coarser) for those frames; zooming
-  out, the area the previous frame never showed stays empty until
-  prepared; a day/night switch is not covered (the old style's colors are
-  baked into its meshes, so tiles fill in one by one on the new
-  background); the stand-ins are only read, so LRU may evict one while it
-  is still useful.
-- `TOLERANCE_PX` flattening is in logical px, so about 2.8 device px at
-  ratio 2.75. The fix needs a cache-key change (Task 4).
+- Puy-de-Dôme's first seconds: 46 fps, p95 58.4 ms, cpu p95 21.6 ms.
+- Fixed in Task 1 (7d20338), not re-measured: the per-frame cost of
+  preparing tiles on the render thread (worker thread, 2 ms upload budget).
+- Tiles at pixel ratio 2.75 are large (about 700-1400 px), so a missing
+  tile shows as a big background rectangle until it is prepared. Same as
+  before; the worker should shorten it (pending measurement).
+- Whole-zoom crossings: a pending tile is drawn from a cached mesh of the
+  same generation (same tile at another style zoom, else nearest cached
+  ancestor, else cached children), clipped to the tile. Task 2: the stand-ins
+  drawn in a frame are `touch`ed, so LRU no longer evicts one while it is
+  still on screen. Still open: the stand-in is tessellated for the old zoom
+  (the old level's detail and line widths; a parent is coarser) for those
+  frames, and zooming out, the area the previous frame never showed stays
+  empty for a frame or two until prepared (expected, to record on the phone).
+- Day/night switch: fixed in Task 2. After a style (or pixel ratio) change
+  the renderer keeps drawing the previous generation's meshes and background
+  until every visible tile has a mesh of the new one, or `STYLE_SWITCH_MAX_MS`
+  (1000 ms) passed, then shows the new one everywhere in one frame
+  (`style_switch_shows_all_at_once`). While waiting, tiles the old generation
+  never had stay background.
+- `TOLERANCE_PX` flattening: fixed in Task 2. It is now in device px
+  (`tessellate_tile` takes the pixel ratio, so 0.25 device px at any ratio),
+  and the generation changes with the effective pixel ratio so meshes of
+  another ratio are never reused.
 
 ## Android / Gradle
 

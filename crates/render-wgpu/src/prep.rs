@@ -46,10 +46,11 @@ pub(crate) fn build_mesh(
     id: TileId,
     style: &Style,
     style_zoom: u8,
+    pixel_ratio: f32,
 ) -> Option<TileMesh> {
     let bytes = source.tile(id)?;
     let tile = mvt::decode(&bytes).ok()?;
-    let mesh = tessellate_tile(&tile, style, style_zoom, id.z);
+    let mesh = tessellate_tile(&tile, style, style_zoom, id.z, pixel_ratio);
     (!mesh.indices.is_empty()).then_some(mesh)
 }
 
@@ -198,7 +199,13 @@ fn worker_loop(
         };
         let key = job.key;
         let mesh = catch_unwind(AssertUnwindSafe(|| {
-            build_mesh(source, key.tile, &job.style, key.style_zoom)
+            build_mesh(
+                source,
+                key.tile,
+                &job.style,
+                key.style_zoom,
+                job.pixel_ratio,
+            )
         }));
         let mut s = shared.lock();
         s.current = None;

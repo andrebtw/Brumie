@@ -356,6 +356,42 @@ fn tile_budget_spreads_work() {
     assert_eq!(frames[0].rgba[i..i + 4], full[i..i + 4]);
 }
 
+#[test]
+fn style_switch_shows_all_at_once() {
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    // Zoomed out enough that 2 tiles per frame take several frames.
+    let camera = Camera {
+        zoom: 12.0,
+        width: 768,
+        height: 768,
+        ..camera
+    };
+    let (day, night) = (Style::day(), Style::night());
+    let mut steps: Vec<_> = (0..40).map(|_| (camera, 2, day.clone())).collect();
+    steps.extend((0..40).map(|_| (camera, 2, night.clone())));
+    let Some(frames) = brumie_render_wgpu::render_styled_frame_sequence(&steps, &tiles) else {
+        eprintln!("SKIPPED style_switch_shows_all_at_once: no wgpu adapter available");
+        return;
+    };
+    let (day_frames, night_frames) = frames.split_at(40);
+    let last_day = day_frames.last().unwrap();
+    assert_eq!(last_day.pending_tiles, 0, "day tiles still pending");
+    let done = night_frames
+        .iter()
+        .position(|f| f.pending_tiles == 0)
+        .expect("night tiles still pending after 40 frames");
+    assert!(done > 0, "the switch needed more than one frame");
+    for (i, f) in night_frames[..done].iter().enumerate() {
+        assert!(f.rgba == last_day.rgba, "night frame {i} differs from day");
+    }
+    let full = render_to_rgba(&camera, &night, &tiles).expect("adapter available above");
+    assert!(
+        night_frames[done].rgba == full,
+        "first complete night frame differs from the inline night frame"
+    );
+}
+
 /// Fraction of `img`'s pixels that are exactly the style background.
 fn background_fraction(img: &[u8], style: &Style) -> f64 {
     let bg = style.background.0;

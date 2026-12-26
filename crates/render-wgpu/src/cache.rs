@@ -64,6 +64,15 @@ impl<V> TileCache<V> {
         Some(&e.value)
     }
 
+    /// Marks `key` as most recently used, like [`TileCache::get`] without
+    /// returning the value. Does nothing for a missing key.
+    pub fn touch(&mut self, key: &CacheKey) {
+        let now = self.next_tick();
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == *key) {
+            e.last_used = now;
+        }
+    }
+
     /// Returns the value for `key` without touching its recency.
     pub fn peek(&self, key: &CacheKey) -> Option<&V> {
         self.entries
@@ -131,6 +140,22 @@ mod tests {
         // Re-inserting an existing key replaces it without growing.
         c.insert(key(0), 7);
         assert_eq!(c.get(&key(0)), Some(&7));
+        assert_eq!(c.len(), MAX_CACHED_TILES);
+    }
+
+    #[test]
+    fn touched_keys_survive_eviction() {
+        let mut c = TileCache::new();
+        for i in 0..MAX_CACHED_TILES as u32 {
+            c.insert(key(i), i);
+        }
+        c.touch(&key(0));
+        c.insert(key(9999), 9999);
+        assert_eq!(c.peek(&key(0)), Some(&0));
+        assert_eq!(c.peek(&key(1)), None);
+        assert_eq!(c.peek(&key(9999)), Some(&9999));
+        // Touching a missing key does nothing.
+        c.touch(&key(5000));
         assert_eq!(c.len(), MAX_CACHED_TILES);
     }
 

@@ -134,24 +134,44 @@ pub struct MapRenderer {
     overlay: Option<OverlayBuffers>,
     /// The keys last given to the worker, to skip identical `want` calls.
     last_wanted: Vec<CacheKey>,
+    /// The generation drawn, which lags `StyleGeneration` during a style
+    /// switch (see `MapRenderer::render`), and its background.
+    shown: Option<Shown>,
+    /// How long a style switch may wait for the new tiles; `None` waits for
+    /// as long as it takes (tests, so the result never depends on wall time).
+    switch_timeout: Option<Duration>,
 }
 
-/// Counts style changes so cached tiles of an old style are never reused.
+#[derive(Clone, Copy)]
+struct Shown {
+    generation: u64,
+    background: Rgba,
+    /// When the shown generation started to lag behind.
+    lagging_since: Option<Instant>,
+}
+
+/// Longest a style switch keeps drawing the old style (ms).
+pub const STYLE_SWITCH_MAX_MS: u64 = 1000;
+
+/// Counts style and pixel ratio changes so cached tiles of an old style or
+/// ratio are never reused.
 #[derive(Default)]
 struct StyleGeneration {
     last: Option<Arc<Style>>,
+    pixel_ratio: f32,
     generation: u64,
 }
 
 impl StyleGeneration {
-    /// Returns the generation of `style`, bumping it when `style` differs
-    /// from the previous one.
-    fn update(&mut self, style: &Style) -> u64 {
-        if self.last.as_deref() != Some(style) {
+    /// Returns the generation of `style` at `pixel_ratio`, bumping it when
+    /// either differs from the previous call.
+    fn update(&mut self, style: &Style, pixel_ratio: f32) -> u64 {
+        if self.last.as_deref() != Some(style) || self.pixel_ratio != pixel_ratio {
             if self.last.is_some() {
                 self.generation += 1;
             }
             self.last = Some(Arc::new(style.clone()));
+            self.pixel_ratio = pixel_ratio;
         }
         self.generation
     }
@@ -254,12 +274,21 @@ impl MapRenderer {
             overlay_lines: Vec::new(),
             overlay: None,
             last_wanted: Vec::new(),
+            shown: None,
+            switch_timeout: Some(Duration::from_millis(STYLE_SWITCH_MAX_MS)),
         }
     }
 
     /// The target format given to [`MapRenderer::new`].
     pub fn format(&self) -> wgpu::TextureFormat {
         self.format
+    }
+
+    /// Sets how long a style switch waits for the new tiles before showing
+    /// the new style anyway (`None`: no limit). The default is
+    /// [`STYLE_SWITCH_MAX_MS`].
+    pub fn set_style_switch_timeout(&mut self, timeout: Option<Duration>) {
+        self.switch_timeout = timeout;
     }
 
     /// Sets the lines drawn above the map, in order (the last one is on top).
@@ -430,7 +459,8 @@ impl MapRenderer {
         if camera.width == 0 || camera.height == 0 {
             return RenderOutcome::default();
         }
-        let generation = self.style.update(style);
+        let pixel_ratio = camera.effective_pixel_ratio() as f32;
+        let generation = self.style.update(style, pixel_ratio);
         let zs = style_zoom(camera.zoom);
         let (lo, hi) = match &feed {
             TileFeed::Inline { source, .. } => source.zoom_range(),
@@ -466,7 +496,7 @@ impl MapRenderer {
                             continue;
                         }
                         budget -= 1;
-                        let gpu = prep::build_mesh(source, req.source, style, zs)
+                        let gpu = prep::build_mesh(source, req.source, style, zs, pixel_ratio)
                             .and_then(|m| Self::upload(device, &m));
                         self.cache.insert(key, gpu);
                         uploaded_tiles += 1;
@@ -493,7 +523,6 @@ impl MapRenderer {
                     }
                 }
                 // Ask for every visible tile still missing, nearest first.
-                let pixel_ratio = camera.effective_pixel_ratio() as f32;
                 let mut jobs = Vec::new();
                 for req in &requests {
                     let key = CacheKey {
@@ -526,13 +555,20 @@ impl MapRenderer {
         // with cached meshes of another zoom (see `fallback_tiles`), so a
         // whole-zoom crossing under a tile budget leaves no empty squares.
         // With an unlimited budget no tile is pending and nothing changes.
+        //
+        // Style switch: after a style (or pixel ratio) change the previous
+        // generation stays on screen, background included, until every
+        // visible tile has a mesh of the new one (or the timeout passed), then
+        // the new one shows everywhere in one frame.
+        let shown = self.shown_generation(generation, style, &requests, zs);
+        let (draw_gen, background) = (shown.generation, shown.background);
         let mut draws: Vec<(CacheKey, [u32; 4], u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
         self.staging.clear();
         let (fw, fh) = (w as f32, h as f32);
         for (i, req) in requests.iter().enumerate() {
             let key = CacheKey {
                 tile: req.source,
-                generation,
+                generation: draw_gen,
                 style_zoom: zs,
             };
             let meshes = match self.cache.peek(&key) {
@@ -540,7 +576,7 @@ impl MapRenderer {
                 Some(None) => continue,
                 // Fallbacks assume `source == draw`, true until world copies.
                 None if req.draw == req.source => {
-                    fallback_tiles(&self.cache, req.source, generation, zs)
+                    fallback_tiles(&self.cache, req.source, draw_gen, zs)
                 }
                 None => continue,
             };
@@ -580,6 +616,8 @@ impl MapRenderer {
                 self.staging.extend_from_slice(bytemuck::bytes_of(&u));
                 self.staging
                     .resize(offset as usize + self.uniform_stride as usize, 0);
+                // A stand-in drawn is a stand-in worth keeping.
+                self.cache.touch(&mesh);
                 draws.push((mesh, [x0, y0, x1 - x0, y1 - y0], offset));
             }
         }
@@ -588,7 +626,7 @@ impl MapRenderer {
         }
 
         let overlay_indices = self.prepare_overlay(device, queue, camera, srgb);
-        let clear = clear_color(style.background, srgb);
+        let clear = clear_color(background, srgb);
         self.ensure_msaa(device, (w, h));
         let msaa = &self.msaa.as_ref().expect("created above").view;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -639,6 +677,55 @@ impl MapRenderer {
             pending_tiles,
             uploaded_tiles,
         }
+    }
+}
+
+impl MapRenderer {
+    /// The generation to draw this frame and its background. A new
+    /// generation is adopted once every visible tile has a mesh of it, when
+    /// the switch timed out, or when there is no old mesh to keep showing.
+    fn shown_generation(
+        &mut self,
+        generation: u64,
+        style: &Style,
+        requests: &[brumie_core::view::TileRequest],
+        zs: u8,
+    ) -> Shown {
+        let now = Instant::now();
+        let mut shown = self.shown.unwrap_or(Shown {
+            generation,
+            background: style.background,
+            lagging_since: None,
+        });
+        if shown.generation != generation {
+            let since = *shown.lagging_since.get_or_insert(now);
+            let timed_out = self
+                .switch_timeout
+                .is_some_and(|t| now.saturating_duration_since(since) >= t);
+            let all_ready = requests.iter().all(|r| {
+                let key = CacheKey {
+                    tile: r.source,
+                    generation,
+                    style_zoom: zs,
+                };
+                self.cache.peek(&key).is_some()
+            });
+            let old_visible = self
+                .cache
+                .iter()
+                .any(|(k, v)| k.generation == shown.generation && v.is_some());
+            if timed_out || all_ready || !old_visible {
+                shown = Shown {
+                    generation,
+                    background: style.background,
+                    lagging_since: None,
+                };
+            }
+        } else {
+            shown.background = style.background;
+        }
+        self.shown = Some(shown);
+        shown
     }
 }
 
@@ -807,6 +894,7 @@ fn render_headless(
     with_headless_device(backend, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        renderer.set_style_switch_timeout(None);
         renderer.set_overlay_lines(lines);
         renderer.render(
             device,
@@ -845,6 +933,7 @@ pub fn render_budgeted_frames(
     with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        renderer.set_style_switch_timeout(None);
         let mut frames = Vec::new();
         while frames.len() < max_frames {
             let outcome = renderer.render(
@@ -883,6 +972,7 @@ pub fn render_worker_frames(
     with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        renderer.set_style_switch_timeout(None);
         let prep = TilePrep::spawn(source, Arc::new(|| {}));
         for _ in 0..max_frames {
             let outcome = renderer.render(
@@ -911,12 +1001,24 @@ pub fn render_frame_sequence(
     style: &Style,
     source: &dyn TileSource,
 ) -> Option<Vec<BudgetedFrame>> {
+    let steps: Vec<(Camera, usize, Style)> =
+        steps.iter().map(|(c, n)| (*c, *n, style.clone())).collect();
+    render_styled_frame_sequence(&steps, source)
+}
+
+/// [`render_frame_sequence`] with a style per step. The style switch never
+/// times out, so the frames do not depend on wall time.
+pub fn render_styled_frame_sequence(
+    steps: &[(Camera, usize, Style)],
+    source: &dyn TileSource,
+) -> Option<Vec<BudgetedFrame>> {
     let first = steps.first()?.0;
     with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
         let target = HeadlessTarget::new(device, &first);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        renderer.set_style_switch_timeout(None);
         let mut frames = Vec::with_capacity(steps.len());
-        for (camera, max_new_tiles) in steps {
+        for (camera, max_new_tiles, style) in steps {
             let camera = Camera {
                 width: target.camera.width,
                 height: target.camera.height,
@@ -1054,11 +1156,14 @@ mod tests {
     fn style_generation_bumps_only_on_change() {
         let mut g = StyleGeneration::default();
         let day = Style::day();
-        assert_eq!(g.update(&day), 0);
-        assert_eq!(g.update(&Style::day()), 0);
-        assert_eq!(g.update(&Style::night()), 1);
-        assert_eq!(g.update(&Style::night()), 1);
-        assert_eq!(g.update(&day), 2);
+        assert_eq!(g.update(&day, 1.0), 0);
+        assert_eq!(g.update(&Style::day(), 1.0), 0);
+        assert_eq!(g.update(&Style::night(), 1.0), 1);
+        assert_eq!(g.update(&Style::night(), 1.0), 1);
+        assert_eq!(g.update(&day, 1.0), 2);
+        // A new pixel ratio is a new generation too.
+        assert_eq!(g.update(&day, 3.0), 3);
+        assert_eq!(g.update(&day, 3.0), 3);
     }
 
     #[test]

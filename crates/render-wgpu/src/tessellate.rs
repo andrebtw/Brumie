@@ -4,7 +4,7 @@
 use brumie_core::geo::WorldPoint;
 use brumie_core::mvt::{Feature, Geometry, Layer, Tile, decode_geometry};
 use brumie_core::style::{Paint, Rgba, Style};
-use brumie_core::view::Camera;
+use brumie_core::view::{Camera, MAX_PIXEL_RATIO, MIN_PIXEL_RATIO};
 use core::ops::Range;
 use lyon_tessellation::geom::point;
 use lyon_tessellation::path::Path;
@@ -24,7 +24,7 @@ pub const MESH_EXTENT: f32 = 4096.0;
 /// out is garbage we only need to survive.
 const CLAMP_MARGIN: f32 = 4.0 * MESH_EXTENT;
 
-/// Curve flattening tolerance, in screen pixels.
+/// Curve flattening tolerance, in device pixels.
 const TOLERANCE_PX: f32 = 0.25;
 
 /// Most vertices lyon may emit while tessellating one tile, counting the
@@ -101,9 +101,15 @@ struct Job<'a> {
 /// order is skipped: the tile keeps the complete features that came before.
 /// Dropped vertices still count, so a tile full of hostile features costs at
 /// most one budget of work, not one per feature.
-pub fn tessellate_tile(tile: &Tile, style: &Style, style_zoom: u8, tile_zoom: u8) -> TileMesh {
+pub fn tessellate_tile(
+    tile: &Tile,
+    style: &Style,
+    style_zoom: u8,
+    tile_zoom: u8,
+    pixel_ratio: f32,
+) -> TileMesh {
     let mut budget = Budget::TILE;
-    tessellate_budgeted(tile, style, style_zoom, tile_zoom, &mut budget)
+    tessellate_budgeted(tile, style, style_zoom, tile_zoom, pixel_ratio, &mut budget)
 }
 
 /// Work and size limits for one tile. Both only go down.
@@ -131,6 +137,7 @@ fn tessellate_budgeted(
     style: &Style,
     style_zoom: u8,
     tile_zoom: u8,
+    pixel_ratio: f32,
     budget: &mut Budget,
 ) -> TileMesh {
     let mut jobs = Vec::new();
@@ -151,7 +158,14 @@ fn tessellate_budgeted(
 
     // Tile units per screen pixel when the tile is drawn at `style_zoom`.
     let units_per_px = MESH_EXTENT / (256.0 * exp2i(i32::from(style_zoom) - i32::from(tile_zoom)));
-    let tolerance = TOLERANCE_PX * units_per_px;
+    // The tolerance is in device pixels, so it shrinks with the pixel ratio
+    // (a bad ratio counts as 1, like `Camera::effective_pixel_ratio`).
+    let ratio = if pixel_ratio.is_finite() && pixel_ratio > 0.0 {
+        pixel_ratio.clamp(MIN_PIXEL_RATIO as f32, MAX_PIXEL_RATIO as f32)
+    } else {
+        1.0
+    };
+    let tolerance = TOLERANCE_PX / ratio * units_per_px;
 
     let mut buf: VertexBuffers<Vertex, u32> = VertexBuffers::new();
     let mut draws: Vec<DrawRange> = Vec::new();
@@ -721,7 +735,7 @@ mod tests {
             layers: vec![water.clone(), roads.clone()],
         };
         let style = Style::day();
-        let mesh = tessellate_tile(&degenerate, &style, 14, 14);
+        let mesh = tessellate_tile(&degenerate, &style, 14, 14, 1.0);
         // Water (order 3) had only degenerate rings: nothing drawn for it.
         assert!(mesh.draws.iter().all(|d| d.order != 3));
         for &i in &mesh.indices {
@@ -742,7 +756,7 @@ mod tests {
         let tile = Tile {
             layers: vec![water_ok, roads],
         };
-        let mesh = tessellate_tile(&tile, &style, 14, 14);
+        let mesh = tessellate_tile(&tile, &style, 14, 14, 1.0);
         assert!(mesh.indices.len() >= 6, "valid square lost");
         assert_eq!(mesh.indices.len() % 3, 0);
         assert!(!mesh.draws.is_empty());
@@ -805,7 +819,7 @@ mod tests {
             ],
         };
         let start = std::time::Instant::now();
-        let mesh = tessellate_tile(&tile, &Style::day(), 14, 14);
+        let mesh = tessellate_tile(&tile, &Style::day(), 14, 14, 1.0);
         let elapsed = start.elapsed();
         assert!(elapsed < HOSTILE_TIME_LIMIT, "{elapsed:?}");
         assert!(mesh.vertices.len() <= TILE_VERTEX_BUDGET);
@@ -885,7 +899,7 @@ mod tests {
                             vertices: usize::MAX,
                             work: u64::MAX,
                         };
-                        let mesh = tessellate_budgeted(&tile, &style, zs, z, &mut budget);
+                        let mesh = tessellate_budgeted(&tile, &style, zs, z, 1.0, &mut budget);
                         max_vertices = max_vertices.max(mesh.vertices.len());
                         max_work = max_work.max(u64::MAX - budget.work);
                     }
@@ -918,12 +932,41 @@ mod tests {
                 mk("landcover", square, GeomType::Polygon),
             ],
         };
-        let mesh = tessellate_tile(&tile, &Style::day(), 14, 14);
+        let mesh = tessellate_tile(&tile, &Style::day(), 14, 14, 1.0);
         let orders: Vec<i16> = mesh.draws.iter().map(|d| d.order).collect();
         assert_eq!(orders, vec![0, 3, 15]);
         for w in mesh.draws.windows(2) {
             assert_eq!(w[0].indices.end, w[1].indices.start);
         }
+    }
+
+    #[test]
+    fn tolerance_is_in_device_px() {
+        // Round joins and caps are flattened to the tolerance.
+        let tile = Tile {
+            layers: vec![Layer {
+                name: "transportation".into(),
+                extent: 4096,
+                keys: vec!["class".into()],
+                values: vec![Value::String("motorway".into())],
+                features: vec![feature(
+                    GeomType::LineString,
+                    vec![0, 0],
+                    &Geometry::Lines(vec![vec![[0, 500], [2000, 1500], [500, 3000]]]),
+                )],
+            }],
+        };
+        let at = |ratio| {
+            tessellate_tile(&tile, &Style::day(), 14, 14, ratio)
+                .vertices
+                .len()
+        };
+        let (one, three) = (at(1.0), at(3.0));
+        assert!(three > one, "{three} vertices at 3 vs {one} at 1");
+        // Bad ratios count as 1.
+        assert_eq!(at(f32::NAN), one);
+        assert_eq!(at(-2.0), one);
+        assert_eq!(at(0.0), one);
     }
 
     #[test]
@@ -948,14 +991,14 @@ mod tests {
                 .fold(0.0f32, f32::max)
         };
         // Motorway is 5 px wide: 5 * 4096 / 256 = 80 units at the tile's zoom.
-        let same = tessellate_tile(&line(4096), &Style::day(), 14, 14);
+        let same = tessellate_tile(&line(4096), &Style::day(), 14, 14, 1.0);
         assert!(
             (half_width(&same) - 40.0).abs() < 0.5,
             "{}",
             half_width(&same)
         );
         // Two zoom levels past the tile: a quarter of that in tile units.
-        let over = tessellate_tile(&line(4096), &Style::day(), 15, 13);
+        let over = tessellate_tile(&line(4096), &Style::day(), 15, 13, 1.0);
         assert!(
             (half_width(&over) - 10.0).abs() < 0.5,
             "{}",
