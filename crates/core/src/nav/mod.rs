@@ -31,11 +31,13 @@
 //!
 //! # Off route
 //!
-//! A fix is **away** when it is farther than `max(`[`OFF_ROUTE_MIN_M`]`,
-//! accuracy)` from its match and its heading is unknown (speed under
-//! [`HEADING_MIN_SPEED_MPS`] or no bearing) or more than
-//! [`OFF_ROUTE_HEADING_DEG`] from the matched segment's bearing, and it does
-//! not arrive past the end. An away fix leaves the match where it was.
+//! A fix is **away** when it does not arrive past the end and it is
+//! farther than [`OFF_ROUTE_FAR_M`] from its match whatever its heading, or
+//! farther than `max(`[`OFF_ROUTE_MIN_M`]`, accuracy)` with its heading
+//! unknown (speed under [`HEADING_MIN_SPEED_MPS`] or no bearing) or more
+//! than [`OFF_ROUTE_HEADING_DEG`] from the matched segment's bearing. A
+//! wrong-way heading alone, near the route, is not away. An away fix leaves
+//! the match where it was.
 //! [`OFF_ROUTE_FIXES`] away fixes in a row queue a [`NavJobKind::Reroute`]
 //! and set [`NavStatus::Rerouting`]; only that job's result (its generation
 //! and `seq`) is accepted. A fix that is not away resets the count, and
@@ -108,6 +110,8 @@ pub const ARRIVE_PAST_M: f64 = 100.0;
 pub const OFF_ROUTE_MIN_M: f64 = 40.0;
 /// A far fix heading more than this (degrees) from the route is away.
 pub const OFF_ROUTE_HEADING_DEG: f32 = 45.0;
+/// A fix farther than this from the route is away whatever its heading.
+pub const OFF_ROUTE_FAR_M: f64 = 150.0;
 /// This many away fixes in a row queue a reroute.
 pub const OFF_ROUTE_FIXES: u8 = 3;
 /// After a failed reroute, wait this long (fix time) before the next.
@@ -379,10 +383,13 @@ impl NavSession {
         let near = p.distance_m <= OFF_ROUTE_MIN_M.max(f64::from(fix.accuracy_m));
         let along_route =
             heading.is_some_and(|h| line::angle_between(h, p.bearing_deg) <= OFF_ROUTE_HEADING_DEG);
+        // Beyond the ceiling a parallel road (the other branch of a fork)
+        // is still away.
+        let far = p.distance_m > OFF_ROUTE_FAR_M;
         // Matched at the very end and close to it: arrives even when away
         // (stopped, or turned into a car park).
         let past_end = p.along_m >= self.line.length_m() && p.distance_m <= ARRIVE_PAST_M;
-        if !near && !along_route && !past_end {
+        if (far || (!near && !along_route)) && !past_end {
             self.away(fix, heading);
             return self.state;
         }
@@ -1056,12 +1063,19 @@ mod tests {
     fn far_fixes_near_the_end_do_not_arrive() {
         let mut s = l_session();
         drive(&mut s, &[0.0, 300.0, 600.0, 900.0, 1200.0, 1400.0], 14.0);
-        // 300 m to the side of the last 30 m, then of the end itself.
+        // 300 m to the side of the last 30 m, then of the end itself: never
+        // arrives. Beyond the off-route ceiling, so the third goes off route
+        // even with the route's heading.
         for (i, along) in [1480.0, 1490.0, 1500.0].into_iter().enumerate() {
             let t = 1400.0 / 14.0 + 10.0 * (i as f64 + 1.0);
             let f = fix_on(s.route(), along, 300.0, 14.0, None, t);
             let st = s.update(&f);
-            assert_eq!(st.status, NavStatus::OnRoute, "300 m off at {along} m");
+            let want = if i < 2 {
+                NavStatus::OnRoute
+            } else {
+                NavStatus::Rerouting
+            };
+            assert_eq!(st.status, want, "300 m off at {along} m");
         }
         // Back on the route at the end: arrives.
         let f = fix_on(s.route(), 1490.0, 3.0, 14.0, None, 200.0);
@@ -1402,6 +1416,49 @@ mod tests {
         for i in 1..=5 {
             let along = 300.0 + 20.0 * f64::from(i);
             let f = off_fix(s.route(), along, 60.0, 0.0, 20.0, t + f64::from(i));
+            assert_eq!(s.update(&f).status, NavStatus::OnRoute, "fix {i}");
+        }
+        assert!(take_reroutes(&mut s).is_empty());
+    }
+
+    #[test]
+    fn far_parallel_road_goes_off_route() {
+        // A road 200 m to the side running the same way: beyond the
+        // ceiling, away whatever the heading.
+        let mut s = l_session();
+        let t = drive_300(&mut s, 0.0);
+        for i in 1..=3 {
+            let along = 300.0 + 25.0 * f64::from(i);
+            let f = off_fix(s.route(), along, 200.0, 0.0, 25.0, t + f64::from(i));
+            let st = s.update(&f);
+            let want = if i < 3 {
+                NavStatus::OnRoute
+            } else {
+                NavStatus::Rerouting
+            };
+            assert_eq!(st.status, want, "after {i} far fixes");
+            let along = along_of(&st);
+            assert!(
+                (along - 300.0).abs() < 5.0,
+                "far fix {i} moved the match to {along} m"
+            );
+            if i < 3 {
+                assert!(take_reroutes(&mut s).is_empty(), "after {i} far fixes");
+            }
+        }
+        assert_eq!(take_reroutes(&mut s).len(), 1, "one reroute");
+    }
+
+    #[test]
+    fn near_fork_branch_within_ceiling_stays() {
+        // 120 m to the side, same heading: within the ceiling, so the
+        // heading rule keeps it on route (a branch of a fork running
+        // alongside before it parts).
+        let mut s = l_session();
+        let t = drive_300(&mut s, 0.0);
+        for i in 1..=5 {
+            let along = 300.0 + 25.0 * f64::from(i);
+            let f = off_fix(s.route(), along, 120.0, 0.0, 25.0, t + f64::from(i));
             assert_eq!(s.update(&f).status, NavStatus::OnRoute, "fix {i}");
         }
         assert!(take_reroutes(&mut s).is_empty());
