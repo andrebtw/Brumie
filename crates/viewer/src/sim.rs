@@ -117,6 +117,8 @@ impl SimPath {
         SimPath::from_points(route.shape.clone(), speeds)
     }
 
+    /// The path may overshoot `max_m` by up to one edge.
+    ///
     /// `from_edge`, then at each node the allowed outgoing edge nearest to
     /// straight on (never the U-turn), until `max_m` or a dead end.
     pub fn off_road(g: &mut Graph, from_edge: GraphId, max_m: f64) -> SimPath {
@@ -255,6 +257,8 @@ pub struct SimDrive {
     before_tunnel: GpsQuality,
     tunnel_end_s: f64,
     turn: Option<(usize, SimPath)>,
+    /// The whole second of the last fix (or tunnel-dropped fix).
+    last_fix_s: u64,
 }
 
 impl SimDrive {
@@ -269,6 +273,7 @@ impl SimDrive {
             before_tunnel: GpsQuality::Normal,
             tunnel_end_s: 0.0,
             turn: None,
+            last_fix_s: 0,
         }
     }
 
@@ -335,12 +340,15 @@ impl SimDrive {
     pub fn advance(&mut self, dt_sim_s: f64) -> Option<Fix> {
         let dt = dt_sim_s.max(0.0);
         let target = self.time_s + dt;
-        let whole = target.floor();
-        let snap = if whole > self.time_s.floor() {
-            self.step(whole - self.time_s);
+        let whole = target.floor() as u64;
+        let snap = if whole > self.last_fix_s {
+            self.step(whole as f64 - self.time_s);
+            // Float sums may land just short of the second: snap to it.
+            self.time_s = whole as f64;
+            self.last_fix_s = whole;
             let s = (self.position(), self.speed(), self.heading());
             self.step(target - self.time_s);
-            Some((whole, s))
+            Some((whole as f64, s))
         } else {
             self.step(dt);
             None
@@ -558,8 +566,6 @@ mod tests {
 
     #[test]
     fn normal_noise_spread() {
-        let mut d = SimDrive::new(straight(50_000.0, 10.0), 11);
-        d.set_quality(GpsQuality::Normal);
         let mut d2 = SimDrive::new(straight(50_000.0, 10.0), 11);
         d2.set_quality(GpsQuality::Clean);
         let mut d3 = SimDrive::new(straight(50_000.0, 10.0), 11);
@@ -749,5 +755,32 @@ mod tests {
         assert_eq!(p.points.len(), r.shape.len());
         assert_eq!(p.speeds.len(), r.shape.len() - 1);
         assert!(p.speeds.iter().all(|&s| (s - 30.0 / 3.6).abs() < 0.01));
+    }
+
+    #[test]
+    fn fix_clock_survives_irregular_steps() {
+        let lens = [7.3, 11.9, 3.1];
+        let speeds = [3.7, 13.1, 8.9, 21.3];
+        let mut points = vec![at(0.0, 0.0)];
+        let mut x = 0.0;
+        for i in 0..200 {
+            x += lens[i % lens.len()];
+            points.push(at(x, 0.0));
+        }
+        let sp = (0..200).map(|i| speeds[i % speeds.len()]).collect();
+        let mut d = SimDrive::new(SimPath::from_points(points, sp), 9);
+        let dts = [0.013, 0.37, 0.0166, 1.9];
+        let (mut last, mut t, mut i) = (0, 0.0, 0);
+        while t < 400.0 {
+            let dt = dts[i % dts.len()];
+            i += 1;
+            t += dt;
+            if let Some(f) = d.advance(dt) {
+                assert!(f.time_ms > last, "time_ms did not increase");
+                assert!(f.time_ms % 1000 == 0, "not a whole second");
+                last = f.time_ms;
+            }
+        }
+        assert!(last >= 390_000, "fixes kept coming");
     }
 }
