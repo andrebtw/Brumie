@@ -122,7 +122,7 @@ impl RouteLine {
         let a = if along_m.is_nan() {
             0.0
         } else {
-            along_m.clamp(0.0, self.length_m())
+            along_m.max(0.0).min(self.length_m())
         };
         let i = self
             .cum
@@ -201,7 +201,7 @@ impl RouteLine {
                 (0.0, 0.0)
             };
             let t = if len2 > 0.0 {
-                ((px * sx + py * sy) / len2).clamp(lo, hi)
+                ((px * sx + py * sy) / len2).max(lo).min(hi)
             } else {
                 lo
             };
@@ -320,6 +320,11 @@ mod tests {
         let (_, _, seg) = l.point_at(-5.0);
         assert_eq!(seg, 0);
         assert_eq!(l.point_at(f64::NAN).2, 0);
+        // A NaN shape point makes the length NaN: no panic.
+        let bad = RouteLine::new(&[at(0.0, 0.0), at(f64::NAN, 0.0), at(500.0, 0.0)]);
+        bad.point_at(10.0);
+        bad.project(at(1.0, 1.0), 0.0, 100.0, None);
+        bad.project(at(1.0, 1.0), f64::NAN, 100.0, None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::line::{RouteLine, local, scale};
+use super::line::RouteLine;
 use super::{Fix, HEADING_MIN_SPEED_MPS, NavState, NavStatus};
 use crate::geo::LonLat;
 use crate::routing::Route;
@@ -86,6 +86,10 @@ impl Glide {
     }
 
     pub fn on_fix(&mut self, state: &NavState, fix: &Fix) {
+        // A fix without a usable position carries nothing to show.
+        if !(fix.pos.lon.is_finite() && fix.pos.lat.is_finite()) {
+            return;
+        }
         let matched = match state.status {
             NavStatus::OnRoute | NavStatus::Arrived => state.matched,
             NavStatus::OffRoute | NavStatus::Rerouting => None,
@@ -96,7 +100,7 @@ impl Glide {
                 let along = if state.status == NavStatus::Arrived {
                     self.line.length_m()
                 } else if m.along_m.is_finite() {
-                    m.along_m.clamp(0.0, self.line.length_m())
+                    m.along_m.max(0.0).min(self.line.length_m())
                 } else {
                     0.0
                 };
@@ -111,6 +115,10 @@ impl Glide {
             None => {
                 if !self.started {
                     self.pos = fix.pos;
+                } else if self.on_route {
+                    // No `at()` ran since the last on-route fix: start the
+                    // blend from where the puck is on the route.
+                    self.pos = self.line.point_at(self.shown_along).0;
                 }
                 self.on_route = false;
                 self.off_target = fix.pos;
@@ -145,14 +153,18 @@ impl Glide {
             self.heading_deg = bearing;
             self.segment = segment;
         } else {
-            let k = scale(self.pos, self.off_target);
-            let (dx, dy) = local(self.pos, self.off_target, k);
-            if k > 0.0 && dx.is_finite() && dy.is_finite() {
-                self.pos = LonLat {
-                    lon: self.pos.lon + (self.off_target.lon - self.pos.lon) * alpha,
-                    lat: self.pos.lat + (self.off_target.lat - self.pos.lat) * alpha,
-                };
-            }
+            // Both positions are finite (see `on_fix`; the route's own points
+            // may not be, so check the result too).
+            let next = LonLat {
+                lon: self.pos.lon + (self.off_target.lon - self.pos.lon) * alpha,
+                lat: self.pos.lat + (self.off_target.lat - self.pos.lat) * alpha,
+            };
+            self.pos = if next.lon.is_finite() && next.lat.is_finite() {
+                next
+            } else {
+                // The route had a bad point: fall back to the fix.
+                self.off_target
+            };
         }
         Some(PuckPose {
             pos: self.pos,
@@ -184,6 +196,7 @@ pub fn split_route(shape: &[LonLat], pose: &PuckPose) -> (Vec<LonLat>, Vec<LonLa
 mod tests {
     use super::*;
     use crate::nav::MatchedPos;
+    use crate::nav::line::{local, scale};
     use crate::routing::RouteType;
     use crate::routing::testgraph::offset;
     use alloc::format;
@@ -349,6 +362,73 @@ mod tests {
         let (dx, dy) = local(p.pos, off.pos, scale(p.pos, off.pos));
         assert!(libm::hypot(dx, dy) < 1.0, "{}", libm::hypot(dx, dy));
         assert_eq!(p.heading_deg, 0.0);
+    }
+
+    fn dist_m(a: LonLat, b: LonLat) -> f64 {
+        let (dx, dy) = local(a, b, scale(a, b));
+        libm::hypot(dx, dy)
+    }
+
+    #[test]
+    fn glide_on_then_off_without_a_frame_stays_near_the_route() {
+        let mut g = Glide::new(&route());
+        on(&mut g, 100.0, 10.0, 0);
+        let off = Fix {
+            pos: offset(at(105.0), 0.0, 30.0),
+            speed_mps: 10.0,
+            bearing_deg: 0.0,
+            accuracy_m: 5.0,
+            time_ms: 100,
+        };
+        g.on_fix(&state(NavStatus::OffRoute, None), &off);
+        for t in [100, 120, 500, 3000] {
+            let p = g.at(t).unwrap();
+            assert!(!p.on_route);
+            assert!(
+                dist_m(p.pos, at(100.0)) < 200.0,
+                "{}",
+                dist_m(p.pos, at(100.0))
+            );
+        }
+    }
+
+    #[test]
+    fn glide_ignores_a_fix_without_a_position() {
+        let mut g = Glide::new(&route());
+        let bad = Fix {
+            pos: LonLat {
+                lon: f64::NAN,
+                lat: f64::NAN,
+            },
+            ..fix(0.0, 5.0, 0)
+        };
+        g.on_fix(&state(NavStatus::OffRoute, None), &bad);
+        assert!(g.at(0).is_none());
+        g.on_fix(&state(NavStatus::OffRoute, None), &fix(50.0, 5.0, 10));
+        for t in [10, 200, 2000] {
+            let p = g.at(t).unwrap();
+            assert!(p.pos.lon.is_finite() && p.pos.lat.is_finite());
+            assert!(dist_m(p.pos, at(50.0)) < 1.0);
+        }
+    }
+
+    #[test]
+    fn glide_survives_a_nan_shape_point() {
+        let mut r = route();
+        r.shape[2] = LonLat {
+            lon: f64::NAN,
+            lat: f64::NAN,
+        };
+        let mut g = Glide::new(&r);
+        on(&mut g, 300.0, 10.0, 0);
+        g.at(0);
+        g.at(500);
+        g.on_fix(&state(NavStatus::OffRoute, None), &fix(300.0, 10.0, 600));
+        for t in [600, 800, 2000] {
+            g.at(t);
+        }
+        on(&mut g, 100.0, 10.0, 3000);
+        g.at(3500);
     }
 
     #[test]
