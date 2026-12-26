@@ -75,4 +75,45 @@ class TwoFingerGestureTest {
         assertEquals(3f, TwoFingerGesture.tiltDegrees(-20f, 2f), 1e-4f)
         assertEquals(-3f, TwoFingerGesture.tiltDegrees(20f, 2f), 1e-4f)
     }
+
+    @Test
+    fun oneFingerPastTheSlopWaitsForTheOther() {
+        val g = gesture()
+        assertEquals(Mode.Undecided, g.classify(-20f, -3f, 0f, 0f, 0f, 1f, 0f))
+        assertEquals(Mode.Tilt, g.classify(-20f, -12f, 0f, 0f, 0f, 1f, 0f))
+    }
+
+    @Test
+    fun pinchRotateCatchesUpWhatMovedWhileUndecided() {
+        val g = gesture()
+        // 6 degrees of twist while undecided: nothing applied yet.
+        assertEquals(Mode.Undecided, g.classify(1f, -1f, 0f, 0f, 0f, 1f, 6f))
+        // The span change decides; the catch-up carries the whole move and the 6 degrees
+        // only count toward the gate.
+        assertEquals(Mode.PinchRotate, g.classify(1f, -1f, -9f, 9f, 0f, 1.2f, 6f))
+        val c = g.catchUp(3f, -2f, 1.2f, 6f)
+        assertEquals(3f, c.panX, 0f)
+        assertEquals(-2f, c.panY, 0f)
+        assertEquals(1.2f, c.zoom, 0f)
+        assertEquals(0f, c.rotationDeg, 0f)
+        // +3 more passes 8: the whole 9 degrees apply, no jump left behind.
+        assertEquals(9f, g.rotationToApply(3f), 1e-4f)
+    }
+
+    @Test
+    fun pureTwistCatchesUpAllOfIt() {
+        val g = gesture()
+        assertEquals(Mode.PinchRotate, g.classify(0f, 0f, 0f, 0f, 0f, 1f, 9f))
+        assertEquals(9f, g.catchUp(0f, 0f, 1f, 9f).rotationDeg, 1e-4f)
+        assertEquals(1f, g.rotationToApply(1f), 1e-4f)
+    }
+
+    @Test
+    fun tiltCatchesUpTheCentroidMove() {
+        val g = gesture()
+        assertEquals(Mode.Tilt, g.classify(-12f, -10f, 0f, 0f, 0f, 1f, 0f))
+        val c = g.catchUp(0f, -11f, 1f, 0f)
+        assertEquals(-11f, c.tiltDy, 0f)
+        assertEquals(3.3f, TwoFingerGesture.tiltDegrees(c.tiltDy, 1f), 1e-3f)
+    }
 }

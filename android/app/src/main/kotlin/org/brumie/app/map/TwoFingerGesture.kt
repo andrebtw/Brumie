@@ -30,6 +30,11 @@ internal class TwoFingerGesture(private val touchSlopPx: Float) {
      * mostly vertical (at least twice its horizontal move), fingers side by side (line within
      * 30 degrees of horizontal) and the span about constant. Anything else that moves past the
      * slop is a pinch/rotate. The first decision holds.
+     *
+     * Early PinchRotate triggers, before any finger passes the slop: the span changed by 10%
+     * or more, or the twist passed 8 degrees. While the fingers move in parallel and only one
+     * has passed the slop, the mode stays Undecided (the other finger may follow: a tilt).
+     * What moved while Undecided is applied at the decision by [catchUp].
      */
     fun classify(
         dy1: Float,
@@ -63,6 +68,39 @@ internal class TwoFingerGesture(private val touchSlopPx: Float) {
         if (onlyOnePassed) return mode
         mode = Mode.PinchRotate
         return mode
+    }
+
+    /** What to apply on the event that ends Undecided. */
+    class CatchUp(
+        val panX: Float,
+        val panY: Float,
+        val zoom: Float,
+        val rotationDeg: Float,
+        val tiltDy: Float,
+    )
+
+    /**
+     * Movement made since the gesture start, to apply once on the event where [classify] first
+     * leaves Undecided, so the map stays under the fingers. [centroidDx]/[centroidDy] is the
+     * centroid's total move, [spanRatio] the total scale, [rotationTotal] the whole twist so
+     * far (it passes the 8 degree gate as one). Tilt: only `tiltDy` (centroid's total vertical
+     * move, px) is set. Later events apply their own increments.
+     */
+    fun catchUp(
+        centroidDx: Float,
+        centroidDy: Float,
+        spanRatio: Float,
+        rotationTotal: Float,
+    ): CatchUp = when (mode) {
+        Mode.Tilt -> CatchUp(0f, 0f, 1f, 0f, centroidDy)
+        Mode.PinchRotate -> CatchUp(
+            centroidDx,
+            centroidDy,
+            spanRatio,
+            rotationToApply(rotationTotal),
+            0f,
+        )
+        Mode.Undecided -> CatchUp(0f, 0f, 1f, 0f, 0f)
     }
 
     /**

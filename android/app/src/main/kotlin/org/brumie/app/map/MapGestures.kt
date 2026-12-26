@@ -126,34 +126,48 @@ internal fun Modifier.mapGestures(
                     val line = p2 - p1
                     val rotation = event.calculateRotation()
                     rotationTotal += rotation
+                    val modeBefore = twoFingers.mode
+                    val spanRatio = line.getDistance() / startSpan
                     val mode = twoFingers.classify(
                         dy1 = p1.y - start1.y,
                         dy2 = p2.y - start2.y,
                         dx1 = p1.x - start1.x,
                         dx2 = p2.x - start2.x,
                         fingerAngleDeg = Math.toDegrees(atan2(line.y, line.x).toDouble()).toFloat(),
-                        spanRatio = line.getDistance() / startSpan,
+                        spanRatio = spanRatio,
                         rotationDeg = rotationTotal,
                     )
+                    // The event that ends Undecided applies everything moved so far; later
+                    // events apply their own increments.
+                    val decidedNow = modeBefore == TwoFingerGesture.Mode.Undecided &&
+                        mode != TwoFingerGesture.Mode.Undecided
+                    val total = centroid - (start1 + start2) / 2f
+                    val catchUp = if (decidedNow) {
+                        twoFingers.catchUp(total.x, total.y, spanRatio, rotationTotal)
+                    } else {
+                        null
+                    }
                     when (mode) {
                         TwoFingerGesture.Mode.Undecided -> {}
                         TwoFingerGesture.Mode.Tilt -> {
-                            if (pan.y != 0f) {
-                                map.tiltBy(TwoFingerGesture.tiltDegrees(pan.y, pxPerDp))
+                            val dy = catchUp?.tiltDy ?: pan.y
+                            if (dy != 0f) {
+                                map.tiltBy(TwoFingerGesture.tiltDegrees(dy, pxPerDp))
                                 frames.requestFrame()
                             }
                         }
                         TwoFingerGesture.Mode.PinchRotate -> {
-                            val zoom = event.calculateZoom()
+                            val zoom = catchUp?.zoom ?: event.calculateZoom()
+                            val move = if (catchUp != null) Offset(catchUp.panX, catchUp.panY) else pan
                             if (centroid != Offset.Unspecified) {
                                 // Pan first, then zoom and rotate about the current centroid:
                                 // the content that was under the previous centroid ends up
                                 // under the current one.
-                                if (pan != Offset.Zero) map.pan(pan.x, pan.y, centroid.x, centroid.y)
+                                if (move != Offset.Zero) map.pan(move.x, move.y, centroid.x, centroid.y)
                                 if (zoom != 1f) map.zoomBy(zoom, centroid.x, centroid.y)
-                                val turn = twoFingers.rotationToApply(rotation)
+                                val turn = catchUp?.rotationDeg ?: twoFingers.rotationToApply(rotation)
                                 if (turn != 0f) map.rotateBy(turn, centroid.x, centroid.y)
-                                if (zoom != 1f || pan != Offset.Zero || turn != 0f) frames.requestFrame()
+                                if (zoom != 1f || move != Offset.Zero || turn != 0f) frames.requestFrame()
                             }
                         }
                     }

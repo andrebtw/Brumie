@@ -953,6 +953,22 @@ mod tests {
     }
 
     #[test]
+    fn fold_applies_pan_then_rotation_then_tilt() {
+        let m = sized_map();
+        let mut expected = camera(&m);
+        m.tilt_by(30.0);
+        m.rotate_by(20.0, 120.0, 90.0);
+        m.pan(15.0, 10.0, 220.0, 160.0);
+        // Documented order: shift, rotation, tilt (the queue is order-free
+        // between kinds), on the pitch-0 camera.
+        expected.drag([205.0, 150.0], [220.0, 160.0]);
+        expected.rotate_about(-20.0, [120.0, 90.0]);
+        expected.tilt_by(30.0);
+        m.render_frame(0);
+        assert_close(camera(&m), expected);
+    }
+
+    #[test]
     fn clockwise_finger_rotation_turns_the_map_clockwise() {
         let m = sized_map();
         let anchor = [200.0f32, 150.0];
