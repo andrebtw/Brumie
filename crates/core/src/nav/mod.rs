@@ -87,7 +87,7 @@ mod line;
 
 use jobs::Jobs;
 pub use jobs::{MAX_PENDING_JOBS, NavJob, NavJobKind};
-pub use junction::{MAX_WRONG_EXITS, is_decision, wrong_exits};
+pub use junction::{MAX_WRONG_EXITS, exits_after, is_decision, wrong_exits};
 use line::RouteLine;
 
 /// Fixes with a worse reported accuracy (metres) are held.

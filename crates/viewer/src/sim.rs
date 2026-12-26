@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Simulated drives for the desktop viewer: GPS fixes generated along a
+//! route, with seeded noise, tunnels and wrong turns, so drive-following can
+//! be tested without a car. Fixes are generated one at a time and handed to
+//! the caller; nothing here keeps, writes or replays them, and nothing
+//! prints.
+#![allow(dead_code)] // until the viewer UI uses the simulator
+
+use brumie_core::geo::LonLat;
+use brumie_core::nav::{Fix, exits_after};
+use brumie_core::routing::{Costing, Graph, GraphId, Route, RouteOptions, RouteType};
+
+/// The time-speed choices of the simulator.
+pub const TIME_SPEEDS: [u32; 5] = [1, 2, 4, 8, 16];
+/// Seconds without fixes in a tunnel.
+pub const TUNNEL_S: u64 = 10;
+
+const M_PER_DEG: f64 = 111_194.93;
+/// Speed of an edge that has none, and the floor for any segment.
+const DEFAULT_SPEED_MPS: f64 = 30.0 / 3.6;
+const MIN_SPEED_MPS: f64 = 0.1;
+/// `follow` projects on this much of the new path's start.
+const FOLLOW_WINDOW_M: f64 = 300.0;
+/// A side exit lies at least this far ahead.
+const SIDE_EXIT_MIN_M: f64 = 50.0;
+/// Edges followed at most by `off_road`.
+const OFF_ROAD_MAX_EDGES: usize = 10_000;
+const JUMP_ONE_IN: f64 = 15.0;
+const JUMP_M: f64 = 50.0;
+
+/// GPS quality; `G` cycles in this order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpsQuality {
+    Clean,
+    Normal,
+    Poor,
+    Tunnel,
+}
+
+/// A polyline with a speed (m/s) per segment.
+#[derive(Clone)]
+pub struct SimPath {
+    points: Vec<LonLat>,
+    speeds: Vec<f64>,
+    lens: Vec<f64>,
+}
+
+/// Metres east and north from `a` to `b`.
+fn delta_m(a: LonLat, b: LonLat) -> (f64, f64) {
+    let k = ((a.lat + b.lat) / 2.0).to_radians().cos();
+    ((b.lon - a.lon) * k * M_PER_DEG, (b.lat - a.lat) * M_PER_DEG)
+}
+
+/// `p` moved by metres east and north.
+fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
+    LonLat {
+        lon: p.lon + east_m / (M_PER_DEG * p.lat.to_radians().cos()),
+        lat: p.lat + north_m / M_PER_DEG,
+    }
+}
+
+/// Degrees clockwise from north, in [0, 360).
+fn bearing(a: LonLat, b: LonLat) -> f64 {
+    let (e, n) = delta_m(a, b);
+    e.atan2(n).to_degrees().rem_euclid(360.0)
+}
+
+/// Absolute angle between two bearings, in [0, 180].
+fn angle_between(a: f64, b: f64) -> f64 {
+    ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs()
+}
+
+fn speed_of(g: &mut Graph, e: GraphId) -> f64 {
+    match g.edge(e) {
+        Some(r) if r.speed_kmh > 0 => f64::from(r.speed_kmh) / 3.6,
+        _ => DEFAULT_SPEED_MPS,
+    }
+}
+
+fn allow_all() -> Costing {
+    Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL)
+}
+
+impl SimPath {
+    /// A path of `points` with one speed per segment (`points.len() - 1`;
+    /// missing speeds use the last one given, or 30 km/h).
+    pub fn from_points(points: Vec<LonLat>, mut speeds: Vec<f64>) -> SimPath {
+        let n = points.len().saturating_sub(1);
+        let fill = speeds.last().copied().unwrap_or(DEFAULT_SPEED_MPS);
+        speeds.resize(n, fill);
+        let lens = points
+            .windows(2)
+            .map(|w| {
+                let (e, n) = delta_m(w[0], w[1]);
+                e.hypot(n)
+            })
+            .collect();
+        SimPath {
+            points,
+            speeds,
+            lens,
+        }
+    }
+
+    /// The route's shape, point for point, at each edge's speed.
+    pub fn along_route(g: &mut Graph, route: &Route) -> SimPath {
+        let edge_speeds: Vec<f64> = route.edges.iter().map(|&e| speed_of(g, e)).collect();
+        let speeds = (0..route.shape.len().saturating_sub(1))
+            .map(|i| {
+                let k = route
+                    .edge_shape_index
+                    .partition_point(|&s| s as usize <= i)
+                    .saturating_sub(1);
+                edge_speeds.get(k).copied().unwrap_or(DEFAULT_SPEED_MPS)
+            })
+            .collect();
+        SimPath::from_points(route.shape.clone(), speeds)
+    }
+
+    /// `from_edge`, then at each node the allowed outgoing edge nearest to
+    /// straight on (never the U-turn), until `max_m` or a dead end.
+    pub fn off_road(g: &mut Graph, from_edge: GraphId, max_m: f64) -> SimPath {
+        let car = allow_all();
+        let mut points: Vec<LonLat> = Vec::new();
+        let mut speeds: Vec<f64> = Vec::new();
+        let mut total = 0.0;
+        let mut edge = from_edge;
+        for _ in 0..OFF_ROAD_MAX_EDGES {
+            let (Some(rec), Some(info)) = (g.edge(edge), g.edge_info(edge)) else {
+                break;
+            };
+            let shape: Vec<LonLat> = info.shape().collect();
+            if shape.len() < 2 {
+                break;
+            }
+            let speed = speed_of(g, edge);
+            let skip = usize::from(!points.is_empty());
+            for w in shape.windows(2) {
+                let (e, n) = delta_m(w[0], w[1]);
+                total += e.hypot(n);
+            }
+            speeds.extend(std::iter::repeat_n(speed, shape.len() - 1));
+            points.extend(shape[skip..].iter().copied());
+            if total >= max_m {
+                break;
+            }
+            let heading = bearing(shape[shape.len() - 2], shape[shape.len() - 1]);
+            let uturn = rec.opposing.map(usize::from);
+            let mut best: Option<(f64, GraphId)> = None;
+            for (i, o, _) in exits_after(g, &rec, &car) {
+                if Some(i) == uturn {
+                    continue;
+                }
+                let Some(first) = g.edge_info(o).and_then(|inf| {
+                    let mut it = inf.shape();
+                    Some(bearing(it.next()?, it.next()?))
+                }) else {
+                    continue;
+                };
+                let a = angle_between(first, heading);
+                if best.is_none_or(|(b, _)| a < b) {
+                    best = Some((a, o));
+                }
+            }
+            match best {
+                Some((_, o)) => edge = o,
+                None => break,
+            }
+        }
+        SimPath::from_points(points, speeds)
+    }
+}
+
+/// The next node at least 50 m past `after_shape_index` with no maneuver and
+/// an allowed outgoing edge off the route (not the U-turn): its shape index
+/// and that edge.
+pub fn side_exit(g: &mut Graph, route: &Route, after_shape_index: u32) -> Option<(u32, GraphId)> {
+    let car = allow_all();
+    let from = *route.shape.get(after_shape_index as usize)?;
+    for k in 1..route.edges.len() {
+        let idx = *route.edge_shape_index.get(k)?;
+        if idx <= after_shape_index {
+            continue;
+        }
+        let (e, n) = delta_m(from, *route.shape.get(idx as usize)?);
+        let ahead = (after_shape_index as usize..idx as usize)
+            .filter_map(|i| Some(delta_m(route.shape[i], *route.shape.get(i + 1)?)))
+            .map(|(e, n)| e.hypot(n))
+            .sum::<f64>()
+            .max(e.hypot(n));
+        if ahead < SIDE_EXIT_MIN_M || route.maneuvers.iter().any(|m| m.shape_index == idx) {
+            continue;
+        }
+        let (inc, taken) = (route.edges[k - 1], route.edges[k]);
+        let Some(rec) = g.edge(inc) else {
+            continue;
+        };
+        let uturn = rec.opposing.map(usize::from);
+        let exit = exits_after(g, &rec, &car)
+            .into_iter()
+            .find(|&(i, o, _)| o != taken && Some(i) != uturn);
+        if let Some((_, o, _)) = exit {
+            return Some((idx, o));
+        }
+    }
+    None
+}
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Standard normal by Box-Muller.
+    fn gauss(&mut self) -> f64 {
+        let u1 = 1.0 - self.unit();
+        let u2 = self.unit();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+}
+
+/// Noise parameters of a quality: position sigma, accuracy, speed sigma,
+/// bearing sigma, jumps.
+fn noise(q: GpsQuality) -> (f64, f32, f64, f64, bool) {
+    match q {
+        GpsQuality::Clean | GpsQuality::Tunnel => (0.0, 3.0, 0.0, 3.0, false),
+        GpsQuality::Normal => (5.0, 5.0, 0.3, 3.0, false),
+        GpsQuality::Poor => (15.0, 15.0, 0.3, 10.0, true),
+    }
+}
+
+/// A car driving a [`SimPath`], one fix per simulated second.
+pub struct SimDrive {
+    path: SimPath,
+    /// Current segment and metres into it; `seg >= speeds.len()` means done.
+    seg: usize,
+    off: f64,
+    /// Simulated seconds since the start.
+    time_s: f64,
+    rng: Rng,
+    quality: GpsQuality,
+    /// The quality to return to when a tunnel ends, and when it ends.
+    before_tunnel: GpsQuality,
+    tunnel_end_s: f64,
+    turn: Option<(usize, SimPath)>,
+}
+
+impl SimDrive {
+    pub fn new(path: SimPath, seed: u64) -> Self {
+        SimDrive {
+            path,
+            seg: 0,
+            off: 0.0,
+            time_s: 0.0,
+            rng: Rng(seed),
+            quality: GpsQuality::Normal,
+            before_tunnel: GpsQuality::Normal,
+            tunnel_end_s: 0.0,
+            turn: None,
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.seg >= self.path.speeds.len()
+    }
+
+    pub fn quality(&self) -> GpsQuality {
+        self.quality
+    }
+
+    /// `Tunnel` starts a [`TUNNEL_S`]-second gap and then returns to the
+    /// quality before it (setting it again inside a tunnel changes nothing).
+    pub fn set_quality(&mut self, q: GpsQuality) {
+        if q == GpsQuality::Tunnel {
+            if self.quality != GpsQuality::Tunnel {
+                self.before_tunnel = self.quality;
+                self.tunnel_end_s = self.time_s + TUNNEL_S as f64;
+                self.quality = q;
+            }
+        } else {
+            self.quality = q;
+        }
+    }
+
+    /// On reaching point `at_point` of the current path, continue on `off`
+    /// (which starts at that point).
+    pub fn plan_turn(&mut self, at_point: u32, off: SimPath) {
+        self.turn = Some((at_point as usize, off));
+    }
+
+    /// Continues on `path` from the true position's projection on its first
+    /// 300 m.
+    pub fn follow(&mut self, path: SimPath) {
+        let here = self.position();
+        let (mut best, mut seg, mut off) = (f64::INFINITY, 0, 0.0);
+        let mut start = 0.0;
+        for (i, w) in path.points.windows(2).enumerate() {
+            if i > 0 && start > FOLLOW_WINDOW_M {
+                break;
+            }
+            let (ex, ny) = delta_m(w[0], w[1]);
+            let (px, py) = delta_m(w[0], here);
+            let len2 = ex * ex + ny * ny;
+            let t = if len2 > 0.0 {
+                ((px * ex + py * ny) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (px - t * ex).hypot(py - t * ny);
+            if d < best {
+                (best, seg, off) = (d, i, t * len2.sqrt());
+            }
+            start += path.lens[i];
+        }
+        self.path = path;
+        self.seg = seg;
+        self.off = off;
+        self.turn = None;
+    }
+
+    /// Moves the car by `dt_sim_s` simulated seconds. Gives at most one fix:
+    /// the latest whole simulated second crossed (none inside a tunnel).
+    pub fn advance(&mut self, dt_sim_s: f64) -> Option<Fix> {
+        let dt = dt_sim_s.max(0.0);
+        let target = self.time_s + dt;
+        let whole = target.floor();
+        let snap = if whole > self.time_s.floor() {
+            self.step(whole - self.time_s);
+            let s = (self.position(), self.speed(), self.heading());
+            self.step(target - self.time_s);
+            Some((whole, s))
+        } else {
+            self.step(dt);
+            None
+        };
+        if self.quality == GpsQuality::Tunnel && self.time_s >= self.tunnel_end_s {
+            self.quality = self.before_tunnel;
+        }
+        let (second, (pos, speed, heading)) = snap?;
+        if self.quality == GpsQuality::Tunnel && second < self.tunnel_end_s {
+            return None;
+        }
+        Some(self.fix(second, pos, speed, heading))
+    }
+
+    fn speed(&self) -> f64 {
+        if self.finished() {
+            0.0
+        } else {
+            self.path.speeds[self.seg].max(MIN_SPEED_MPS)
+        }
+    }
+
+    fn heading(&self) -> f64 {
+        let n = self.path.points.len();
+        let i = self.seg.min(n.saturating_sub(2));
+        match (self.path.points.get(i), self.path.points.get(i + 1)) {
+            (Some(&a), Some(&b)) => bearing(a, b),
+            _ => 0.0,
+        }
+    }
+
+    fn position(&self) -> LonLat {
+        let pts = &self.path.points;
+        let Some(&first) = pts.first() else {
+            return LonLat { lon: 0.0, lat: 0.0 };
+        };
+        if self.finished() {
+            return pts.last().copied().unwrap_or(first);
+        }
+        let (a, b) = (pts[self.seg], pts[self.seg + 1]);
+        let len = self.path.lens[self.seg];
+        let t = if len > 0.0 {
+            (self.off / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        LonLat {
+            lon: a.lon + (b.lon - a.lon) * t,
+            lat: a.lat + (b.lat - a.lat) * t,
+        }
+    }
+
+    /// Drives for `dt` seconds along the path, taking a planned turn on the
+    /// way.
+    fn step(&mut self, mut dt: f64) {
+        while dt > 0.0 {
+            if self.finished() {
+                self.time_s += dt;
+                return;
+            }
+            let speed = self.speed();
+            let left = self.path.lens[self.seg] - self.off;
+            let need = left / speed;
+            if need > dt {
+                self.off += speed * dt;
+                self.time_s += dt;
+                return;
+            }
+            self.time_s += need;
+            dt -= need;
+            self.seg += 1;
+            self.off = 0.0;
+            if self.turn.as_ref().is_some_and(|(p, _)| *p == self.seg)
+                && let Some((_, off)) = self.turn.take()
+            {
+                self.path = off;
+                self.seg = 0;
+            }
+        }
+    }
+
+    /// The noisy fix for the true state at whole second `second`.
+    fn fix(&mut self, second: f64, pos: LonLat, speed: f64, heading: f64) -> Fix {
+        let (sigma, accuracy, speed_sigma, bearing_sigma, jumps) = noise(self.quality);
+        let (ge, gn) = (self.rng.gauss(), self.rng.gauss());
+        let (mut e, mut n) = (ge * sigma, gn * sigma);
+        let jump = self.rng.unit() < 1.0 / JUMP_ONE_IN;
+        let angle = self.rng.unit() * std::f64::consts::TAU;
+        if jumps && jump {
+            e += JUMP_M * angle.sin();
+            n += JUMP_M * angle.cos();
+        }
+        let (gs, gb) = (self.rng.gauss(), self.rng.gauss());
+        let finished = self.finished();
+        Fix {
+            pos: shift(pos, e, n),
+            speed_mps: if finished {
+                0.0
+            } else {
+                (speed + gs * speed_sigma).max(0.0) as f32
+            },
+            bearing_deg: (heading + gb * bearing_sigma).rem_euclid(360.0) as f32,
+            accuracy_m: accuracy,
+            time_ms: (second * 1000.0).round() as u64,
+        }
+    }
+}
+
+// ---- tests ----
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brumie_core::routing::testgraph::{TestGraph, offset};
+    use brumie_core::routing::{ManeuverKind, RouteRequest, RoutingSection, SearchScratch, route};
+
+    fn origin() -> LonLat {
+        LonLat {
+            lon: 2.1,
+            lat: 48.1,
+        }
+    }
+
+    fn at(east_m: f64, north_m: f64) -> LonLat {
+        offset(origin(), east_m, north_m)
+    }
+
+    /// A straight eastward path of `len_m` split in 100 m segments, all at
+    /// `speed`.
+    fn straight(len_m: f64, speed: f64) -> SimPath {
+        let n = (len_m / 100.0) as usize;
+        let points = (0..=n).map(|i| at(i as f64 * 100.0, 0.0)).collect();
+        SimPath::from_points(points, vec![speed; n])
+    }
+
+    /// Metres between two points (small distances).
+    fn dist(a: LonLat, b: LonLat) -> f64 {
+        let k = a.lat.to_radians().cos();
+        ((a.lon - b.lon) * k).hypot(a.lat - b.lat) * 111_194.93
+    }
+
+    /// Eastward metres of `p` from the test origin.
+    fn east(p: LonLat) -> f64 {
+        (p.lon - origin().lon) * origin().lat.to_radians().cos() * 111_194.93
+    }
+
+    fn north(p: LonLat) -> f64 {
+        (p.lat - origin().lat) * 111_194.93
+    }
+
+    /// Fixes of `n` one-second advances.
+    fn fixes(d: &mut SimDrive, n: usize) -> Vec<Fix> {
+        (0..n).filter_map(|_| d.advance(1.0)).collect()
+    }
+
+    #[test]
+    fn one_fix_per_simulated_second() {
+        let mut d = SimDrive::new(straight(5000.0, 10.0), 1);
+        let n = (0..8).filter(|_| d.advance(0.25).is_some()).count();
+        assert_eq!(n, 2);
+        let f = d.advance(3.0);
+        assert!(f.is_some(), "a 3 s step gives a fix");
+        let mut last = 0;
+        let mut d = SimDrive::new(straight(5000.0, 10.0), 1);
+        for _ in 0..40 {
+            if let Some(f) = d.advance(0.7) {
+                assert!(f.time_ms > last, "time goes forward");
+                last = f.time_ms;
+            }
+        }
+        assert!(last > 0);
+    }
+
+    #[test]
+    fn drives_at_road_speed() {
+        let points = vec![at(0.0, 0.0), at(50.0, 0.0), at(5000.0, 0.0)];
+        let mut d = SimDrive::new(SimPath::from_points(points, vec![10.0, 20.0]), 1);
+        d.set_quality(GpsQuality::Clean);
+        let f = fixes(&mut d, 10).pop().expect("fixes");
+        // 5 s at 10 m/s, then 5 s at 20 m/s.
+        let travelled = east(f.pos);
+        assert!((travelled - 150.0).abs() < 1.0, "travelled {travelled}");
+        let mut d = SimDrive::new(straight(5000.0, 10.0), 1);
+        d.set_quality(GpsQuality::Clean);
+        let f = fixes(&mut d, 10).pop().expect("fixes");
+        assert!((east(f.pos) - 100.0).abs() < 1.0);
+        assert!((f.speed_mps - 10.0).abs() < 1e-4);
+        assert!(
+            (f.bearing_deg - 90.0).abs() < 15.0,
+            "bearing {}",
+            f.bearing_deg
+        );
+    }
+
+    #[test]
+    fn clean_fixes_lie_on_path() {
+        let mut d = SimDrive::new(straight(5000.0, 13.0), 7);
+        d.set_quality(GpsQuality::Clean);
+        for f in fixes(&mut d, 100) {
+            assert!(north(f.pos).abs() < 0.01, "off the path");
+            assert!((f.accuracy_m - 3.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn noise_is_deterministic() {
+        let run = |seed| {
+            let mut d = SimDrive::new(straight(5000.0, 10.0), seed);
+            d.set_quality(GpsQuality::Poor);
+            fixes(&mut d, 50)
+        };
+        let (a, b, c) = (run(3), run(3), run(4));
+        assert!(a == b, "same seed, different fixes");
+        assert!(a != c, "different seeds, same fixes");
+    }
+
+    #[test]
+    fn normal_noise_spread() {
+        let mut d = SimDrive::new(straight(50_000.0, 10.0), 11);
+        d.set_quality(GpsQuality::Normal);
+        let mut d2 = SimDrive::new(straight(50_000.0, 10.0), 11);
+        d2.set_quality(GpsQuality::Clean);
+        let mut d3 = SimDrive::new(straight(50_000.0, 10.0), 11);
+        d3.set_quality(GpsQuality::Normal);
+        let mut err = 0.0;
+        let mut m = 0;
+        for _ in 0..1000 {
+            let (t, f) = (d2.advance(1.0), d3.advance(1.0));
+            err += dist(t.expect("fix").pos, f.expect("fix").pos);
+            m += 1;
+        }
+        let mean = err / f64::from(m);
+        assert!((3.0..8.0).contains(&mean), "mean error {mean}");
+    }
+
+    #[test]
+    fn poor_has_jumps() {
+        let mut d = SimDrive::new(straight(50_000.0, 10.0), 5);
+        d.set_quality(GpsQuality::Poor);
+        let mut t = SimDrive::new(straight(50_000.0, 10.0), 5);
+        t.set_quality(GpsQuality::Clean);
+        let mut worst: f64 = 0.0;
+        for _ in 0..300 {
+            let (a, b) = (d.advance(1.0).expect("fix"), t.advance(1.0).expect("fix"));
+            worst = worst.max(dist(a.pos, b.pos));
+        }
+        assert!(worst >= 40.0, "largest error {worst}");
+    }
+
+    #[test]
+    fn tunnel_gives_no_fix_for_10_s_then_resumes() {
+        let mut d = SimDrive::new(straight(50_000.0, 25.0), 2);
+        d.set_quality(GpsQuality::Clean);
+        let before = fixes(&mut d, 5).pop().expect("fix");
+        d.set_quality(GpsQuality::Tunnel);
+        assert!(d.quality() == GpsQuality::Tunnel);
+        let mut gap = 0;
+        let after = loop {
+            if let Some(f) = d.advance(1.0) {
+                break f;
+            }
+            gap += 1;
+            assert!(gap < 20, "the tunnel never ends");
+        };
+        assert_eq!(gap, TUNNEL_S as usize - 1, "silent seconds");
+        assert_eq!(after.time_ms - before.time_ms, TUNNEL_S * 1000);
+        let jump = east(after.pos) - east(before.pos);
+        assert!((jump - 250.0).abs() < 1.0, "jump {jump}");
+        assert!(d.quality() == GpsQuality::Clean, "quality is back");
+    }
+
+    /// West to a junction J at the origin; straight on east (dead end 600 m
+    /// on) or a turn north.
+    fn t_junction() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let w = t.node_at(at(-500.0, 0.0));
+        let j = t.node_at(at(0.0, 0.0));
+        let e = t.node_at(at(600.0, 0.0));
+        let n = t.node_at(at(0.0, 500.0));
+        t.way(w, j);
+        t.way(j, e);
+        t.way(j, n);
+        t.build()
+    }
+
+    fn run(bytes: &[u8], from: LonLat, to: LonLat) -> Route {
+        let sec = RoutingSection::open(bytes).unwrap();
+        let req = RouteRequest {
+            origin: from,
+            destination: to,
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        route(&sec, &req, &mut SearchScratch::new()).expect("a route")
+    }
+
+    #[test]
+    fn off_road_goes_straight_on() {
+        let bytes = t_junction();
+        let r = run(&bytes, at(-400.0, 3.0), at(0.0, 400.0));
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let p = SimPath::off_road(&mut g, r.edges[0], 5000.0);
+        let end = *p.points.last().expect("points");
+        assert!((east(end) - 600.0).abs() < 2.0, "ends east of the junction");
+        assert!(north(end).abs() < 2.0, "never turns north");
+        assert!(p.points.len() >= 3);
+        // A short limit stops early.
+        let short = SimPath::off_road(&mut g, r.edges[0], 100.0);
+        assert!(short.points.len() <= p.points.len());
+        assert!(east(*short.points.last().unwrap()) <= 1.0);
+        // Speeds come from the edges (30 km/h test default).
+        assert!((p.speeds[0] - 30.0 / 3.6).abs() < 0.01);
+        assert_eq!(p.speeds.len(), p.points.len() - 1);
+    }
+
+    #[test]
+    fn planned_turn_takes_off_path() {
+        let main = straight(5000.0, 10.0);
+        let off = SimPath::from_points(
+            vec![at(300.0, 0.0), at(300.0, 100.0), at(300.0, 5000.0)],
+            vec![10.0, 10.0],
+        );
+        let mut d = SimDrive::new(main, 1);
+        d.set_quality(GpsQuality::Clean);
+        d.plan_turn(3, off);
+        let mut f = None;
+        for _ in 0..40 {
+            f = d.advance(1.0).or(f);
+        }
+        let f = f.expect("fix");
+        assert!((east(f.pos) - 300.0).abs() < 0.1, "left the main road");
+        assert!(north(f.pos) > 50.0, "on the off path");
+        assert!(
+            f.bearing_deg < 15.0 || f.bearing_deg > 345.0,
+            "bearing {}",
+            f.bearing_deg
+        );
+    }
+
+    #[test]
+    fn follow_continues_from_true_position() {
+        let mut d = SimDrive::new(straight(5000.0, 10.0), 1);
+        d.set_quality(GpsQuality::Clean);
+        fixes(&mut d, 20);
+        // A new path whose line runs 30 m north, the same direction.
+        let new = SimPath::from_points(vec![at(0.0, 30.0), at(5000.0, 30.0)], vec![10.0]);
+        d.follow(new);
+        let f = d.advance(1.0).expect("fix");
+        assert!((east(f.pos) - 210.0).abs() < 1.0, "east {}", east(f.pos));
+        assert!((north(f.pos) - 30.0).abs() < 0.1, "snapped to the new path");
+        assert!(!d.finished());
+    }
+
+    #[test]
+    fn stops_at_the_end() {
+        let mut d = SimDrive::new(straight(100.0, 10.0), 1);
+        d.set_quality(GpsQuality::Clean);
+        fixes(&mut d, 20);
+        assert!(d.finished());
+        let f = d.advance(1.0).expect("fixes do not stop");
+        assert!((east(f.pos) - 100.0).abs() < 0.01);
+        assert!(f.speed_mps == 0.0);
+    }
+
+    #[test]
+    fn side_exit_skips_maneuver_nodes() {
+        // West to east, a side road north at A (no maneuver), then a left
+        // turn at B (a maneuver), destination up the north road.
+        let mut t = TestGraph::new();
+        let w = t.node_at(at(-600.0, 0.0));
+        let a = t.node_at(at(-300.0, 0.0));
+        let b = t.node_at(at(300.0, 0.0));
+        let n = t.node_at(at(300.0, 500.0));
+        let sa = t.node_at(at(-300.0, 300.0));
+        t.way(w, a);
+        t.way(a, b);
+        t.way(b, n);
+        t.way(a, sa);
+        let be = t.node_at(at(600.0, 0.0));
+        t.way(b, be);
+        let bytes = t.build();
+        let r = run(&bytes, at(-550.0, 2.0), at(300.0, 450.0));
+        let kinds: Vec<_> = r.maneuvers.iter().map(|m| m.kind).collect();
+        assert!(kinds.contains(&ManeuverKind::Left), "{kinds:?}");
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let (idx, edge) = side_exit(&mut g, &r, 0).expect("a side exit at A");
+        let p = r.shape[idx as usize];
+        assert!((east(p) + 300.0).abs() < 2.0, "at A, not at B");
+        assert!(!r.edges.contains(&edge), "not a route edge");
+        assert!(
+            r.maneuvers.iter().all(|m| m.shape_index != idx),
+            "no maneuver there"
+        );
+        // From A on, the only node ahead is B, which has a maneuver.
+        assert!(side_exit(&mut g, &r, idx).is_none());
+    }
+
+    #[test]
+    fn along_route_keeps_shape_points() {
+        let bytes = t_junction();
+        let r = run(&bytes, at(-400.0, 3.0), at(0.0, 400.0));
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut g = Graph::new(&sec);
+        let p = SimPath::along_route(&mut g, &r);
+        assert_eq!(p.points.len(), r.shape.len());
+        assert_eq!(p.speeds.len(), r.shape.len() - 1);
+        assert!(p.speeds.iter().all(|&s| (s - 30.0 / 3.6).abs() < 0.01));
+    }
+}

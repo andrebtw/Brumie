@@ -78,7 +78,7 @@ pub fn wrong_exits(g: &mut Graph, route: &Route, maneuver: u32) -> Vec<GraphId> 
 
 /// The outgoing edges of `rec`'s end node that `car` allows and `rec`'s
 /// restriction bits do not forbid: (outgoing edge index, edge, record).
-fn exits_after(g: &mut Graph, rec: &EdgeRec, car: &Costing) -> Vec<(usize, GraphId, EdgeRec)> {
+pub fn exits_after(g: &mut Graph, rec: &EdgeRec, car: &Costing) -> Vec<(usize, GraphId, EdgeRec)> {
     let outs = g.outgoing(rec.end);
     let mut allowed = Vec::with_capacity(outs.len());
     for (i, o) in outs.into_iter().enumerate() {
