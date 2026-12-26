@@ -11,7 +11,11 @@
 //! 5 km ahead; an unknown speed counts as 30 m/s) is searched. The first fix
 //! searches the first 5 km of the route. Within it, the match is the nearest point, a
 //! segment pointing more than 90 degrees away from a known heading (speed at
-//! least [`HEADING_MIN_SPEED_MPS`]) counting 30 m farther.
+//! least [`HEADING_MIN_SPEED_MPS`]) counting 30 m farther. When the heading
+//! is known and that match's segment still points more than 90 degrees away
+//! from it, the fix is matched again from the last match on (no reach
+//! behind): a car turned round, or on the other carriageway, never drags the
+//! match backwards; its distance grows until it is away (below).
 //!
 //! A fix is **held** (state unchanged) when its position is not finite or
 //! out of range, its accuracy is not finite, its accuracy is negative or over [`HOLD_ACCURACY_M`], or its time
@@ -71,15 +75,16 @@
 //! accuracy)` anywhere along it, heading within [`OFF_ROUTE_HEADING_DEG`]
 //! when known), matched where that fix is. Otherwise the toggle queues a
 //! reroute from the last fix that a fix on the route does not cancel. When
-//! that reroute fails, the toggle reverts: the options are restored, the car
-//! carries on along its route ([`NavStatus::OnRoute`]) and a new
+//! that reroute fails, the toggle reverts: the options go back to the ones
+//! the current route was computed with (after two quick toggles too), the
+//! car carries on along its route ([`NavStatus::OnRoute`]) and a new
 //! `TollAlternative` is queued.
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::geo::LonLat;
 use crate::routing::{GraphId, Route, RouteError, RouteOptions, RouteType};
-use line::Projection;
+use line::{Projection, WRONG_WAY_DEG};
 
 mod jobs;
 mod junction;
@@ -228,6 +233,9 @@ pub struct NavState {
 pub struct NavSession {
     route: Route,
     trip: Trip,
+    /// The options `route` was computed with: a toggle that fails reverts
+    /// to them.
+    route_options: RouteOptions,
     line: RouteLine,
     generation: u32,
     state: NavState,
@@ -283,6 +291,7 @@ impl NavSession {
         let line = RouteLine::new(&route.shape);
         let mut s = Self {
             route,
+            route_options: trip.options,
             trip,
             line,
             generation: 0,
@@ -336,15 +345,28 @@ impl NavSession {
             heading,
             accuracy_m: f64::from(fix.accuracy_m),
         });
-        let (from_m, to_m) = match self.state.matched {
-            None => (0.0, WINDOW_MAX_AHEAD_M),
+        let p = match self.state.matched {
+            None => self.line.project(fix.pos, 0.0, WINDOW_MAX_AHEAD_M, heading),
             Some(m) => {
                 let dt_s = fix.time_ms.saturating_sub(self.last_match_ms) as f64 / 1000.0;
                 let ahead = (WINDOW_AHEAD_M + 2.0 * speed * dt_s).min(WINDOW_MAX_AHEAD_M);
-                (m.along_m - WINDOW_BACK_M, m.along_m + ahead)
+                let to_m = m.along_m + ahead;
+                let p = self
+                    .line
+                    .project(fix.pos, m.along_m - WINDOW_BACK_M, to_m, heading);
+                // Heading back along the route (turned round, or on the
+                // other carriageway): no reach behind, so the match stays
+                // and the distance grows.
+                let back = heading
+                    .zip(p)
+                    .is_some_and(|(h, q)| line::angle_between(h, q.bearing_deg) > WRONG_WAY_DEG);
+                if back {
+                    self.line.project(fix.pos, m.along_m, to_m, heading)
+                } else {
+                    p
+                }
             }
         };
-        let p = self.line.project(fix.pos, from_m, to_m, heading);
         if let Some(h) = heading {
             let route_m = p.map_or(f64::INFINITY, |p| p.distance_m);
             if self.switch_to_ready(fix, h, route_m) {
@@ -407,8 +429,8 @@ impl NavSession {
     /// route's start, [`NavStatus::OnRoute`]). `Err` sets
     /// [`NavStatus::OffRoute`]; a later away fix retries (see the module
     /// docs). The `Err` of a reroute asked by [`Self::toggle_tolls`] reverts
-    /// the toggle instead: options restored, [`NavStatus::OnRoute`] on the
-    /// same route, a new `TollAlternative` queued. A result for another generation or another job, or with no
+    /// the toggle instead: the options the route was computed with restored,
+    /// [`NavStatus::OnRoute`] on the same route, a new `TollAlternative` queued. A result for another generation or another job, or with no
     /// reroute outstanding (none queued, already answered, or cancelled by
     /// a fix back on the route), changes nothing. Returns whether the route
     /// was replaced.
@@ -429,9 +451,10 @@ impl NavSession {
                 true
             }
             Err(_) if forced => {
-                // The toggle reverts: the car still follows this route.
-                let options = &mut self.trip.options;
-                options.tolls_allowed = !options.tolls_allowed;
+                // The toggle reverts: the car still follows this route,
+                // with the options it was computed with (a double toggle
+                // must not flip them).
+                self.trip.options = self.route_options;
                 self.state.status = NavStatus::OnRoute;
                 self.retry_at_ms = None;
                 self.queue_toll_alternative();
@@ -642,6 +665,10 @@ impl NavSession {
     fn switch_to(&mut self, route: Route, line: RouteLine) {
         self.line = line;
         self.route = route;
+        // Every route switched to was asked with the trip's options as they
+        // stand: a toggle replaces any outstanding reroute, and drops the
+        // ready routes and the alternative of the old options.
+        self.route_options = self.trip.options;
         self.generation = self.generation.wrapping_add(1);
         self.state.status = NavStatus::OnRoute;
         self.state.matched = None;
@@ -2202,5 +2229,154 @@ mod tests {
         let st = drive(&mut s, &[400.0], 14.0);
         assert_eq!(st.status, NavStatus::OnRoute);
         assert!(take_reroutes(&mut s).is_empty());
+    }
+
+    #[test]
+    fn double_toll_toggle_revert_restores_the_route_options() {
+        let mut s = l_session();
+        take_all(&mut s);
+        drive_300(&mut s, 0.0);
+        let g = s.generation();
+        let route_options = s.options();
+        assert!(route_options.tolls_allowed);
+        // Twice in a row, no alternative: the second reroute replaces the
+        // first, with the options flipped back.
+        assert!(!s.toggle_tolls());
+        assert!(!s.toggle_tolls());
+        let seq = one_reroute(&mut s);
+        assert!(!s.accept_reroute(g, seq, Err(RouteError::NoRoute)));
+        assert_eq!(s.options(), route_options, "the route's own options");
+        assert_eq!(s.state().status, NavStatus::OnRoute);
+        let toll = tolls(&take_all(&mut s));
+        assert_eq!(toll.len(), 1, "a new toll alternative");
+        assert_eq!(toll[0].4.tolls_allowed, !route_options.tolls_allowed);
+    }
+
+    #[test]
+    fn u_turn_goes_off_route() {
+        let mut s = l_session();
+        let st = drive(&mut s, &[0.0, 200.0, 400.0, 600.0], 14.0);
+        assert!((along_of(&st) - 600.0).abs() < 1.0, "{}", along_of(&st));
+        // Turned round at 600 m: back west, 3 m off the line, at 14 m/s.
+        let mut rerouting_at = None;
+        for i in 1..=10 {
+            let along = 600.0 - 14.0 * f64::from(i);
+            let f = fix_on(
+                s.route(),
+                along,
+                3.0,
+                14.0,
+                Some(270.0),
+                600.0 / 14.0 + f64::from(i),
+            );
+            let st = s.update(&f);
+            let got = along_of(&st);
+            assert!(got >= 599.0, "fix {i}: the match went back to {got}");
+            if st.status == NavStatus::Rerouting {
+                rerouting_at = Some(i);
+                break;
+            }
+        }
+        assert!(rerouting_at.is_some(), "never went off route");
+        assert_eq!(take_reroutes(&mut s).len(), 1);
+    }
+
+    #[test]
+    fn opposite_carriageway_goes_off_route() {
+        let mut s = l_session();
+        drive(&mut s, &[0.0, 200.0, 400.0, 600.0], 25.0);
+        // On the other carriageway, 20 m to the left, heading back west.
+        let mut rerouting_at = None;
+        for i in 1..=10 {
+            let along = 600.0 - 25.0 * f64::from(i);
+            let t = 600.0 / 25.0 + f64::from(i);
+            let f = fix_on(s.route(), along, -20.0, 25.0, Some(270.0), t);
+            let st = s.update(&f);
+            assert!(along_of(&st) >= 599.0, "fix {i}: {}", along_of(&st));
+            if st.status == NavStatus::Rerouting {
+                rerouting_at = Some(i);
+                break;
+            }
+        }
+        assert!(rerouting_at.is_some(), "never went off route");
+    }
+
+    /// Asserts that `f` does not switch `s` to its ready route.
+    fn no_switch(s: &mut NavSession, f: &Fix, what: &str) {
+        let g = s.generation();
+        let st = s.update(f);
+        assert_eq!(st.generation, g, "{what}: switched");
+        assert_eq!(st.ready_routes, 1, "{what}");
+    }
+
+    #[test]
+    fn ready_route_needs_10_m_along() {
+        // A ready route that does not start on the route (so only the
+        // along rule holds the switch): west along the block's south road
+        // from 200 m short of its corner, about 300 m from the route.
+        let (bytes, r) = block();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(1300.0, -603.0),
+            destination: block_dest(),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        let ready = route(&sec, &req, &mut SearchScratch::new()).expect("a route");
+        let exit = ready.edges[0];
+        let mut s = NavSession::new(r, trip(block_dest()));
+        drive(&mut s, &[0.0, 300.0, 600.0, 900.0], 12.0);
+        assert!(s.accept_ready(s.generation(), 1, exit, Ok(ready.clone())));
+        let t = 900.0 / 12.0;
+        let f = fix_on(&ready, 8.0, 1.0, 12.0, None, t + 1.0);
+        no_switch(&mut s, &f, "8 m along");
+        let f = fix_on(&ready, 20.0, 1.0, 12.0, None, t + 2.0);
+        let st = s.update(&f);
+        assert_eq!(st.generation, 1, "20 m along switches");
+    }
+
+    #[test]
+    fn ready_route_needs_to_be_near() {
+        let (mut s, _, t) = block_ready();
+        // 30 m off the east exit, 60 m along it, 67 m from the route.
+        let mut f = on_east_exit(60.0, 12.0, 90.0, t + 160.0 / 12.0);
+        f.pos = at(1060.0, 30.0);
+        no_switch(&mut s, &f, "30 m off");
+        // An accuracy of 35 m widens the window to 35 m.
+        f.accuracy_m = 35.0;
+        f.time_ms += 1000;
+        let st = s.update(&f);
+        assert_eq!(st.generation, 1, "30 m off, accuracy 35 m");
+    }
+
+    #[test]
+    fn ready_route_needs_the_heading() {
+        let (mut s, _, t) = block_ready();
+        // 50 degrees off the east exit's bearing.
+        let f = on_east_exit(30.0, 12.0, 140.0, t + 130.0 / 12.0);
+        no_switch(&mut s, &f, "heading 140");
+        let f = on_east_exit(35.0, 12.0, 130.0, t + 135.0 / 12.0);
+        let st = s.update(&f);
+        assert_eq!(st.generation, 1, "heading 130 switches");
+    }
+
+    #[test]
+    fn ready_route_needs_the_margin() {
+        let (mut s, _, t) = block_ready();
+        let t = t + 112.0 / 12.0;
+        // 12 m along, 3 m off: 9.4 m nearer the ready route than the route.
+        let mut f = on_east_exit(12.0, 12.0, 90.0, t);
+        f.pos = at(1012.0, 3.0);
+        no_switch(&mut s, &f, "a 9.4 m margin");
+        // 20 m along, 5 m off: 15.6 m nearer, under half an accuracy of 40 m.
+        let mut f = on_east_exit(20.0, 12.0, 90.0, t + 1.0);
+        f.pos = at(1020.0, 5.0);
+        f.accuracy_m = 40.0;
+        no_switch(&mut s, &f, "a 15.6 m margin, accuracy 40 m");
+        // The same at accuracy 5 m switches.
+        f.accuracy_m = 5.0;
+        f.time_ms += 1000;
+        let st = s.update(&f);
+        assert_eq!(st.generation, 1, "a 15.6 m margin, accuracy 5 m");
     }
 }

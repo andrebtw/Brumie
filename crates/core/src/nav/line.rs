@@ -10,7 +10,7 @@ const M_PER_DEG: f64 = 6_371_008.8 * core::f64::consts::PI / 180.0;
 
 /// A segment pointing more than this away from the heading is driven the
 /// wrong way.
-const WRONG_WAY_DEG: f32 = 90.0;
+pub(crate) const WRONG_WAY_DEG: f32 = 90.0;
 /// Added to the distance of a segment driven the wrong way.
 const WRONG_WAY_PENALTY_M: f64 = 30.0;
 /// A later segment must score better by more than this to win (rounding
