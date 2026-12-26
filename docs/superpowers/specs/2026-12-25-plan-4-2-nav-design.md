@@ -74,6 +74,11 @@ code). Rejected by the owner in favour of two threads.
 - Off route after **3 consecutive fixes** farther than **max(40 m, reported
   accuracy)** from the route **and** heading more than **45°** from the
   route's direction there. Heading is only checked above about 10 km/h.
+- Amendment (owner, 2026-12-26, after Plan 4.2): a fix farther than
+  **150 m** from the route counts as away whatever its heading (closes a
+  missed fork whose branches stay within 45° of each other when no ready
+  route exists). Same 3 consecutive fixes. A wrong-way heading alone does
+  not count as away (option A declined).
 - Never declared while accuracy is worse than **50 m** (tunnel, town
   canyon): hold the last good match.
 - Then an urgent reroute from the current position, same route type and

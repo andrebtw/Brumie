@@ -236,17 +236,15 @@ Not measured yet (Task 10 step 6): urgent reroute times (town, long route),
 how often `w` found a ready route (especially right after a reroute, since
 the toll alternative goes first in the background queue), background
 scratch peak (`scratch_label_capacities`), false off-route events per GPS
-quality. Take them in the viewer before 7.4 relies on the numbers.
+quality. Owner (2026-12-26): measure them now with simulated GPS, then
+on real drives with the phone (4.4).
 
-Open question for the owner: wrong way near the route. The final fix
-(ruling B) stops the match from sliding back when the heading points back
-along the route, so a U-turn or the opposite carriageway now goes off route
-under the owner's rule (distance > max(40 m, accuracy) AND heading > 45°),
-after about 40 m plus 3 fixes (~6 s at 50 km/h). Two rule changes are
-possible: (A) heading > 135° counts as away on its own, about 3 s; (C) a
-distance ceiling, e.g. beyond max(150 m, 3 × threshold) a fix is away
-whatever its heading. C closes a real gap: a missed motorway fork whose
-branches stay within 45° is never off route when no ready route exists.
+Wrong way near the route (owner decision 2026-12-26): ruling B stops the
+match from sliding back when the heading points back along the route, so a
+U-turn or the opposite carriageway goes off route under the distance AND
+heading rule after about 40 m plus 3 fixes (~6 s at 50 km/h). Option C
+chosen: beyond 150 m from the route a fix is away whatever its heading
+(design note amended). Option A (heading alone) declined.
 
 Deferred findings (can wait):
 - ffi: no back-off on repeated fatal GPU errors; `recover_device` and a real
@@ -269,8 +267,8 @@ Deferred findings (can wait):
 - viewer: redraw keeps running when the simulated car stops before
   Arrived; a surface Timeout/Occluded stops the drive loop until input;
   right-click/search still compute route choices during a drive.
-- Plan deviation still to confirm by the owner: the ffi wrapper of the
-  routing workers and `NavDriver` moves to Plan 4.4.
+- Plan deviation confirmed by the owner (2026-12-26): the ffi wrapper of
+  the routing workers and `NavDriver` is built in Plan 4.4.
 
 Rulings made during Plan 4.2 execution (owner may revisit):
 - R4.2-1 Escaping a forbidden origin road costs ×10 on forbidden edges.
