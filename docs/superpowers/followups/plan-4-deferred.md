@@ -234,10 +234,11 @@ S23, pan and zoom fine at 118 fps, p95 8.3 ms, no `BrumieRender` error lines.
 
 ### Measurements (Plan 4.2, simulated GPS)
 
-Measured 2026-12-26 with simulated GPS (owner's request), release build,
-`cargo test -p brumie-viewer --release -- --ignored measure_simulated_drives
---nocapture` (crates/viewer/src/measure.rs; ~27 s). Real-drive numbers come
-from the phone in Plan 4.4.
+Measured 2026-12-26 with simulated GPS (owner's request), after the two-fix
+switch (an instant switch needs two consecutive fixes on the same ready
+route), release build, `cargo test -p brumie-viewer --release -- --ignored
+measure_simulated_drives --nocapture` (crates/viewer/src/measure.rs; ~27 s).
+Real-drive numbers come from the phone in Plan 4.4.
 
 Routes: town 3.7 km (inside Clermont-Ferrand), long 44.3 km (Clermont-Ferrand
 to Le Mont-Dore). Simulated time in 1 s steps; the car waits for a reroute
@@ -250,32 +251,35 @@ computed, so "ready at the junction" reflects a real drive's timing. Each
 |---|---|---|---|---|
 | town | Clean | 439 | 0 | 0 (0) |
 | town | Normal | 440 | 0 | 0 (0) |
-| town | Poor | 459 | 1 | 5 (4) |
+| town | Poor | 439 | 1 | 1 (0) |
 | long | Clean | 2441 | 0 | 0 (0) |
 | long | Normal | 2441 | 0 | 0 (0) |
-| long | Poor | 2753 | 2 | 4 (3) |
+| long | Poor | 2453 | 0 | 1 (1) |
 
 Missed turns (`w`, Normal GPS, 10 per route): a ready route existed at the
 junction 10/10 times on both routes (including right after a reroute);
 instant switch 6/10 on both; the other 4 needed an urgent reroute although a
 ready route existed (the simulated car goes straight on after the wrong exit,
 and leaves the ready route where it turns). Urgent reroute ms min/median/max:
-town 21 / 28 / 30, long 82 / 104 / 107.
+town 21 / 31 / 35, long 74 / 79 / 88.
 
-Turn-offs (`W`, Normal GPS, 5 per route): town 5 urgent, 12 / 15 / 21 ms;
-long 2 urgent (75 / 79 / 79 ms), 2 instant switches, 1 back on the route.
+Turn-offs (`W`, Normal GPS, 5 per route): town 5 urgent, 16 / 21 / 28 ms;
+long 2 urgent (70 / 77 / 77 ms), 2 instant switches, 1 back on the route.
 
 Scratch labels kept after a job, peak: urgent 65 536, background 65 536
 (`SCRATCH_KEEP_LABELS`; `scratch_label_capacities` reports what is kept after
 the shrink, not the peak inside a search).
 
 Finding: with Poor GPS (15 m noise, a 50 m jump one fix in 15) and no wrong
-turn, the session switched instantly to a wrong exit's ready route 4 times
-(town) and 3 times (long). The simulated car then follows the new route, as
-in the viewer, hence the later arrivals (459 s against 440 s, 2753 s against
-2441 s). These are not in the false off-route column: an instant switch
-never passes through Rerouting. A real car would stay on its road and go
-off route from the wrong route, then reroute back.
+turn, the previous run (one-fix switch) switched instantly to a wrong exit's
+ready route 4 times (town) and 3 times (long), arriving at 459 s and 2753 s.
+After the two-fix switch: none on the town drive (its one switch is the
+urgent reroute after its one false off-route) and 1 on the long drive,
+arriving at 439 s and 2453 s (2441 s with Normal GPS). Missed turns still
+switch instantly 6/10 times on both routes, as before. A false instant
+switch is not in the false off-route column: it never passes through
+Rerouting. A real car would stay on its road and go off route from the
+wrong route, then reroute back.
 
 Wrong way near the route (owner decision 2026-12-26): ruling B stops the
 match from sliding back when the heading points back along the route, so a
