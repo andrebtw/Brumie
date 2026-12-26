@@ -38,16 +38,20 @@ says when it starts to matter. Delete an entry when it is fixed.
 
 ## Plan 4 (navigation session)
 
-- **Search scratch keeps its capacity** after a big search (about
-  130–150 MB at `MAX_LABELS`), also on the `SearchLimit` path. Shrink it
-  after big searches. Tier 0 needs a much smaller label cap.
+- **Search scratch capacity outside the routing threads.** The host's
+  routing threads shrink their scratch to `SCRATCH_KEEP_LABELS` after every
+  job (Plan 4.2). A caller of core `route()`, `route_choices()` or
+  `reroute()` with its own scratch still keeps its capacity after a big
+  search (about 130–150 MB at `MAX_LABELS`, also on the `SearchLimit`
+  path) unless it calls `shrink_to` itself. Tier 0 needs a much smaller
+  label cap.
 
 ## Viewer
 
 - `cards()` is rebuilt and its strings formatted on every redraw (about 8
   cards); cache on state change.
-- A corrupt routing section shows "no routing data"; `on_right_click`
-  return value unused; a route under 30 s shows "0 min".
+- A corrupt routing section shows "no routing data"; a route under 30 s
+  shows "0 min".
 - With tolls off, the No tolls search repeats Fastest's (same costing once
   tolls are forbidden); skipping it saves about 1/6 of the first T. Worth
   it when `route_choices` moves off-thread.

@@ -1415,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_on_a_forbidden_road_uses_only_a_road_alongside() {
+    fn origin_on_a_forbidden_road_escapes_it_then_uses_only_the_street() {
         // Ruling R9: the car is on the motorway. A street 200 m away is not
         // where it is, so it never stands in for the origin. Until Plan 4.2
         // No highways failed here (NoRoute, without a search); R9 is now

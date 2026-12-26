@@ -31,8 +31,9 @@
 //!   never takes a forbidden edge. So a forbidden edge is only ever reached
 //!   by an escaping label and one label per edge still suffices. Forbidden
 //!   edges cost [`ESCAPE_COST_FACTOR`] times their cost, so the route leaves
-//!   the forbidden road at its first usable exit rather than following it
-//!   because it is fast. Destinations are only arrived at by allowed moves.
+//!   the forbidden road early, staying on it only when that is much cheaper
+//!   than any way off it, rather than following it because it is fast.
+//!   Destinations are only arrived at by allowed moves.
 //! * **Hierarchy limits.** Level 2 edges are expanded only when their start
 //!   node is within 5 km (straight line) of an origin or destination point
 //!   (measured to the disc holding that end's points, see `Disc`),

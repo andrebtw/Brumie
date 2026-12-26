@@ -120,8 +120,8 @@ impl RouteUi {
         self.pending = None;
     }
 
-    /// Tells the user the open pack has no routing data. Call instead of
-    /// [`on_right_click`](Self::on_right_click) in that case.
+    /// Tells the user the open pack has no routing data (also what
+    /// [`on_right_click`](Self::on_right_click) does without routing).
     pub fn no_routing(&mut self) {
         self.clear();
         self.notice = Some("This pack has no routing data");
