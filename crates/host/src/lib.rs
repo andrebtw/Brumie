@@ -15,6 +15,14 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
+mod nav;
+mod routing;
+
+pub use nav::{NavDriver, RerouteTiming};
+pub use routing::{
+    BACKGROUND_MAX_LABELS, Job, JobResult, RoutingWorkers, SCRATCH_KEEP_LABELS, WorkerOptions,
+};
+
 /// A pack whose signature and section hashes have all been verified.
 /// Owns the memory map; the PMTiles view is re-opened from it per call.
 pub struct LoadedPack {
