@@ -625,9 +625,9 @@ impl MapRenderer {
                 // Prepare missing tiles, at most `max_new_tiles` of them.
                 // `requests` is sorted nearest the camera first (smallest
                 // depth), so the budget goes to the nearest tiles; the rest
-                // wait for later frames. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
-                // are visible and they are the most recently used, so
-                // preparing one never evicts another visible tile.
+                // wait for later frames. Visible tiles are never evicted by
+                // stand-ins: those are only kept alive (touched) while
+                // visible tiles plus stand-ins fit in the cache.
                 let mut budget = max_new_tiles;
                 for req in &requests {
                     let key = CacheKey {
@@ -710,6 +710,7 @@ impl MapRenderer {
         let shown = self.shown_generation(generation, style, &requests, zs);
         let (draw_gen, background) = (shown.generation, shown.background);
         let mut draws: Vec<(CacheKey, u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
+        let mut kept_stand_ins = 0;
         self.staging.clear();
         let extent = f64::from(MESH_EXTENT);
         for (i, req) in requests.iter().enumerate() {
@@ -743,8 +744,13 @@ impl MapRenderer {
                 self.staging.extend_from_slice(bytemuck::bytes_of(&u));
                 self.staging
                     .resize(offset as usize + self.uniform_stride as usize, 0);
-                // A stand-in drawn is a stand-in worth keeping.
-                self.cache.touch(&mesh);
+                // A stand-in drawn is a stand-in worth keeping, unless that
+                // would make it more recent than a visible tile and let an
+                // insert evict one of those.
+                if requests.len() + kept_stand_ins < MAX_CACHED_TILES {
+                    self.cache.touch(&mesh);
+                    kept_stand_ins += 1;
+                }
                 draws.push((mesh, offset));
             }
         }

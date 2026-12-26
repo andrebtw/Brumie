@@ -371,6 +371,11 @@ simulated drive with `d`):
 - Missed turn `w`: puck leaves the route, reroute, follow continues.
   Pending owner check.
 
+Open, fix before `Glide` drives the phone in 4.3b/4.4: the puck snaps (usually
+a few metres) when it rejoins the route from off-route and on a reroute; the
+spec says "blending into each new fix instead of jumping". Found by the final
+whole-branch review, which also left some minors marked "can wait".
+
 Phone (build from Task 8):
 - Rotate with two fingers; tilt up to 60°. Pending owner check.
 - Pinch without accidental rotation. Pending owner check.

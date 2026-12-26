@@ -33,7 +33,7 @@ const MIN_FOLLOW_ZOOM: f64 = 14.5;
 const MAX_FOLLOW_ZOOM: f64 = 17.5;
 
 /// What the follow camera needs each frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct FollowInput {
     pub puck: WorldPoint,
     pub heading_deg: f32,
@@ -48,6 +48,17 @@ pub struct FollowInput {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FollowCamera {
     puck_px: Option<[f64; 2]>,
+}
+
+impl core::fmt::Debug for FollowInput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FollowInput")
+            .field("puck", &format_args!("<hidden>"))
+            .field("heading_deg", &self.heading_deg)
+            .field("speed_mps", &self.speed_mps)
+            .field("distance_to_maneuver_m", &self.distance_to_maneuver_m)
+            .finish()
+    }
 }
 
 /// Target zoom for a speed and the distance to the next maneuver.
@@ -197,6 +208,22 @@ impl FollowCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+
+    #[test]
+    fn follow_input_debug_hides_the_position() {
+        let i = FollowInput {
+            puck: WorldPoint {
+                x: 0.123_456,
+                y: 0.654_321,
+            },
+            heading_deg: 10.0,
+            speed_mps: 5.0,
+            distance_to_maneuver_m: 100.0,
+        };
+        let s = format!("{i:?}");
+        assert!(s.contains("<hidden>") && !s.contains("123456") && !s.contains("654321"));
+    }
 
     const W: u32 = 800;
     const H: u32 = 600;

@@ -3,6 +3,8 @@
 //! meshes of its markers: the car's arrow puck and the destination pin.
 //! Markers sit at a projected ground point and are not foreshortened.
 
+use std::fmt;
+
 use crate::tessellate::{OverlayLine, TileMesh, Vertex};
 use brumie_core::geo::WorldPoint;
 use brumie_core::style::{NAV_BLUE, Rgba};
@@ -15,21 +17,40 @@ use lyon_tessellation::{
 };
 
 /// The car: an arrow at a ground point, turned by its heading.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Puck {
     pub pos: WorldPoint,
     /// Degrees clockwise from north.
     pub heading_deg: f32,
 }
 
+impl fmt::Debug for Puck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Puck")
+            .field("pos", &format_args!("<hidden>"))
+            .field("heading_deg", &self.heading_deg)
+            .finish()
+    }
+}
+
 /// Everything drawn above the map: ground lines (in order, the last on
 /// top), then the pin, then the puck.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MapOverlay {
     pub lines: Vec<OverlayLine>,
     pub puck: Option<Puck>,
     /// The destination.
     pub pin: Option<WorldPoint>,
+}
+
+impl fmt::Debug for MapOverlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MapOverlay")
+            .field("lines", &self.lines)
+            .field("puck", &self.puck)
+            .field("pin", &self.pin.map(|_| format_args!("<hidden>")))
+            .finish()
+    }
 }
 
 const WHITE: Rgba = Rgba([255, 255, 255, 255]);
@@ -178,6 +199,29 @@ pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint) -> TileMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hides_positions() {
+        let p = WorldPoint {
+            x: 0.123_456,
+            y: 0.654_321,
+        };
+        let o = MapOverlay {
+            lines: vec![OverlayLine {
+                points: vec![p, p],
+                color: NAV_BLUE,
+                width_px: 4.0,
+                casing: None,
+            }],
+            puck: Some(Puck {
+                pos: p,
+                heading_deg: 0.0,
+            }),
+            pin: Some(p),
+        };
+        let s = format!("{o:?}");
+        assert!(s.contains("<hidden>") && !s.contains("123456") && !s.contains("654321"));
+    }
 
     fn camera(bearing: f64, pitch: f64) -> Camera {
         Camera {

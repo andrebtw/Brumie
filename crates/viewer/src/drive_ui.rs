@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The simulated drive: a [`SimDrive`] feeding fixes to a [`NavDriver`]
-//! (the code the phone runs), its keys, its text panel and its overlay
-//! lines.
+//! (the code the phone runs), its keys, its text panel and its map overlay
+//! (route lines, puck and pin).
 //!
-//! No panel line ever holds a position, the drive keeps only the last fix
-//! (for its dot), and nothing here prints a position (project rule 1).
+//! No panel line ever holds a position, the drive keeps only the smoothed
+//! puck (for its marker), and nothing here prints a position (project rule 1).
 
 use std::time::Instant;
 

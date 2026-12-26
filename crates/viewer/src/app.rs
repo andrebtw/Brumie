@@ -388,7 +388,7 @@ impl App {
         }
     }
 
-    /// Sends the lines to the renderer and redraws: the drive's while one
+    /// Sends the overlay (lines, puck, pin) to the renderer and redraws: the drive's while one
     /// runs, else the route choices.
     fn routes_changed(&mut self) {
         if let Some(g) = self.gfx.as_mut() {

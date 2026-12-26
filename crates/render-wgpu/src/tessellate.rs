@@ -299,12 +299,23 @@ const NEAR_DEPTH: f64 = 2.0 * MIN_DEPTH;
 /// A polyline drawn on the ground above the map (for example a route), in
 /// world coordinates. Tessellated in local px every frame, so it tilts and
 /// turns with the map.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OverlayLine {
     pub points: Vec<WorldPoint>,
     pub color: Rgba,
     pub width_px: f32,
     pub casing: Option<Casing>,
+}
+
+impl core::fmt::Debug for OverlayLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OverlayLine")
+            .field("points", &format_args!("<{} hidden>", self.points.len()))
+            .field("color", &self.color)
+            .field("width_px", &self.width_px)
+            .field("casing", &self.casing)
+            .finish()
+    }
 }
 
 /// The outline of an [`OverlayLine`], drawn just under it.
