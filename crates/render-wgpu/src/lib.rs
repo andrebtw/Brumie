@@ -13,10 +13,10 @@ pub use tessellate::{
     TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
-use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
+use brumie_core::geo::TileId;
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::{Rgba, Style};
-use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_VISIBLE_TILES};
+use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PITCH_DEG, MAX_VISIBLE_TILES};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
@@ -88,13 +88,101 @@ fn fits_in_buffers(vertices: usize, indices: usize, max_buffer_size: u64) -> boo
     matches!((v, i), (Some(v), Some(i)) if v <= max_buffer_size && i <= max_buffer_size)
 }
 
+/// Fraction of the screen height, from the top, covered by the haze of a
+/// tilted view.
+pub const HAZE_HEIGHT: f32 = 0.38;
+
+/// Uniform slot of the ground overlays (lines drawn in local px).
+const GROUND_SLOT: u64 = MAX_VISIBLE_TILES as u64;
+/// Uniform slot of the screen-space overlays (haze), after the ground ones.
+const SCREEN_SLOT: u64 = GROUND_SLOT + 1;
+
+/// A clip rect that keeps everything.
+const NO_CLIP: [f32; 4] = [-f32::MAX, -f32::MAX, f32::MAX, f32::MAX];
+
+/// The uniform of every draw.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TileUniform {
-    scale: [f32; 2],
-    offset: [f32; 2],
+struct DrawUniform {
+    /// Column-major 3x3 matrix (columns padded to vec4) from mesh units to
+    /// clip space `(x, y, w)`.
+    m: [[f32; 4]; 3],
+    /// `x0, y0, x1, y1` in mesh units; fragments outside are discarded.
+    clip: [f32; 4],
     srgb_target: f32,
     _pad: [f32; 3],
+}
+
+impl DrawUniform {
+    fn new(m: [[f32; 3]; 3], clip: [f32; 4], srgb: bool) -> Self {
+        let col = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
+        DrawUniform {
+            m: [col(m[0]), col(m[1]), col(m[2])],
+            clip,
+            srgb_target: if srgb { 1.0 } else { 0.0 },
+            _pad: [0.0; 3],
+        }
+    }
+}
+
+/// Column-major matrix from screen px (origin top left) to clip space.
+fn screen_to_clip(width: u32, height: u32) -> [[f32; 3]; 3] {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    [[2.0 / w, 0.0, 0.0], [0.0, -2.0 / h, 0.0], [-1.0, 1.0, 1.0]]
+}
+
+/// `request`'s area in `mesh`'s units (`0..MESH_EXTENT` across `mesh`),
+/// intersected with `mesh`'s own area: where a stand-in mesh may draw for a
+/// requested tile. A tile's own mesh gets `[0, 0, MESH_EXTENT, MESH_EXTENT]`.
+fn stand_in_clip(mesh: TileId, request: TileId) -> [f32; 4] {
+    let (mz, rz) = (i32::from(mesh.z.min(31)), i32::from(request.z.min(31)));
+    // Mesh units per request tile.
+    let k = f64::from(MESH_EXTENT) * 2f64.powi(mz - rz);
+    let x0 = f64::from(request.x) * k - f64::from(mesh.x) * f64::from(MESH_EXTENT);
+    let y0 = f64::from(request.y) * k - f64::from(mesh.y) * f64::from(MESH_EXTENT);
+    let e = f64::from(MESH_EXTENT);
+    [
+        x0.clamp(0.0, e) as f32,
+        y0.clamp(0.0, e) as f32,
+        (x0 + k).clamp(0.0, e) as f32,
+        (y0 + k).clamp(0.0, e) as f32,
+    ]
+}
+
+/// The screen-space overlay mesh, in screen px: the haze of a tilted view,
+/// a quad over the top [`HAZE_HEIGHT`] of the screen from `background` at
+/// alpha `pitch / MAX_PITCH_DEG` at the top edge to alpha 0. Empty when flat.
+fn screen_mesh(camera: &Camera, background: Rgba) -> TileMesh {
+    let mut mesh = TileMesh::default();
+    let pitch = camera.effective_pitch();
+    let alpha = (pitch / MAX_PITCH_DEG * 255.0).round() as u8;
+    if alpha == 0 {
+        return mesh;
+    }
+    let (w, h) = (camera.width as f32, camera.height as f32 * HAZE_HEIGHT);
+    let [r, g, b, _] = background.0;
+    let top = [r, g, b, alpha];
+    let bottom = [r, g, b, 0];
+    mesh.vertices = vec![
+        Vertex {
+            pos: [0.0, 0.0],
+            color: top,
+        },
+        Vertex {
+            pos: [w, 0.0],
+            color: top,
+        },
+        Vertex {
+            pos: [w, h],
+            color: bottom,
+        },
+        Vertex {
+            pos: [0.0, h],
+            color: bottom,
+        },
+    ];
+    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    mesh
 }
 
 /// A tile's mesh on the GPU. `None` in the cache means "nothing to draw".
@@ -104,15 +192,84 @@ struct GpuTile {
     index_count: u32,
 }
 
-/// Reused GPU buffers of the overlay mesh. They only grow, and never past
-/// what [`tessellate::OVERLAY_VERTEX_BUDGET`] (about 1.1 M vertices, 13 MiB
-/// of vertices and a few times that of indices, each rounded up to a power of
-/// two) allows.
-struct OverlayBuffers {
+/// Reused GPU buffers of a mesh rebuilt every frame (an overlay). They only
+/// grow, and never past what the mesh's budget allows: for the ground
+/// overlay [`tessellate::OVERLAY_VERTEX_BUDGET`] (about 1.1 M vertices,
+/// 13 MiB of vertices and a few times that of indices, each rounded up to a
+/// power of two).
+struct FrameBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     vertex_cap: u64,
     index_cap: u64,
+}
+
+impl FrameBuffers {
+    /// Uploads `mesh` into `slot` (growing it as needed) and returns the
+    /// index count to draw, 0 for nothing.
+    fn upload(
+        slot: &mut Option<FrameBuffers>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &TileMesh,
+        label: &str,
+    ) -> u32 {
+        let Ok(index_count) = u32::try_from(mesh.indices.len()) else {
+            return 0;
+        };
+        if index_count == 0
+            || !fits_in_buffers(
+                mesh.vertices.len(),
+                mesh.indices.len(),
+                device.limits().max_buffer_size,
+            )
+        {
+            return 0;
+        }
+        let vbytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
+        let ibytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let (vneed, ineed) = (vbytes.len() as u64, ibytes.len() as u64);
+        if slot
+            .as_ref()
+            .is_none_or(|o| o.vertex_cap < vneed || o.index_cap < ineed)
+        {
+            let vertex_cap = vneed.next_power_of_two().max(1 << 12);
+            let index_cap = ineed.next_power_of_two().max(1 << 12);
+            let make = |size, usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            *slot = Some(FrameBuffers {
+                vertices: make(vertex_cap, wgpu::BufferUsages::VERTEX),
+                indices: make(index_cap, wgpu::BufferUsages::INDEX),
+                vertex_cap,
+                index_cap,
+            });
+        }
+        let o = slot.as_ref().expect("created above");
+        queue.write_buffer(&o.vertices, 0, vbytes);
+        queue.write_buffer(&o.indices, 0, ibytes);
+        index_count
+    }
+
+    /// Draws the first `index_count` indices with the uniform at
+    /// `uniform_offset`.
+    fn draw<'p>(
+        &self,
+        pass: &mut wgpu::RenderPass<'p>,
+        bind_group: &wgpu::BindGroup,
+        uniform_offset: u32,
+        index_count: u32,
+    ) {
+        pass.set_bind_group(0, bind_group, &[uniform_offset]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..index_count, 0, 0..1);
+    }
 }
 
 struct Msaa {
@@ -131,7 +288,10 @@ pub struct MapRenderer {
     cache: TileCache<Option<GpuTile>>,
     style: StyleGeneration,
     overlay_lines: Vec<OverlayLine>,
-    overlay: Option<OverlayBuffers>,
+    /// The ground overlay mesh (lines, in local px).
+    ground: Option<FrameBuffers>,
+    /// The screen-space overlay mesh (haze, in screen px).
+    screen: Option<FrameBuffers>,
     /// The keys last given to the worker, to skip identical `want` calls.
     last_wanted: Vec<CacheKey>,
     /// The generation drawn, which lags `StyleGeneration` during a style
@@ -188,13 +348,14 @@ impl MapRenderer {
             label: Some("brumie map shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
-        let uniform_size = size_of::<TileUniform>() as u64;
+        let uniform_size = size_of::<DrawUniform>() as u64;
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let uniform_stride = uniform_size.div_ceil(align) * align;
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("brumie tile uniforms"),
-            // One slot per visible tile, plus one for the overlay.
-            size: uniform_stride * (MAX_VISIBLE_TILES as u64 + 1),
+            label: Some("brumie draw uniforms"),
+            // One slot per visible tile, then the ground and the
+            // screen-space overlays.
+            size: uniform_stride * (SCREEN_SLOT + 1),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -202,7 +363,7 @@ impl MapRenderer {
             label: Some("brumie tile layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
@@ -272,7 +433,8 @@ impl MapRenderer {
             cache: TileCache::new(),
             style: StyleGeneration::default(),
             overlay_lines: Vec::new(),
-            overlay: None,
+            ground: None,
+            screen: None,
             last_wanted: Vec::new(),
             shown: None,
             switch_timeout: Some(Duration::from_millis(STYLE_SWITCH_MAX_MS)),
@@ -291,87 +453,61 @@ impl MapRenderer {
         self.switch_timeout = timeout;
     }
 
-    /// Sets the lines drawn above the map, in order (the last one is on top).
-    /// They are re-tessellated in screen space on every frame.
+    /// Sets the lines drawn on the ground above the map, in order (the last
+    /// one is on top). They are re-tessellated in local px on every frame.
     pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
         self.overlay_lines = lines;
     }
 
-    /// Tessellates the overlay for `camera` and uploads it. Returns the
-    /// index count to draw (0 for nothing).
-    fn prepare_overlay(
+    /// Tessellates the ground and screen-space overlays for `camera`,
+    /// uploads them with their uniforms, and returns their index counts
+    /// (0 for nothing).
+    fn prepare_overlays(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &Camera,
+        background: Rgba,
         srgb: bool,
-    ) -> u32 {
-        if self.overlay_lines.is_empty() {
-            return 0;
-        }
-        let mesh = tessellate_overlay(&self.overlay_lines, camera);
-        let Ok(index_count) = u32::try_from(mesh.indices.len()) else {
-            return 0;
-        };
-        if index_count == 0
-            || !fits_in_buffers(
-                mesh.vertices.len(),
-                mesh.indices.len(),
-                device.limits().max_buffer_size,
+    ) -> (u32, u32) {
+        let ground = if self.overlay_lines.is_empty() {
+            0
+        } else {
+            let mesh = tessellate_overlay(&self.overlay_lines, camera);
+            FrameBuffers::upload(
+                &mut self.ground,
+                device,
+                queue,
+                &mesh,
+                "brumie ground overlay",
             )
-        {
-            return 0;
-        }
-        let vbytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
-        let ibytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
-        let (vneed, ineed) = (vbytes.len() as u64, ibytes.len() as u64);
-        if self
-            .overlay
-            .as_ref()
-            .is_none_or(|o| o.vertex_cap < vneed || o.index_cap < ineed)
-        {
-            let vertex_cap = vneed.next_power_of_two().max(1 << 12);
-            let index_cap = ineed.next_power_of_two().max(1 << 12);
-            let make = |label, size, usage| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: usage | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            };
-            self.overlay = Some(OverlayBuffers {
-                vertices: make(
-                    "brumie overlay vertices",
-                    vertex_cap,
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                indices: make(
-                    "brumie overlay indices",
-                    index_cap,
-                    wgpu::BufferUsages::INDEX,
-                ),
-                vertex_cap,
-                index_cap,
-            });
-        }
-        let o = self.overlay.as_ref().expect("created above");
-        queue.write_buffer(&o.vertices, 0, vbytes);
-        queue.write_buffer(&o.indices, 0, ibytes);
-        // Screen pixels (origin top left) to clip space.
-        let (fw, fh) = (camera.width as f32, camera.height as f32);
-        let u = TileUniform {
-            scale: [2.0 / fw, -2.0 / fh],
-            offset: [-1.0, 1.0],
-            srgb_target: if srgb { 1.0 } else { 0.0 },
-            _pad: [0.0; 3],
         };
-        queue.write_buffer(
-            &self.uniforms,
-            self.uniform_stride * MAX_VISIBLE_TILES as u64,
-            bytemuck::bytes_of(&u),
+        if ground > 0 {
+            let m = camera.local_to_clip().map(|c| c.map(|v| v as f32));
+            let u = DrawUniform::new(m, NO_CLIP, srgb);
+            queue.write_buffer(
+                &self.uniforms,
+                self.uniform_stride * GROUND_SLOT,
+                bytemuck::bytes_of(&u),
+            );
+        }
+        let mesh = screen_mesh(camera, background);
+        let screen = FrameBuffers::upload(
+            &mut self.screen,
+            device,
+            queue,
+            &mesh,
+            "brumie screen overlay",
         );
-        index_count
+        if screen > 0 {
+            let u = DrawUniform::new(screen_to_clip(camera.width, camera.height), NO_CLIP, srgb);
+            queue.write_buffer(
+                &self.uniforms,
+                self.uniform_stride * SCREEN_SLOT,
+                bytemuck::bytes_of(&u),
+            );
+        }
+        (ground, screen)
     }
 
     /// (Re)creates the multisampled color target when the size changes.
@@ -549,12 +685,14 @@ impl MapRenderer {
             }
         }
 
-        // Per-tile transforms and scissor rects. In Plan 1 `source == draw`;
+        // Per-tile transforms and clip rects. In Plan 1 `source == draw`;
         // the mesh is in source-tile units placed at the draw tile. A visible
-        // tile that is not prepared yet is filled, clipped to its own rect,
+        // tile that is not prepared yet is filled, clipped to its own area,
         // with cached meshes of another zoom (see `fallback_tiles`), so a
         // whole-zoom crossing under a tile budget leaves no empty squares.
         // With an unlimited budget no tile is pending and nothing changes.
+        // Clipping happens in the fragment shader, in mesh units, so it
+        // follows the tile through any bearing and pitch.
         //
         // Style switch: after a style (or pixel ratio) change the previous
         // generation stays on screen, background included, until every
@@ -562,9 +700,9 @@ impl MapRenderer {
         // the new one shows everywhere in one frame.
         let shown = self.shown_generation(generation, style, &requests, zs);
         let (draw_gen, background) = (shown.generation, shown.background);
-        let mut draws: Vec<(CacheKey, [u32; 4], u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
+        let mut draws: Vec<(CacheKey, u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
         self.staging.clear();
-        let (fw, fh) = (w as f32, h as f32);
+        let extent = f64::from(MESH_EXTENT);
         for (i, req) in requests.iter().enumerate() {
             let key = CacheKey {
                 tile: req.source,
@@ -580,7 +718,6 @@ impl MapRenderer {
                 }
                 None => continue,
             };
-            let clip = screen_rect(camera, req.draw, w, h);
             // One uniform slot stays free for each later visible tile, so
             // fallbacks never push a prepared tile out of the frame.
             let reserved = requests.len() - i - 1;
@@ -588,44 +725,26 @@ impl MapRenderer {
                 if draws.len() + reserved >= MAX_VISIBLE_TILES {
                     break;
                 }
-                let (p0, p1) = tile_screen(camera, mesh.tile);
-                let [x0, y0, x1, y1] = if mesh.tile == req.draw {
-                    clip
-                } else {
-                    let [ax0, ay0, ax1, ay1] = screen_rect(camera, mesh.tile, w, h);
-                    [
-                        ax0.max(clip[0]),
-                        ay0.max(clip[1]),
-                        ax1.min(clip[2]),
-                        ay1.min(clip[3]),
-                    ]
-                };
-                if x1 <= x0 || y1 <= y0 {
+                let clip = stand_in_clip(mesh.tile, req.draw);
+                if clip[2] <= clip[0] || clip[3] <= clip[1] {
                     continue;
                 }
-                let u = TileUniform {
-                    scale: [
-                        (p1[0] - p0[0]) / MESH_EXTENT * 2.0 / fw,
-                        -(p1[1] - p0[1]) / MESH_EXTENT * 2.0 / fh,
-                    ],
-                    offset: [p0[0] * 2.0 / fw - 1.0, 1.0 - p0[1] * 2.0 / fh],
-                    srgb_target: if srgb { 1.0 } else { 0.0 },
-                    _pad: [0.0; 3],
-                };
+                let u = DrawUniform::new(camera.tile_clip_matrix(mesh.tile, extent), clip, srgb);
                 let offset = self.staging.len() as u32;
                 self.staging.extend_from_slice(bytemuck::bytes_of(&u));
                 self.staging
                     .resize(offset as usize + self.uniform_stride as usize, 0);
                 // A stand-in drawn is a stand-in worth keeping.
                 self.cache.touch(&mesh);
-                draws.push((mesh, [x0, y0, x1 - x0, y1 - y0], offset));
+                draws.push((mesh, offset));
             }
         }
         if !self.staging.is_empty() {
             queue.write_buffer(&self.uniforms, 0, &self.staging);
         }
 
-        let overlay_indices = self.prepare_overlay(device, queue, camera, srgb);
+        let (ground_indices, screen_indices) =
+            self.prepare_overlays(device, queue, camera, background, srgb);
         let clear = clear_color(background, srgb);
         self.ensure_msaa(device, (w, h));
         let msaa = &self.msaa.as_ref().expect("created above").view;
@@ -647,30 +766,27 @@ impl MapRenderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            for (key, [x, y, sw, sh], offset) in &draws {
+            for (key, offset) in &draws {
                 let Some(Some(tile)) = self.cache.peek(key) else {
                     continue;
                 };
-                pass.set_scissor_rect(*x, *y, *sw, *sh);
                 pass.set_bind_group(0, &self.bind_group, &[*offset]);
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..tile.index_count, 0, 0..1);
             }
-            if overlay_indices > 0
-                && let Some(o) = &self.overlay
-            {
-                pass.set_scissor_rect(0, 0, w, h);
-                let offset = (self.uniform_stride * MAX_VISIBLE_TILES as u64) as u32;
-                pass.set_bind_group(0, &self.bind_group, &[offset]);
-                pass.set_vertex_buffer(0, o.vertices.slice(..));
-                pass.set_index_buffer(o.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..overlay_indices, 0, 0..1);
+            // Ground overlays, then the screen-space ones (haze) above them.
+            for (buffers, slot, count) in [
+                (&self.ground, GROUND_SLOT, ground_indices),
+                (&self.screen, SCREEN_SLOT, screen_indices),
+            ] {
+                if count > 0
+                    && let Some(b) = buffers
+                {
+                    let offset = (self.uniform_stride * slot) as u32;
+                    b.draw(&mut pass, &self.bind_group, offset, count);
+                }
             }
-            // The GL backend resolves MSAA with a framebuffer blit at the end
-            // of the pass, and the blit is clipped by the scissor still set:
-            // without this only the last tile's rect reaches `target`.
-            pass.set_scissor_rect(0, 0, w, h);
         }
         queue.submit([encoder.finish()]);
         RenderOutcome {
@@ -729,35 +845,11 @@ impl MapRenderer {
     }
 }
 
-/// Screen positions of `tile`'s top-left and bottom-right corners (flat
-/// camera only; a corner behind the camera maps to NaN, an empty rect).
-fn tile_screen(camera: &Camera, tile: TileId) -> ([f32; 2], [f32; 2]) {
-    let o = tile_origin(tile);
-    let s = tile_size(tile.z);
-    let p0 = camera.world_to_screen(o).unwrap_or([f32::NAN; 2]);
-    let p1 = camera
-        .world_to_screen(WorldPoint {
-            x: o.x + s,
-            y: o.y + s,
-        })
-        .unwrap_or([f32::NAN; 2]);
-    (p0, p1)
-}
-
-/// `tile`'s rect on a `w` × `h` target as `[x0, y0, x1, y1]`, rounded and
-/// clamped to the target (empty when `x1 <= x0` or `y1 <= y0`).
-fn screen_rect(camera: &Camera, tile: TileId, w: u32, h: u32) -> [u32; 4] {
-    let (p0, p1) = tile_screen(camera, tile);
-    let clampx = |v: f32| v.round().clamp(0.0, w as f32) as u32;
-    let clampy = |v: f32| v.round().clamp(0.0, h as f32) as u32;
-    [clampx(p0[0]), clampy(p0[1]), clampx(p1[0]), clampy(p1[1])]
-}
-
 /// Cached meshes that can stand in for `tile` while it waits for the tile
 /// budget, all of style `generation`: the same tile prepared at another
 /// style zoom or, failing that, its nearest cached ancestor (the closest
 /// tile zoom first, then the closest style zoom); with neither, its cached
-/// children, up to four. Each is drawn clipped to `tile`'s rect. Only reads
+/// children, up to four. Each is drawn clipped to `tile`'s area. Only reads
 /// the cache, so it adds no memory and never changes what is evicted.
 fn fallback_tiles<V>(
     cache: &TileCache<Option<V>>,
@@ -1243,6 +1335,52 @@ mod tests {
             ]
         );
         assert_eq!(fallback_tiles(&c, t, 1, 13), [None; 4]);
+    }
+
+    #[test]
+    fn stand_in_clips_to_the_requested_tile() {
+        let t = |z, x, y| TileId { z, x, y };
+        let e = MESH_EXTENT;
+        // Its own mesh: the whole extent.
+        assert_eq!(stand_in_clip(t(14, 5, 9), t(14, 5, 9)), [0.0, 0.0, e, e]);
+        // An ancestor two levels up: the requested quarter of a quarter.
+        assert_eq!(
+            stand_in_clip(t(12, 1, 2), t(14, 5, 9)),
+            [e / 4.0, e / 4.0, e / 2.0, e / 2.0]
+        );
+        // A child: the request covers it whole, kept to its own extent.
+        assert_eq!(stand_in_clip(t(15, 11, 18), t(14, 5, 9)), [0.0, 0.0, e, e]);
+    }
+
+    #[test]
+    fn haze_only_when_tilted() {
+        let camera = Camera {
+            center: brumie_core::geo::WorldPoint { x: 0.5, y: 0.5 },
+            zoom: 14.0,
+            width: 200,
+            height: 100,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        let bg = Rgba([10, 20, 30, 255]);
+        assert!(screen_mesh(&camera, bg).indices.is_empty());
+        let tilted = Camera {
+            pitch_deg: 30.0,
+            ..camera
+        };
+        let mesh = screen_mesh(&tilted, bg);
+        assert_eq!(mesh.indices.len(), 6);
+        for v in &mesh.vertices {
+            let expected = if v.pos[1] == 0.0 { 128 } else { 0 };
+            assert_eq!(v.color, [10, 20, 30, expected]);
+            assert!(v.pos[1] == 0.0 || (v.pos[1] - 100.0 * HAZE_HEIGHT).abs() < 1e-4);
+        }
+        let steepest = Camera {
+            pitch_deg: 89.0,
+            ..camera
+        };
+        assert_eq!(screen_mesh(&steepest, bg).vertices[0].color[3], 255);
     }
 
     #[test]

@@ -303,6 +303,35 @@ fn reference_clermont() {
 }
 
 #[test]
+fn tilted_day() {
+    // The camera of `clermont_day.png`, turned and tilted: far tiles at lower
+    // zooms, haze at the top.
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let (tiles, camera) = clermont(&bytes);
+    let camera = Camera {
+        bearing_deg: 30.0,
+        pitch_deg: 50.0,
+        ..camera
+    };
+    check("tilted_day.png", &camera, &Style::day(), &tiles);
+}
+
+#[test]
+fn rotated_night() {
+    // The synthetic tile turned by 120 degrees, flat: no haze.
+    let camera = Camera {
+        bearing_deg: 120.0,
+        ..Synthetic::camera()
+    };
+    check(
+        "rotated_night.png",
+        &camera,
+        &Style::night(),
+        &Synthetic::new(),
+    );
+}
+
+#[test]
 fn reference_renders_synthetic_content() {
     // Guards against a renderer that only clears: the tile must add colours.
     let Some(img) = render_to_rgba(&Synthetic::camera(), &Style::day(), &Synthetic::new()) else {

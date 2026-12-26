@@ -4,7 +4,7 @@
 use brumie_core::geo::WorldPoint;
 use brumie_core::mvt::{Feature, Geometry, Layer, Tile, decode_geometry};
 use brumie_core::style::{Paint, Rgba, Style};
-use brumie_core::view::{Camera, MAX_PIXEL_RATIO, MIN_PIXEL_RATIO};
+use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PIXEL_RATIO, MIN_DEPTH, MIN_PIXEL_RATIO};
 use core::ops::Range;
 use lyon_tessellation::geom::point;
 use lyon_tessellation::path::Path;
@@ -54,7 +54,8 @@ pub const TILE_WORK_BUDGET: u64 = 1 << 25;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
-    /// Position in tile units, `0..MESH_EXTENT` inside the tile.
+    /// Position in mesh units: tile units (`0..MESH_EXTENT` inside the
+    /// tile), local px (ground overlays) or screen px (screen overlays).
     pub pos: [f32; 2],
     /// sRGB color, straight alpha.
     pub color: [u8; 4],
@@ -289,8 +290,15 @@ const OVERLAY_MAX_WIDTH_PX: f32 = 256.0;
 /// Margin added to half the line width when clipping, in pixels.
 const OVERLAY_CLIP_MARGIN_PX: f64 = 2.0;
 
-/// A polyline drawn above the map (for example a route), in world
-/// coordinates. Tessellated in screen space every frame.
+/// Ground overlay points must keep at least this projective depth, line
+/// width included, so no vertex reaches [`MIN_DEPTH`] whatever the bearing
+/// and pitch. Every on-screen point is much deeper (at least about 0.63 at
+/// the steepest pitch), so the limit never cuts anything visible.
+const NEAR_DEPTH: f64 = 2.0 * MIN_DEPTH;
+
+/// A polyline drawn on the ground above the map (for example a route), in
+/// world coordinates. Tessellated in local px every frame, so it tilts and
+/// turns with the map.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayLine {
     pub points: Vec<WorldPoint>,
@@ -325,16 +333,97 @@ fn clip_segment(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> 
     (t0 <= t1).then_some((t0, t1))
 }
 
-/// Projects one line to screen pixels and clips it to the viewport expanded
-/// by half the line width plus a margin. Returns the visible runs, each with
-/// at least two points. Points closer than 1 px to the previous kept point
-/// and non-finite points are dropped before clipping.
+/// Clips the parameter range `(t0, t1)` of segment `a-b` to the half-plane
+/// `n[0] x + n[1] y >= k`; `None` if nothing is left.
+fn clip_half_plane(
+    a: [f64; 2],
+    b: [f64; 2],
+    (mut t0, mut t1): (f64, f64),
+    n: [f64; 2],
+    k: f64,
+) -> Option<(f64, f64)> {
+    let fa = n[0] * a[0] + n[1] * a[1] - k;
+    let fb = n[0] * b[0] + n[1] * b[1] - k;
+    if fa < 0.0 && fb < 0.0 {
+        return None;
+    }
+    if fa < 0.0 {
+        t0 = t0.max(fa / (fa - fb));
+    } else if fb < 0.0 {
+        t1 = t1.min(fa / (fa - fb));
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// Local px (`(p - center) * scale`, not rotated: the
+/// input of [`Camera::local_to_clip`]) and the area where ground overlays
+/// are kept.
+pub(crate) struct GroundFrame {
+    center: WorldPoint,
+    scale: f64,
+    /// Bounding box of [`Camera::footprint`] in local px.
+    bbox: [f64; 4],
+    /// Depth `w = depth[0] x + depth[1] y + depth[2]` of a local px point.
+    depth: [f64; 3],
+}
+
+impl GroundFrame {
+    /// The frame of `camera`. Center and scale are read the way the core's
+    /// camera reads them (center clamped to the world, NaN at 0.5; zoom
+    /// clamped to `0..=MAX_CAMERA_ZOOM`, NaN at 0), so local px match
+    /// `local_to_clip`.
+    pub(crate) fn new(camera: &Camera) -> Self {
+        let unit = |v: f64| if v.is_nan() { 0.5 } else { v.clamp(0.0, 1.0) };
+        let zoom = if camera.zoom.is_nan() {
+            0.0
+        } else {
+            camera.zoom.clamp(0.0, MAX_CAMERA_ZOOM)
+        };
+        let mut f = GroundFrame {
+            center: WorldPoint {
+                x: unit(camera.center.x),
+                y: unit(camera.center.y),
+            },
+            scale: 256.0 * camera.effective_pixel_ratio() * zoom.exp2(),
+            bbox: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            depth: [0.0; 3],
+        };
+        for p in camera.footprint() {
+            let [x, y] = f.local(p);
+            f.bbox = [
+                f.bbox[0].min(x),
+                f.bbox[1].min(y),
+                f.bbox[2].max(x),
+                f.bbox[3].max(y),
+            ];
+        }
+        let m = camera.local_to_clip();
+        f.depth = [m[0][2], m[1][2], m[2][2]];
+        f
+    }
+
+    /// Local px of a ground point.
+    pub(crate) fn local(&self, p: WorldPoint) -> [f64; 2] {
+        [
+            (p.x - self.center.x) * self.scale,
+            (p.y - self.center.y) * self.scale,
+        ]
+    }
+}
+
+/// Converts one line to local px and clips it to the footprint's bounding
+/// box expanded by half the line width plus a margin, and to the side of the
+/// near line (depth [`NEAR_DEPTH`], moved away by the same amount) facing
+/// the view. Returns the visible runs, each with at least two points. Points
+/// closer than 1 px to the previous kept point and non-finite points are
+/// dropped before clipping.
 ///
 /// Stops as soon as `left_points` or `left_runs` is used up, and subtracts
 /// what it keeps from both, so the scratch it holds is bounded by them.
 fn overlay_runs(
     line: &OverlayLine,
     camera: &Camera,
+    frame: &GroundFrame,
     left_points: &mut usize,
     left_runs: &mut usize,
 ) -> Vec<Vec<[f32; 2]>> {
@@ -344,12 +433,10 @@ fn overlay_runs(
     }
     let width = f64::from(line.width_px.min(OVERLAY_MAX_WIDTH_PX)) * camera.effective_pixel_ratio();
     let m = width / 2.0 + OVERLAY_CLIP_MARGIN_PX;
-    let rect = [
-        -m,
-        -m,
-        f64::from(camera.width) + m,
-        f64::from(camera.height) + m,
-    ];
+    let b = frame.bbox;
+    let rect = [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
+    let [da, db, dc] = frame.depth;
+    let near_k = NEAR_DEPTH - dc + da.hypot(db) * m;
     let mut cur: Vec<[f32; 2]> = Vec::new();
     // Ends `cur` as a run; returns true once no more can be kept.
     let flush = |cur: &mut Vec<[f32; 2]>,
@@ -373,20 +460,18 @@ fn overlay_runs(
     }
     let mut prev: Option<[f64; 2]> = None;
     for &w in &line.points {
-        let Some([x, y]) = camera.world_to_screen(w) else {
-            continue;
-        };
-        if !(x.is_finite() && y.is_finite()) {
+        let q = frame.local(w);
+        if !(q[0].is_finite() && q[1].is_finite()) {
             continue;
         }
-        let q = [f64::from(x), f64::from(y)];
         if let Some(a) = prev {
             let (dx, dy) = (q[0] - a[0], q[1] - a[1]);
             if dx * dx + dy * dy < OVERLAY_MIN_STEP_PX * OVERLAY_MIN_STEP_PX {
                 continue;
             }
             let mut full = false;
-            match clip_segment(a, q, rect) {
+            match clip_segment(a, q, rect).and_then(|r| clip_half_plane(a, q, r, [da, db], near_k))
+            {
                 Some((t0, t1)) => {
                     let at = |t: f64| [(a[0] + dx * t) as f32, (a[1] + dy * t) as f32];
                     if t0 > 0.0 || cur.is_empty() {
@@ -419,28 +504,30 @@ fn overlay_runs(
 /// geometry and earlier lines are cut first. Only visible (clipped) points
 /// count. Lines with a NaN, non-positive or infinite width are skipped
 /// without using any of the caps.
-fn overlay_screen_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<Vec<[f32; 2]>>> {
+fn overlay_ground_points(lines: &[OverlayLine], camera: &Camera) -> Vec<Vec<Vec<[f32; 2]>>> {
+    let frame = GroundFrame::new(camera);
     let mut left_points = MAX_OVERLAY_POINTS;
     let mut left_runs = MAX_OVERLAY_RUNS;
     let mut out: Vec<Vec<Vec<[f32; 2]>>> = lines
         .iter()
         .rev()
-        .map(|l| overlay_runs(l, camera, &mut left_points, &mut left_runs))
+        .map(|l| overlay_runs(l, camera, &frame, &mut left_points, &mut left_runs))
         .collect();
     out.reverse();
     out
 }
 
-/// Tessellates overlay lines into one mesh in screen pixels (origin top
-/// left), in the order given, with round joins and caps. Segments are clipped
-/// to the viewport first. At most [`MAX_OVERLAY_POINTS`] visible points and
+/// Tessellates overlay lines into one mesh in local px (draw it with
+/// [`Camera::local_to_clip`]), in the order given, with round joins and
+/// caps. Segments are clipped to the footprint and the near line first (see
+/// `overlay_runs`). At most [`MAX_OVERLAY_POINTS`] visible points and
 /// [`OVERLAY_VERTEX_BUDGET`] vertices are used, handed out from the last line
 /// backwards; `draws` is empty.
 pub fn tessellate_overlay(lines: &[OverlayLine], camera: &Camera) -> TileMesh {
-    let screen = overlay_screen_points(lines, camera);
+    let ground = overlay_ground_points(lines, camera);
     let mut buf: VertexBuffers<Vertex, u32> = VertexBuffers::new();
     let mut stroke = StrokeTessellator::new();
-    for (line, runs) in lines.iter().zip(&screen) {
+    for (line, runs) in lines.iter().zip(&ground) {
         let width =
             line.width_px.clamp(0.0, OVERLAY_MAX_WIDTH_PX) * camera.effective_pixel_ratio() as f32;
         if runs.is_empty() || !(width.is_finite() && width > 0.0) {
@@ -1071,7 +1158,7 @@ mod tests {
         let camera = cam256();
         let lines = vec![zigzag(&camera, 200_000, 8.0)];
         assert_eq!(
-            count(&overlay_screen_points(&lines, &camera)),
+            count(&overlay_ground_points(&lines, &camera)),
             [MAX_OVERLAY_POINTS]
         );
         let mesh = tessellate_overlay(&lines, &camera);
@@ -1091,7 +1178,7 @@ mod tests {
             line(&[[10.0, 10.0], [10.4, 10.0]]),
             nan,
         ];
-        let s = overlay_screen_points(&lines, &camera);
+        let s = overlay_ground_points(&lines, &camera);
         assert_eq!(count(&s), [3, 0, 0]);
     }
 
@@ -1101,15 +1188,76 @@ mod tests {
         // y = 128 - 0.25 (x - 128), from far left to far right.
         let y = |x: f32| 128.0 - 0.25 * (x - 128.0);
         let l = line_px(&camera, &[[-2.0e5, y(-2.0e5)], [2.0e5, y(2.0e5)]], 4.0);
-        let s = overlay_screen_points(&[l], &camera);
+        let s = overlay_ground_points(&[l], &camera);
         assert_eq!(s[0].len(), 1);
         let run = &s[0][0];
         assert_eq!(run.len(), 2);
         let slope = (run[1][1] - run[0][1]) / (run[1][0] - run[0][0]);
         assert!((slope + 0.25).abs() < 2e-3, "slope {slope}");
-        let at128 = run[0][1] + slope * (128.0 - run[0][0]);
-        assert!((at128 - 128.0).abs() < 0.5, "y at 128: {at128}");
-        assert!(run[0][0] > -8.0 && run[1][0] < 264.0);
+        // Local px: screen px minus the screen center (128, 128).
+        let at_center = run[0][1] + slope * (0.0 - run[0][0]);
+        assert!(at_center.abs() < 0.5, "y at the center: {at_center}");
+        assert!(run[0][0] > -136.0 && run[1][0] < 136.0);
+    }
+
+    #[test]
+    fn ground_overlay_stays_in_front_of_the_camera() {
+        // Lines reaching 5 screen heights behind the center, at every
+        // bearing: no vertex may come near the camera plane, so nothing
+        // spikes across the screen.
+        for (width, height, ratio) in [(256, 512, 1.0), (1080, 2400, 3.0), (2400, 1080, 2.0)] {
+            for pitch in [30.0, 50.0, 60.0] {
+                for step in 0..24 {
+                    let camera = Camera {
+                        width,
+                        height,
+                        pixel_ratio: ratio,
+                        bearing_deg: f64::from(step) * 15.0,
+                        pitch_deg: pitch,
+                        ..cam256()
+                    };
+                    let frame = GroundFrame::new(&camera);
+                    let (cb, sb) = (
+                        camera.effective_bearing().to_radians().cos(),
+                        camera.effective_bearing().to_radians().sin(),
+                    );
+                    let h = f64::from(height);
+                    // (right, down) in screen heights, turned with the view.
+                    let at = |x: f64, y: f64| {
+                        let (x, y) = (x * h, y * h);
+                        WorldPoint {
+                            x: camera.center.x + (x * cb - y * sb) / frame.scale,
+                            y: camera.center.y + (x * sb + y * cb) / frame.scale,
+                        }
+                    };
+                    let line = |points, width_px| OverlayLine {
+                        points,
+                        color: Rgba([139, 92, 246, 255]),
+                        width_px,
+                    };
+                    let lines = [
+                        line(vec![at(0.0, 5.0), at(0.0, -2.0)], 12.0),
+                        line(vec![at(-5.0, 3.0), at(5.0, 3.0), at(0.2, -1.0)], 64.0),
+                        line(vec![at(-4.0, -2.0), at(4.0, 5.0)], 256.0),
+                    ];
+                    let mesh = tessellate_overlay(&lines, &camera);
+                    assert!(!mesh.vertices.is_empty(), "pitch {pitch}, step {step}");
+                    let m = camera.local_to_clip();
+                    let min_w = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let (x, y) = (f64::from(v.pos[0]), f64::from(v.pos[1]));
+                            m[0][2] * x + m[1][2] * y + m[2][2]
+                        })
+                        .fold(f64::MAX, f64::min);
+                    assert!(
+                        min_w > MIN_DEPTH,
+                        "pitch {pitch}, bearing step {step}: depth {min_w}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1135,7 +1283,7 @@ mod tests {
             ],
             4.0,
         );
-        let s = overlay_screen_points(&[l], &camera);
+        let s = overlay_ground_points(&[l], &camera);
         assert_eq!(s[0].len(), 2);
     }
 
@@ -1152,7 +1300,7 @@ mod tests {
     fn overlay_runs_are_capped_and_later_lines_kept() {
         let camera = cam256();
         let lines = vec![many_runs(&camera, 3000), zigzag(&camera, 5, 8.0)];
-        let s = overlay_screen_points(&lines, &camera);
+        let s = overlay_ground_points(&lines, &camera);
         assert_eq!(s[1].len(), 1);
         assert_eq!(s[1][0].len(), 5);
         assert_eq!(s[0].len(), MAX_OVERLAY_RUNS - 1);
@@ -1170,7 +1318,7 @@ mod tests {
         for w in [f32::NAN, 0.0, -3.0, f32::INFINITY] {
             lines.push(zigzag(&camera, MAX_OVERLAY_POINTS, w));
         }
-        let s = overlay_screen_points(&lines, &camera);
+        let s = overlay_ground_points(&lines, &camera);
         assert_eq!(count(&s), [10, 0, 0, 0, 0]);
     }
 
@@ -1181,7 +1329,7 @@ mod tests {
             zigzag(&camera, MAX_OVERLAY_POINTS, 8.0),
             zigzag(&camera, 3, 8.0),
         ];
-        let s = overlay_screen_points(&lines, &camera);
+        let s = overlay_ground_points(&lines, &camera);
         assert_eq!(count(&s), [MAX_OVERLAY_POINTS - 3, 3]);
         let last_only = tessellate_overlay(&lines[1..], &camera);
         let both = tessellate_overlay(&lines, &camera);
