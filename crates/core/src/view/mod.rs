@@ -381,10 +381,12 @@ impl Camera {
     fn cover(&self, quad: &[WorldPoint; 4], z0: u8, lo: u8) -> Option<Vec<TileRequest>> {
         let zmin = z0.saturating_sub(LOD_LEVELS).max(lo);
         let (x0, x1, y0, y1) = tile_range(quad, zmin);
-        let count = (x1 - x0 + 1) as usize * (y1 - y0 + 1) as usize;
-        if count > MAX_VISIBLE_TILES {
+        // In u64: on 32-bit targets a usize product can wrap below the cap.
+        let count = u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1);
+        if count > MAX_VISIBLE_TILES as u64 {
             return None;
         }
+        let count = count as usize;
         // Depth first: each split replaces one tile by four, at most
         // `z0 - zmin <= LOD_LEVELS` levels deep, so the stack stays below
         // `count + 3 * LOD_LEVELS`.
@@ -1193,5 +1195,18 @@ mod tests {
             let area = on_screen_area(poly, 1080.0, 2340.0);
             assert!(area > 0.0, "z{z} tile off screen: {area} px2");
         }
+    }
+
+    /// 2^34 start tiles: the count must not wrap on 32-bit targets.
+    #[test]
+    fn huge_viewport_stays_bounded() {
+        let mut c = cam(20.0, u32::MAX, u32::MAX);
+        c.pixel_ratio = 0.5;
+        let t = c.visible_tiles(0, 22);
+        assert!(
+            !t.is_empty() && t.len() <= MAX_VISIBLE_TILES,
+            "{} tiles",
+            t.len()
+        );
     }
 }

@@ -478,9 +478,9 @@ impl MapRenderer {
                 max_new_tiles,
             } => {
                 // Prepare missing tiles, at most `max_new_tiles` of them.
-                // `requests` is sorted nearest the camera center first, so the
-                // budget goes to the most central tiles; the rest wait for
-                // later frames. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
+                // `requests` is sorted nearest the camera first (smallest
+                // depth), so the budget goes to the nearest tiles; the rest
+                // wait for later frames. At most MAX_VISIBLE_TILES == MAX_CACHED_TILES
                 // are visible and they are the most recently used, so
                 // preparing one never evicts another visible tile.
                 let mut budget = max_new_tiles;
