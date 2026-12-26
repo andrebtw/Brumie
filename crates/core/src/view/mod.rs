@@ -5,7 +5,12 @@
 use crate::geo::{TileId, WorldPoint};
 use alloc::vec::Vec;
 
+mod follow;
 mod motion;
+pub use follow::{
+    FOLLOW_BEARING_TAU_S, FOLLOW_ENTER_TAU_S, FOLLOW_PITCH_DEG, FOLLOW_ZOOM_TAU_S, FollowCamera,
+    FollowInput, PUCK_SCREEN_Y, follow_zoom,
+};
 pub use motion::{
     FLING_MIN_SPEED_PX_S, FLING_TIME_CONSTANT_S, MAX_STEP_S, Motion, ZOOM_ANIMATION_S,
 };

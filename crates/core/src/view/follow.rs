@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Heading-up follow camera for driving: the puck sits low and centered, the
+//! map turns so the direction of travel points up, and the zoom follows speed
+//! and the next maneuver. Stepped once per frame; no allocation, no clock.
+
+use super::{Camera, CameraPose, MAX_STEP_S};
+use crate::geo::WorldPoint;
+
+/// Camera pitch while following.
+pub const FOLLOW_PITCH_DEG: f64 = 50.0;
+/// Where the puck sits on screen, as a fraction of the height from the top.
+pub const PUCK_SCREEN_Y: f64 = 0.75;
+/// Time constant of the zoom smoothing.
+pub const FOLLOW_ZOOM_TAU_S: f64 = 1.0;
+/// Time constant of the bearing smoothing.
+pub const FOLLOW_BEARING_TAU_S: f64 = 0.3;
+/// Time constant of the move into follow mode (pitch and puck position).
+pub const FOLLOW_ENTER_TAU_S: f64 = 0.4;
+
+/// Zoom curve points: (speed km/h, zoom), linear in between.
+const ZOOM_CURVE: [(f64, f64); 5] = [
+    (20.0, 17.0),
+    (50.0, 16.3),
+    (80.0, 15.6),
+    (110.0, 15.0),
+    (130.0, 14.6),
+];
+/// Within this distance of a maneuver the zoom grows.
+const MANEUVER_ZOOM_RANGE_M: f64 = 300.0;
+/// Most zoom added right at the maneuver.
+const MANEUVER_ZOOM_BOOST: f64 = 0.6;
+const MIN_FOLLOW_ZOOM: f64 = 14.5;
+const MAX_FOLLOW_ZOOM: f64 = 17.5;
+
+/// What the follow camera needs each frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowInput {
+    pub puck: WorldPoint,
+    pub heading_deg: f32,
+    pub speed_mps: f32,
+    /// Distance to the next maneuver; `INFINITY` when there is none.
+    pub distance_to_maneuver_m: f64,
+}
+
+/// Follow camera state: the puck's screen point, which glides from where it
+/// was to its place low on the screen. Zoom, bearing and pitch are read from
+/// the camera itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FollowCamera {
+    puck_px: Option<[f64; 2]>,
+}
+
+/// Target zoom for a speed and the distance to the next maneuver.
+pub fn follow_zoom(speed_mps: f32, distance_to_maneuver_m: f64) -> f64 {
+    let kmh = if speed_mps.is_nan() {
+        0.0
+    } else {
+        f64::from(speed_mps) * 3.6
+    };
+    let mut zoom = ZOOM_CURVE[0].1;
+    if kmh >= ZOOM_CURVE[ZOOM_CURVE.len() - 1].0 {
+        zoom = ZOOM_CURVE[ZOOM_CURVE.len() - 1].1;
+    } else {
+        for pair in ZOOM_CURVE.windows(2) {
+            let ((s0, z0), (s1, z1)) = (pair[0], pair[1]);
+            if kmh >= s0 && kmh < s1 {
+                zoom = z0 + (z1 - z0) * (kmh - s0) / (s1 - s0);
+                break;
+            }
+        }
+    }
+    let d = if distance_to_maneuver_m.is_nan() {
+        f64::INFINITY
+    } else {
+        distance_to_maneuver_m
+    };
+    if d < MANEUVER_ZOOM_RANGE_M {
+        zoom += MANEUVER_ZOOM_BOOST * (1.0 - d.max(0.0) / MANEUVER_ZOOM_RANGE_M);
+    }
+    zoom.clamp(MIN_FOLLOW_ZOOM, MAX_FOLLOW_ZOOM)
+}
+
+/// Share of the gap closed in `dt_s` with time constant `tau_s`.
+fn blend(dt_s: f64, tau_s: f64) -> f64 {
+    1.0 - libm::exp(-dt_s / tau_s)
+}
+
+impl FollowCamera {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Moves `camera` toward the follow pose by `dt_s` seconds (NaN or
+    /// negative counts as 0, over [`MAX_STEP_S`] is clamped).
+    pub fn step(&mut self, camera: &mut Camera, input: &FollowInput, dt_s: f64) {
+        let dt = if dt_s.is_nan() {
+            0.0
+        } else {
+            dt_s.clamp(0.0, MAX_STEP_S)
+        };
+        let pose = camera.pose();
+
+        let zoom_goal = follow_zoom(input.speed_mps, input.distance_to_maneuver_m);
+        let zoom = pose.zoom + (zoom_goal - pose.zoom) * blend(dt, FOLLOW_ZOOM_TAU_S);
+
+        let bearing = if input.heading_deg.is_finite() {
+            let diff = libm::fmod(f64::from(input.heading_deg) - pose.bearing_deg, 360.0);
+            let delta = if diff > 180.0 {
+                diff - 360.0
+            } else if diff < -180.0 {
+                diff + 360.0
+            } else {
+                diff
+            };
+            pose.bearing_deg + delta * blend(dt, FOLLOW_BEARING_TAU_S)
+        } else {
+            pose.bearing_deg
+        };
+
+        let enter = blend(dt, FOLLOW_ENTER_TAU_S);
+        let pitch = pose.pitch_deg + (FOLLOW_PITCH_DEG - pose.pitch_deg) * enter;
+
+        let target = [
+            0.5 * f64::from(camera.width),
+            PUCK_SCREEN_Y * f64::from(camera.height),
+        ];
+        let from = match self.puck_px {
+            Some(p) => p,
+            None => match camera.world_to_screen(input.puck) {
+                Some([x, y]) if x.is_finite() && y.is_finite() => [f64::from(x), f64::from(y)],
+                _ => target,
+            },
+        };
+        let at = [
+            from[0] + (target[0] - from[0]) * enter,
+            from[1] + (target[1] - from[1]) * enter,
+        ];
+        self.puck_px = Some(at);
+
+        // Turn and zoom first so the center is exact for the final view.
+        camera.set_pose(CameraPose {
+            zoom,
+            bearing_deg: bearing,
+            pitch_deg: pitch,
+            ..pose
+        });
+        let center = camera.center_for(input.puck, [at[0] as f32, at[1] as f32]);
+        camera.set_pose(CameraPose {
+            center,
+            zoom,
+            bearing_deg: bearing,
+            pitch_deg: pitch,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: u32 = 800;
+    const H: u32 = 600;
+
+    fn cam() -> Camera {
+        Camera {
+            // A few hundred px from the puck at this zoom.
+            center: WorldPoint {
+                x: 0.500_05,
+                y: 0.499_95,
+            },
+            zoom: 14.0,
+            width: W,
+            height: H,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        }
+    }
+
+    fn input(heading: f32) -> FollowInput {
+        FollowInput {
+            puck: WorldPoint { x: 0.5, y: 0.5 },
+            heading_deg: heading,
+            speed_mps: 13.0,
+            distance_to_maneuver_m: f64::INFINITY,
+        }
+    }
+
+    fn run(c: &mut Camera, f: &mut FollowCamera, i: &FollowInput, secs: f64) {
+        let n = (secs * 120.0) as usize;
+        for _ in 0..n {
+            f.step(c, i, 1.0 / 120.0);
+        }
+    }
+
+    #[test]
+    fn follow_zoom_curve() {
+        let kmh = |k: f32| k / 3.6;
+        assert!((follow_zoom(0.0, f64::INFINITY) - 17.0).abs() < 1e-9);
+        assert!((follow_zoom(kmh(80.0), f64::INFINITY) - 15.6).abs() < 1e-6);
+        assert!((follow_zoom(kmh(200.0), f64::INFINITY) - 14.6).abs() < 1e-9);
+        assert!((follow_zoom(f32::NAN, f64::INFINITY) - 17.0).abs() < 1e-9);
+        let mut prev = f64::INFINITY;
+        for k in 0..=240 {
+            let z = follow_zoom(kmh(k as f32), f64::INFINITY);
+            assert!(z <= prev + 1e-12, "zoom grew at {k} km/h");
+            prev = z;
+            assert!(follow_zoom(kmh(k as f32), 50.0) >= z);
+            for d in [0.0, 100.0, 299.0, 1000.0, f64::NAN, -5.0] {
+                let b = follow_zoom(kmh(k as f32), d);
+                assert!((14.5..=17.5).contains(&b), "zoom {b} out of bounds");
+            }
+        }
+        assert!(follow_zoom(kmh(50.0), 0.0) > follow_zoom(kmh(50.0), 299.0));
+    }
+
+    #[test]
+    fn puck_settles_low_center() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        let i = input(0.0);
+        run(&mut c, &mut f, &i, 3.0);
+        let [x, y] = c.world_to_screen(i.puck).expect("puck on screen");
+        let (tx, ty) = (W as f32 / 2.0, 0.75 * H as f32);
+        assert!(
+            (x - tx).abs() < 1.0 && (y - ty).abs() < 1.0,
+            "puck at ({x}, {y}) px, want ({tx}, {ty})"
+        );
+    }
+
+    #[test]
+    fn heading_up_after_settling() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        run(&mut c, &mut f, &input(135.0), 3.0);
+        let d = (c.effective_bearing() - 135.0).abs();
+        assert!(d < 0.5, "bearing off by {d} degrees");
+        let p = (c.effective_pitch() - 50.0).abs();
+        assert!(p < 0.5, "pitch off by {p} degrees");
+    }
+
+    #[test]
+    fn turns_the_short_way() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        run(&mut c, &mut f, &input(350.0), 3.0);
+        let i = input(10.0);
+        let mut crossed = false;
+        for _ in 0..360 {
+            f.step(&mut c, &i, 1.0 / 120.0);
+            let b = c.effective_bearing();
+            assert!(!(20.0..340.0).contains(&b), "bearing went through {b}");
+            if b < 5.0 || b > 355.0 {
+                crossed = true;
+            }
+        }
+        assert!(crossed);
+    }
+
+    #[test]
+    fn bad_dt_and_inputs_are_safe() {
+        let mut c = cam();
+        let mut f = FollowCamera::new();
+        let i = input(90.0);
+        for dt in [f64::NAN, -1.0, 1e9, f64::INFINITY, 0.0] {
+            f.step(&mut c, &i, dt);
+            let p = c.pose();
+            assert!(p.zoom.is_finite() && p.bearing_deg.is_finite() && p.pitch_deg.is_finite());
+            assert!(p.center.x.is_finite() && p.center.y.is_finite());
+        }
+        let before = c.effective_bearing();
+        let bad = FollowInput {
+            heading_deg: f32::NAN,
+            speed_mps: f32::NAN,
+            distance_to_maneuver_m: f64::NAN,
+            ..i
+        };
+        f.step(&mut c, &bad, 0.05);
+        assert_eq!(c.effective_bearing(), before);
+        let p = c.pose();
+        assert!(p.zoom.is_finite() && p.pitch_deg.is_finite());
+        assert!(p.center.x.is_finite() && p.center.y.is_finite());
+    }
+}
