@@ -281,6 +281,12 @@ impl SimDrive {
         self.seg >= self.path.speeds.len()
     }
 
+    /// The simulator's clock in milliseconds: the same clock as the fixes'
+    /// `time_ms`, so time speeds scale it (a monotonic clock, not wall time).
+    pub fn now_ms(&self) -> u64 {
+        (self.time_s * 1000.0).round() as u64
+    }
+
     /// Index of the path point the car last passed (the first point of
     /// its segment). A turn planned at a later point is still ahead.
     pub fn point_index(&self) -> u32 {

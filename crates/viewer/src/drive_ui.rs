@@ -9,13 +9,16 @@
 use std::time::Instant;
 
 use brumie_core::geo::{LonLat, project};
-use brumie_core::nav::{NavState, NavStatus, Trip, is_decision, wrong_exits};
+use brumie_core::nav::{
+    Fix, Glide, NavState, NavStatus, PuckPose, Trip, is_decision, split_route, wrong_exits,
+};
 use brumie_core::routing::{Graph, GraphId, ManeuverKind, Route, RoutingSource};
 use brumie_core::style::{NAV_BLUE, OverlayColors};
+use brumie_core::view::FollowInput;
 use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
 use brumie_render_wgpu::{Casing, MapOverlay, OverlayLine, Puck};
 
-use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, bearing, side_exit};
+use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, side_exit};
 
 /// Route fill and casing widths, and the driven trail's, from the mockup.
 const ROUTE_WIDTH_PX: f32 = 12.0;
@@ -206,10 +209,13 @@ pub struct Drive {
     /// Index in [`TIME_SPEEDS`].
     speed: usize,
     last_tick: Instant,
-    /// The last fix's position and heading, for the puck while off the
-    /// route. Only the latest: no trace is kept.
-    last_fix: Option<LonLat>,
-    last_heading: f32,
+    /// The latest fix (its Debug hides the position): the puck's smoothing
+    /// restarts from it on a new route. Only the latest: no trace is kept.
+    last_fix: Option<Fix>,
+    /// Smooths the puck along the current route.
+    glide: Glide,
+    /// The generation whose route `glide` was built for.
+    glide_generation: u32,
     /// The generation whose route the simulator drives.
     driven_generation: u32,
     /// True while the simulator drives the current route point for point
@@ -231,7 +237,10 @@ impl Drive {
         let path = SimPath::along_route(&mut Graph::new(src), &route);
         let driver = NavDriver::start(route, trip, workers);
         let state = driver.state();
+        let glide = Glide::new(driver.route());
         Drive {
+            glide,
+            glide_generation: state.generation,
             driver,
             sim: SimDrive::new(path, seed),
             driven_generation: state.generation,
@@ -239,7 +248,6 @@ impl Drive {
             speed: 0,
             last_tick: now,
             last_fix: None,
-            last_heading: 0.0,
             on_route_path: true,
         }
     }
@@ -267,10 +275,11 @@ impl Drive {
         let Some(fix) = self.sim.advance(dt * speed) else {
             return false;
         };
-        self.last_fix = Some(fix.pos);
-        self.last_heading = fix.bearing_deg;
+        self.last_fix = Some(fix);
         let before = self.state.generation;
         self.state = self.driver.update(&fix, workers);
+        self.sync_glide();
+        self.glide.on_fix(&self.state, &fix);
         if self.state.generation != before
             && self.driver.last_reroute() == Some(RerouteTiming::Ready)
         {
@@ -291,6 +300,20 @@ impl Drive {
             eprintln!("reroute: {ms} ms");
         }
         self.state = self.driver.state();
+        self.sync_glide();
+    }
+
+    /// Builds a new [`Glide`] when the route changed (a new generation),
+    /// fed with the latest fix so the puck does not vanish until the next.
+    fn sync_glide(&mut self) {
+        if self.glide_generation == self.state.generation {
+            return;
+        }
+        self.glide = Glide::new(self.driver.route());
+        self.glide_generation = self.state.generation;
+        if let Some(fix) = self.last_fix {
+            self.glide.on_fix(&self.state, &fix);
+        }
     }
 
     /// True when the route changed and the simulator still drives the
@@ -361,6 +384,7 @@ impl Drive {
             DriveKey::Tolls => {
                 let switched = self.driver.toggle_tolls(workers);
                 self.state = self.driver.state();
+                self.sync_glide();
                 eprintln!(
                     "toll toggle: {}",
                     if switched {
@@ -384,19 +408,49 @@ impl Drive {
         )
     }
 
-    /// What the map shows: the driven part of the route in the trail color,
-    /// the rest in navigation blue with its casing, the pin at the
-    /// destination and the puck (at the match on the route, at the last fix
-    /// when off it).
-    pub fn overlay(&self, night: bool) -> MapOverlay {
+    /// The simulator's clock: what [`Self::pose`] takes.
+    pub fn now_ms(&self) -> u64 {
+        self.sim.now_ms()
+    }
+
+    /// Where the puck is drawn at `now_ms` on the simulator's clock (the
+    /// clock of the fixes); `None` before the first fix.
+    pub fn pose(&mut self, now_ms: u64) -> Option<PuckPose> {
+        self.glide.at(now_ms)
+    }
+
+    /// What the map shows at the simulator's clock: the driven part of the
+    /// route in the trail color, the rest in navigation blue with its
+    /// casing, the pin at the destination and the puck, plus the follow
+    /// camera's input (none before the first fix).
+    pub fn frame(&mut self, night: bool) -> (MapOverlay, Option<FollowInput>) {
+        let pose = self.pose(self.now_ms());
+        let overlay = self.overlay(night, pose.as_ref());
+        let input = pose.map(|p| FollowInput {
+            puck: project(p.pos),
+            heading_deg: p.heading_deg,
+            speed_mps: if self.moving() {
+                self.last_fix.map_or(0.0, |f| f.speed_mps)
+            } else {
+                0.0
+            },
+            distance_to_maneuver_m: if self.state.maneuver.is_some() {
+                self.state.distance_to_maneuver_m
+            } else {
+                f64::INFINITY
+            },
+        });
+        (overlay, input)
+    }
+
+    /// [`Self::frame`]'s overlay for a pose (see there).
+    pub fn overlay(&self, night: bool, pose: Option<&PuckPose>) -> MapOverlay {
         let colors = if night {
             OverlayColors::NIGHT
         } else {
             OverlayColors::DAY
         };
-        let route = self.driver.route();
-        let shape = &route.shape;
-        let on_route = matches!(self.state.status, NavStatus::OnRoute | NavStatus::Arrived);
+        let shape = &self.driver.route().shape;
         let line = |points: &[LonLat], color, casing| OverlayLine {
             points: points.iter().map(|&p| project(p)).collect(),
             color,
@@ -410,38 +464,19 @@ impl Drive {
                 width_px: ROUTE_CASING_PX,
             }),
         };
-        let (lines, puck) = match self.state.matched.filter(|_| on_route) {
-            Some(m) => {
-                let i = (m.shape_index as usize + 1).min(shape.len());
-                let mut trail: Vec<LonLat> = shape[..i].to_vec();
-                trail.push(m.pos);
-                let mut rest = vec![m.pos];
-                rest.extend_from_slice(&shape[i..]);
-                // The heading of the matched segment (the last one at the end).
-                let k = (m.shape_index as usize).min(shape.len().saturating_sub(2));
-                let heading = match shape.get(k..k + 2) {
-                    Some(&[a, b]) => bearing(a, b) as f32,
-                    _ => self.last_heading,
-                };
-                let puck = Puck {
-                    pos: project(m.pos),
-                    heading_deg: heading,
-                };
-                (
-                    vec![
-                        line(&trail, colors.trail, false),
-                        line(&rest, NAV_BLUE, true),
-                    ],
-                    Some(puck),
-                )
+        let puck = pose.map(|p| Puck {
+            pos: project(p.pos),
+            heading_deg: p.heading_deg,
+        });
+        let lines = match pose.filter(|p| p.on_route) {
+            Some(p) => {
+                let (driven, ahead) = split_route(shape, p);
+                vec![
+                    line(&driven, colors.trail, false),
+                    line(&ahead, NAV_BLUE, true),
+                ]
             }
-            None => {
-                let puck = self.last_fix.map(|p| Puck {
-                    pos: project(p),
-                    heading_deg: self.last_heading,
-                });
-                (vec![line(shape, NAV_BLUE, true)], puck)
-            }
+            None => vec![line(shape, NAV_BLUE, true)],
         };
         MapOverlay {
             lines,
@@ -763,7 +798,7 @@ mod tests {
                 d.follow(&src);
             }
         }
-        let before = d.last_fix.expect("a fix");
+        let before = d.last_fix.expect("a fix").pos;
         let g = d.state.generation;
         d.key(DriveKey::Tolls, &src, &workers);
         assert_eq!(d.state.generation, g + 1, "switched at once");
@@ -842,7 +877,7 @@ mod tests {
         assert!(d.driver.last_reroute().is_some());
         assert_eq!(d.panel()[0], "Arrived");
         // Arrived: the whole route is driven, the rest is a point at the end.
-        let o = d.overlay(false);
+        let (o, _) = d.frame(false);
         assert_eq!(o.lines.len(), 2);
         assert!(o.lines[0].color == OverlayColors::DAY.trail && o.lines[0].casing.is_none());
         assert_eq!(o.lines[0].width_px, 14.0);
@@ -850,10 +885,71 @@ mod tests {
         assert!(rest.color == NAV_BLUE && rest.width_px == 12.0);
         assert_eq!(rest.casing.map(|c| c.width_px), Some(17.0));
         assert!(o.puck.is_some() && o.pin.is_some());
-        let night = d.overlay(true);
+        let (night, _) = d.frame(true);
         assert_eq!(
             night.lines[1].casing.map(|c| c.color),
             Some(OverlayColors::NIGHT.route_casing)
+        );
+    }
+
+    /// The puck is drawn on the simulator's clock: at time speed 4 it
+    /// advances four times as fast per real second as at speed 1.
+    #[test]
+    fn drive_pose_uses_sim_clock() {
+        use brumie_core::geo::LonLat;
+        use brumie_core::routing::{RouteOptions, SearchScratch, route_choices};
+        use brumie_host::{load_pack, read_public_key};
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const JAUDE: LonLat = LonLat {
+            lon: 3.0822,
+            lat: 45.7772,
+        };
+        const STATION: LonLat = LonLat {
+            lon: 3.1003,
+            lat: 45.7787,
+        };
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (0, read_public_key(&testdata.join("dev.pub")).unwrap());
+        let pack =
+            Arc::new(load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads"));
+        let workers = RoutingWorkers::spawn(pack.clone(), Arc::new(|| {}));
+        let src = pack.routing().expect("routing");
+        let options = RouteOptions::ALLOW_ALL;
+        let cards = route_choices(&src, JAUDE, STATION, options, &mut SearchScratch::new())
+            .expect("choices");
+        let trip = Trip {
+            destination: STATION,
+            route_type: RouteType::Fastest,
+            options,
+        };
+        // Drives 5 real seconds at the given number of Faster presses.
+        let mut run = |presses: usize| {
+            let mut now = Instant::now();
+            let mut d = Drive::start(&src, cards[0].route.clone(), trip, &workers, 1, now);
+            d.sim.set_quality(GpsQuality::Clean);
+            for _ in 0..presses {
+                d.key(DriveKey::Faster, &src, &workers);
+            }
+            assert!(d.pose(d.now_ms()).is_none(), "no pose before a fix");
+            for _ in 0..50 {
+                now += Duration::from_millis(100);
+                d.tick(now, &workers);
+                // Every frame asks for the pose, as the viewer does.
+                d.pose(d.now_ms());
+            }
+            let ms = d.now_ms();
+            let along = d.pose(ms).expect("a pose after fixes").along_m;
+            (ms, along)
+        };
+        let (ms1, along1) = run(0);
+        let (ms4, along4) = run(2);
+        assert_eq!((ms1, ms4), (5000, 20_000), "the clock scales with speed");
+        assert!(
+            along4 > 2.0 * along1 && along1 > 10.0,
+            "along {along1:.0} m at x1, {along4:.0} m at x4"
         );
     }
 }

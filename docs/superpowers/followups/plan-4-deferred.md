@@ -345,3 +345,39 @@ Rulings made during Plan 4.2 execution (owner may revisit):
   failure reverts the toggle and restores the route's options.
 - R4.2-8 Matching doesn't reach behind the last match when the heading
   points back along the route (ruling B above).
+
+## Plan 4.3a (camera and driving view)
+
+Owner check, all **pending owner check** (nothing below has been tried by
+the owner yet; no result is recorded). The viewer was built in release but
+not run by the implementer (no way to see the window).
+
+Viewer (`cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack`,
+simulated drive with `d`):
+- Follow mode on at drive start: puck low on the screen, heading up, tilted
+  to 50°; the camera glides in rather than snapping. Pending owner check.
+- The puck glides with no jumps at 1 Hz fixes (also at higher time speeds,
+  `+`). Pending owner check.
+- The driven part of the route turns grey behind the puck (trail), the rest
+  stays navigation blue with its casing. Pending owner check.
+- Rotate `q`/`e` (±15°), tilt `r`/`f` (±10°), `x` north up and flat: eased,
+  and they turn follow mode off. Pending owner check.
+- Shift + left drag: horizontal rotates (0.25° per px, dragging right turns
+  the map clockwise, so the bearing decreases), vertical tilts (up = more).
+  Pending owner check.
+- `c` comes back to follow mode (glides in); any drag or wheel turns it off.
+  Pending owner check.
+- Night mode `n` while driving (trail and casing colors). Pending owner check.
+- Missed turn `w`: puck leaves the route, reroute, follow continues.
+  Pending owner check.
+
+Phone (build from Task 8):
+- Rotate with two fingers; tilt up to 60°. Pending owner check.
+- Pinch without accidental rotation. Pending owner check.
+- Pan and fling while tilted. Pending owner check.
+- 120 Hz. Pending owner check.
+- Stutter measurement from Task 2 (a)–(d) and p95 of panning tilted from
+  Task 8. Pending owner check.
+
+Tuning asks (zoom curve, widths, constants) go here once the owner has
+tried it; they are follow-up commits, not a re-plan.

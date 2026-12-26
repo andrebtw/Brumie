@@ -9,7 +9,7 @@ use crate::routing_ui::{CardView, ChoicesRequest, RouteUi, UiKey};
 use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
 use brumie_core::geo::{project, unproject};
 use brumie_core::style::Style;
-use brumie_core::view::Camera;
+use brumie_core::view::{Camera, CameraPose, EASE_S, FollowCamera, Motion};
 use brumie_host::{Job, JobResult, LoadedPack, RoutingWorkers};
 use brumie_render_wgpu::{MapRenderer, TileFeed, TilePrep};
 use std::sync::Arc;
@@ -25,6 +25,83 @@ use winit::window::{Window, WindowId};
 const ZOOM_PER_LINE: f64 = 0.5;
 /// Pixels of touchpad scroll per zoom level.
 const PIXELS_PER_ZOOM: f64 = 200.0;
+
+/// Degrees of rotation or tilt per pixel of Shift-drag.
+const DEG_PER_DRAG_PX: f64 = 0.25;
+/// Degrees of one `q`/`e` press.
+const ROTATE_STEP_DEG: f64 = 15.0;
+/// Degrees of one `r`/`f` press.
+const TILT_STEP_DEG: f64 = 10.0;
+
+/// A camera key (search box closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraKey {
+    /// `c`: follow mode on or off.
+    Follow,
+    /// `q`: bearing -15 degrees.
+    RotateLeft,
+    /// `e`: bearing +15 degrees.
+    RotateRight,
+    /// `r`: tilt +10 degrees.
+    TiltUp,
+    /// `f`: tilt -10 degrees.
+    TiltDown,
+    /// `x`: north up and flat.
+    NorthUp,
+}
+
+/// The pose a rotate or tilt key asks for (`None` for `c`).
+fn camera_target(pose: CameraPose, key: CameraKey) -> Option<CameraPose> {
+    let mut to = pose;
+    match key {
+        CameraKey::Follow => return None,
+        CameraKey::RotateLeft => to.bearing_deg -= ROTATE_STEP_DEG,
+        CameraKey::RotateRight => to.bearing_deg += ROTATE_STEP_DEG,
+        CameraKey::TiltUp => to.pitch_deg += TILT_STEP_DEG,
+        CameraKey::TiltDown => to.pitch_deg -= TILT_STEP_DEG,
+        CameraKey::NorthUp => {
+            to.bearing_deg = 0.0;
+            to.pitch_deg = 0.0;
+        }
+    }
+    Some(to)
+}
+
+/// Follow mode: the camera keeps the puck low on the screen, heading up.
+#[derive(Default)]
+struct Follow {
+    on: bool,
+    camera: FollowCamera,
+}
+
+impl Follow {
+    /// Turns follow mode on; the camera glides in rather than snapping.
+    fn enter(&mut self) {
+        self.on = true;
+        self.camera.reset();
+    }
+
+    /// Any manual camera move ends follow mode.
+    fn leave(&mut self) {
+        self.on = false;
+    }
+}
+
+/// A left-button drag by `(dx, dy)` pixels: pans, or with Shift rotates
+/// (horizontal) and tilts (vertical). Either way follow mode ends.
+///
+/// Signs: dragging right turns the map clockwise under the mouse, so the
+/// bearing decreases by 0.25 degrees per pixel; dragging up tilts more.
+fn drag_camera(camera: &mut Camera, follow: &mut Follow, dx: f64, dy: f64, shift: bool) {
+    follow.leave();
+    if shift {
+        let center = [camera.width as f32 / 2.0, camera.height as f32 / 2.0];
+        camera.rotate_about(-dx * DEG_PER_DRAG_PX, center);
+        camera.tilt_by(-dy * DEG_PER_DRAG_PX);
+    } else {
+        camera.pan_pixels(dx as f32, dy as f32);
+    }
+}
 
 /// What wakes the event loop besides the window.
 #[derive(Debug)]
@@ -57,6 +134,12 @@ pub struct App {
     is_night: bool,
     cursor: Option<PhysicalPosition<f64>>,
     dragging: bool,
+    /// Shift is held.
+    shift: bool,
+    follow: Follow,
+    /// Eased camera moves (rotate and tilt keys).
+    motion: Motion,
+    last_frame: Option<Instant>,
     route_ui: RouteUi,
     search: SearchUi,
     /// The simulated drive, while one runs.
@@ -90,6 +173,10 @@ impl App {
             is_night: false,
             cursor: None,
             dragging: false,
+            shift: false,
+            follow: Follow::default(),
+            motion: Motion::idle(),
+            last_frame: None,
             route_ui: RouteUi::new(),
             search: SearchUi::new(),
             drive: None,
@@ -229,6 +316,23 @@ impl App {
         self.camera.width = target.0;
         self.camera.height = target.1;
         self.camera.pixel_ratio = g.window.scale_factor();
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+        let motion_active = self.motion.step(&mut self.camera, dt);
+        // The drive's lines and puck follow the simulator's clock, so they
+        // are rebuilt every frame; the follow camera uses the same pose.
+        if let Some(d) = self.drive.as_mut() {
+            let (overlay, input) = d.frame(self.is_night);
+            g.map.set_overlay(overlay);
+            if self.follow.on
+                && let Some(input) = input
+            {
+                self.follow.camera.step(&mut self.camera, &input, dt);
+            }
+        }
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -260,10 +364,16 @@ impl App {
         );
         g.window.pre_present_notify();
         g.queue.present(frame);
-        // The car keeps moving until it arrives; finished tiles left over
-        // after the upload budget need another frame.
-        if self.drive.as_ref().is_some_and(Drive::moving) || g.map.has_ready_tiles(&self.tiles) {
+        // The car keeps moving until it arrives, an eased move runs, and
+        // finished tiles left over after the upload budget need another
+        // frame. Otherwise the loop waits for events.
+        if self.drive.as_ref().is_some_and(Drive::moving)
+            || motion_active
+            || g.map.has_ready_tiles(&self.tiles)
+        {
             g.window.request_redraw();
+        } else {
+            self.last_frame = None;
         }
     }
 
@@ -271,8 +381,8 @@ impl App {
     /// runs, else the route choices.
     fn routes_changed(&mut self) {
         if let Some(g) = self.gfx.as_mut() {
-            let overlay = match &self.drive {
-                Some(d) => d.overlay(self.is_night),
+            let overlay = match self.drive.as_mut() {
+                Some(d) => d.frame(self.is_night).0,
                 None => self.route_ui.overlay(),
             };
             g.map.set_overlay(overlay);
@@ -310,6 +420,7 @@ impl App {
     fn start_stop(&mut self) {
         if let Some(d) = self.drive.take() {
             d.stop(&self.workers);
+            self.follow.leave();
             self.routes_changed();
             return;
         }
@@ -330,7 +441,30 @@ impl App {
             seed,
             Instant::now(),
         ));
+        // The camera glides to the puck, not snaps.
+        self.motion.stop();
+        self.follow.enter();
         self.routes_changed();
+    }
+
+    /// A camera key: `c` toggles follow mode (while driving), the rest move
+    /// the camera by an eased step and end follow mode.
+    fn camera_key(&mut self, key: CameraKey) {
+        match camera_target(self.camera.pose(), key) {
+            None => {
+                if self.follow.on {
+                    self.follow.leave();
+                } else if self.drive.is_some() {
+                    self.motion.stop();
+                    self.follow.enter();
+                }
+            }
+            Some(to) => {
+                self.follow.leave();
+                self.motion.ease_to(&self.camera, to, EASE_S);
+            }
+        }
+        self.request_redraw();
     }
 
     /// A drive key other than `d`, while a drive runs.
@@ -431,6 +565,7 @@ impl App {
                 // The route casing has a color for each.
                 self.routes_changed();
             }
+            KeyAction::Camera(key) => self.camera_key(key),
             KeyAction::Drive(DriveKey::StartStop) => self.start_stop(),
             KeyAction::Drive(key) => self.drive_key(key),
             KeyAction::Route(key) => {
@@ -512,6 +647,7 @@ enum KeyAction<'a> {
     ToggleNight,
     Route(UiKey),
     Drive(DriveKey),
+    Camera(CameraKey),
 }
 
 /// Decides where a key goes. While the search box is open it takes every
@@ -542,6 +678,8 @@ fn route_key<'a>(
         KeyAction::ToggleNight
     } else if let Some(k) = drive_key(c) {
         KeyAction::Drive(k)
+    } else if let Some(k) = camera_key(c) {
+        KeyAction::Camera(k)
     } else {
         ui_key(c).map_or(KeyAction::None, KeyAction::Route)
     }
@@ -556,6 +694,19 @@ fn drive_key(c: &str) -> Option<DriveKey> {
         "g" | "G" => DriveKey::Gps,
         "w" => DriveKey::MissTurn,
         "W" => DriveKey::TurnOff,
+        _ => return None,
+    })
+}
+
+/// The camera key for a typed character.
+fn camera_key(c: &str) -> Option<CameraKey> {
+    Some(match c {
+        "c" | "C" => CameraKey::Follow,
+        "q" | "Q" => CameraKey::RotateLeft,
+        "e" | "E" => CameraKey::RotateRight,
+        "r" | "R" => CameraKey::TiltUp,
+        "f" | "F" => CameraKey::TiltDown,
+        "x" | "X" => CameraKey::NorthUp,
         _ => return None,
     })
 }
@@ -613,6 +764,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Right,
                 ..
             } => self.right_click(),
+            WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 self.dragging = false;
@@ -621,8 +773,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.dragging
                     && let Some(prev) = self.cursor
                 {
-                    self.camera
-                        .pan_pixels((position.x - prev.x) as f32, (position.y - prev.y) as f32);
+                    self.motion.stop();
+                    drag_camera(
+                        &mut self.camera,
+                        &mut self.follow,
+                        position.x - prev.x,
+                        position.y - prev.y,
+                        self.shift,
+                    );
                     self.request_redraw();
                 }
                 self.cursor = Some(position);
@@ -639,6 +797,8 @@ impl ApplicationHandler<UserEvent> for App {
                     ],
                     |c| [c.x as f32, c.y as f32],
                 );
+                self.motion.stop();
+                self.follow.leave();
                 self.camera.zoom_at(levels.exp2(), at);
                 self.request_redraw();
             }
@@ -767,7 +927,7 @@ mod tests {
             KeyAction::Route(UiKey::Digit(3))
         );
         assert_eq!(route_key(false, None, Some("7")), KeyAction::None);
-        assert_eq!(route_key(false, None, Some("x")), KeyAction::None);
+        assert_eq!(route_key(false, None, Some("z")), KeyAction::None);
         // Named keys do nothing while the box is closed.
         assert_eq!(
             route_key(false, Some(SearchKey::Enter), Some("\r")),
@@ -818,5 +978,69 @@ mod tests {
         ] {
             assert_eq!(while_driving(a.clone()), a);
         }
+    }
+
+    #[test]
+    fn camera_keys_map() {
+        for (t, k) in [
+            ("c", CameraKey::Follow),
+            ("C", CameraKey::Follow),
+            ("q", CameraKey::RotateLeft),
+            ("e", CameraKey::RotateRight),
+            ("r", CameraKey::TiltUp),
+            ("f", CameraKey::TiltDown),
+            ("x", CameraKey::NorthUp),
+        ] {
+            assert_eq!(route_key(false, None, Some(t)), KeyAction::Camera(k), "{t}");
+            // Also while driving; the open search box takes them as text.
+            assert_eq!(while_driving(KeyAction::Camera(k)), KeyAction::Camera(k));
+            assert_eq!(route_key(true, None, Some(t)), KeyAction::SearchText(t));
+        }
+        let at = |bearing_deg, pitch_deg| CameraPose {
+            center: project(brumie_core::geo::LonLat {
+                lon: 3.0,
+                lat: 45.0,
+            }),
+            zoom: 12.0,
+            bearing_deg,
+            pitch_deg,
+        };
+        let to = |key, p| camera_target(p, key).expect("a pose");
+        assert_eq!(to(CameraKey::RotateLeft, at(0.0, 0.0)).bearing_deg, -15.0);
+        assert_eq!(to(CameraKey::RotateRight, at(10.0, 0.0)).bearing_deg, 25.0);
+        assert_eq!(to(CameraKey::TiltUp, at(0.0, 20.0)).pitch_deg, 30.0);
+        assert_eq!(to(CameraKey::TiltDown, at(0.0, 20.0)).pitch_deg, 10.0);
+        let n = to(CameraKey::NorthUp, at(77.0, 33.0));
+        assert_eq!((n.bearing_deg, n.pitch_deg), (0.0, 0.0));
+        assert!(camera_target(at(0.0, 0.0), CameraKey::Follow).is_none());
+    }
+
+    #[test]
+    fn drag_leaves_follow_mode() {
+        let mut camera = Camera {
+            center: project(brumie_core::geo::LonLat {
+                lon: 3.0,
+                lat: 45.0,
+            }),
+            zoom: 12.0,
+            width: 800,
+            height: 600,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 30.0,
+        };
+        let mut follow = Follow::default();
+        follow.enter();
+        assert!(follow.on);
+        drag_camera(&mut camera, &mut follow, 10.0, 5.0, false);
+        assert!(!follow.on, "a drag ends follow mode");
+
+        // Shift-drag right by 40 px: bearing -10 degrees; up by 20 px: +5 tilt.
+        follow.enter();
+        drag_camera(&mut camera, &mut follow, 40.0, -20.0, true);
+        assert!(!follow.on);
+        let p = camera.pose();
+        assert!((p.bearing_deg - 350.0).abs() < 1e-6, "{}", p.bearing_deg);
+        assert!((p.pitch_deg - 35.0).abs() < 1e-6, "{}", p.pitch_deg);
     }
 }
