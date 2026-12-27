@@ -4,14 +4,16 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::line::RouteLine;
+use super::line::{RouteLine, local, scale, shifted};
 use super::{Fix, HEADING_MIN_SPEED_MPS, NavState, NavStatus};
 use crate::geo::LonLat;
 use crate::routing::Route;
 
 /// The puck keeps moving at the last speed for this long after a fix.
 pub const GLIDE_EXTRAPOLATE_MAX_S: f64 = 1.5;
-/// Time constant of the blend toward the target.
+/// Time constant of the blend toward the target, and of the decay of the
+/// display offset after a rejoin or a reroute (under 1 m after 1.5 s for
+/// offsets up to about 300 m).
 pub const GLIDE_BLEND_TAU_S: f64 = 0.25;
 
 /// Where to draw the puck.
@@ -55,6 +57,30 @@ pub struct Glide {
     segment: u32,
     /// The last fix while off the route.
     off_target: LonLat,
+    /// Shown minus logical position (east, north metres), decaying to 0.
+    /// Zero off the route.
+    offset_m: (f64, f64),
+    /// Shown minus logical heading (shorter arc, degrees), decaying to 0.
+    heading_offset_deg: f64,
+    /// Where the previous route's puck was drawn (see `continue_from`),
+    /// until the first fix.
+    seed: Option<(LonLat, f32)>,
+}
+
+/// `a - b` as an angle in `(-180, 180]` degrees.
+fn arc_deg(a: f32, b: f32) -> f64 {
+    let d = libm::fmod(f64::from(a) - f64::from(b), 360.0);
+    if d > 180.0 {
+        d - 360.0
+    } else if d <= -180.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
+fn norm_deg(a: f64) -> f32 {
+    libm::fmod(libm::fmod(a, 360.0) + 360.0, 360.0) as f32
 }
 
 /// NaN, negative or infinite speeds count as 0.
@@ -82,6 +108,32 @@ impl Glide {
             heading_deg: 0.0,
             segment: 0,
             off_target: origin,
+            offset_m: (0.0, 0.0),
+            heading_offset_deg: 0.0,
+            seed: None,
+        }
+    }
+
+    /// A Glide for a new route that starts where the puck is drawn now
+    /// (`shown`, at `now_ms`) and blends into the new route instead of
+    /// jumping.
+    pub fn continue_from(route: &Route, shown: &PuckPose, now_ms: u64) -> Glide {
+        let mut g = Glide::new(route);
+        if shown.pos.lon.is_finite() && shown.pos.lat.is_finite() && shown.heading_deg.is_finite() {
+            g.seed = Some((shown.pos, shown.heading_deg));
+            g.last_step_ms = Some(now_ms);
+        }
+        g
+    }
+
+    /// Makes the shown pose (`pos`, `heading`) the start of a blend into
+    /// the route at `along`.
+    fn start_blend(&mut self, pos: LonLat, heading: f32, along: f64) {
+        let (logical, bearing, _) = self.line.point_at(along);
+        let (dx, dy) = local(logical, pos, scale(logical, pos));
+        if dx.is_finite() && dy.is_finite() && bearing.is_finite() {
+            self.offset_m = (dx, dy);
+            self.heading_offset_deg = arc_deg(heading, bearing);
         }
     }
 
@@ -106,6 +158,12 @@ impl Glide {
                 };
                 if !self.started || !self.on_route {
                     self.shown_along = along;
+                    if self.started {
+                        // Rejoin: blend from where the puck is drawn.
+                        self.start_blend(self.pos, self.heading_deg, along);
+                    } else if let Some((pos, heading)) = self.seed {
+                        self.start_blend(pos, heading, along);
+                    }
                 }
                 self.on_route = true;
                 self.anchor_along = along;
@@ -114,11 +172,22 @@ impl Glide {
             }
             None => {
                 if !self.started {
-                    self.pos = fix.pos;
+                    match self.seed {
+                        Some((pos, heading)) => {
+                            self.pos = pos;
+                            self.heading_deg = heading;
+                        }
+                        None => self.pos = fix.pos,
+                    }
                 } else if self.on_route {
-                    // No `at()` ran since the last on-route fix: start the
-                    // blend from where the puck is on the route.
-                    self.pos = self.line.point_at(self.shown_along).0;
+                    // Start the blend from where the puck is drawn: on the
+                    // route, plus the offset left from a rejoin.
+                    let (logical, bearing, _) = self.line.point_at(self.shown_along);
+                    let (dx, dy) = self.offset_m;
+                    self.pos = shifted(logical, dx, dy, scale(logical, logical));
+                    self.heading_deg = norm_deg(f64::from(bearing) + self.heading_offset_deg);
+                    self.offset_m = (0.0, 0.0);
+                    self.heading_offset_deg = 0.0;
                 }
                 self.on_route = false;
                 self.off_target = fix.pos;
@@ -139,7 +208,8 @@ impl Glide {
             .last_step_ms
             .map_or(0.0, |t| now_ms.saturating_sub(t) as f64 / 1000.0);
         self.last_step_ms = Some(self.last_step_ms.map_or(now_ms, |t| t.max(now_ms)));
-        let alpha = 1.0 - libm::exp(-dt_s / GLIDE_BLEND_TAU_S);
+        let keep = libm::exp(-dt_s / GLIDE_BLEND_TAU_S);
+        let alpha = 1.0 - keep;
         if self.on_route {
             let elapsed_s = now_ms.saturating_sub(self.anchor_time_ms) as f64 / 1000.0;
             let target = (self.anchor_along
@@ -152,6 +222,17 @@ impl Glide {
             self.pos = pos;
             self.heading_deg = bearing;
             self.segment = segment;
+            // The logical pose plus the decaying display offset.
+            self.offset_m = (self.offset_m.0 * keep, self.offset_m.1 * keep);
+            self.heading_offset_deg *= keep;
+            let (dx, dy) = self.offset_m;
+            return Some(PuckPose {
+                pos: shifted(pos, dx, dy, scale(pos, pos)),
+                heading_deg: norm_deg(f64::from(bearing) + self.heading_offset_deg),
+                along_m: self.shown_along,
+                segment,
+                on_route: true,
+            });
         } else {
             // Both positions are finite (see `on_fix`; the route's own points
             // may not be, so check the result too).
@@ -429,6 +510,88 @@ mod tests {
         }
         on(&mut g, 100.0, 10.0, 3000);
         g.at(3500);
+    }
+
+    #[test]
+    fn rejoin_does_not_snap() {
+        let mut g = Glide::new(&route());
+        on(&mut g, 100.0, 10.0, 0);
+        g.at(0);
+        let off = Fix {
+            pos: offset(at(150.0), 0.0, 15.0),
+            speed_mps: 10.0,
+            bearing_deg: 0.0,
+            accuracy_m: 5.0,
+            time_ms: 100,
+        };
+        g.on_fix(&state(NavStatus::OffRoute, None), &off);
+        let mut t = 100;
+        let mut prev = g.at(t).unwrap().pos;
+        while t < 3000 {
+            t += 8;
+            prev = g.at(t).unwrap().pos;
+        }
+        // Back on the route, about 15 m from where the puck is drawn.
+        on(&mut g, 150.0, 10.0, t);
+        let start = t;
+        while t < start + 1500 {
+            t += 8;
+            let p = g.at(t).unwrap();
+            assert!(p.on_route);
+            let s = dist_m(prev, p.pos);
+            assert!(s <= 10.0 * 0.008 + 0.5, "step {s} m");
+            prev = p.pos;
+        }
+        let p = g.at(t).unwrap();
+        assert!(dist_m(p.pos, at(p.along_m)) < 1.0);
+    }
+
+    #[test]
+    fn reroute_does_not_snap() {
+        let old = PuckPose {
+            pos: offset(at(0.0), 0.0, 12.0),
+            heading_deg: 90.0,
+            along_m: 500.0,
+            segment: 2,
+            on_route: true,
+        };
+        let mut g = Glide::continue_from(&route(), &old, 5000);
+        on(&mut g, 0.0, 0.0, 5000);
+        let p = g.at(5000).unwrap();
+        assert!(dist_m(p.pos, old.pos) < 0.1, "{}", dist_m(p.pos, old.pos));
+        let p = g.at(6500).unwrap();
+        assert!(dist_m(p.pos, at(p.along_m)) < 1.0);
+        assert!(p.on_route);
+    }
+
+    #[test]
+    fn heading_blends_the_short_way() {
+        // A route heading north (bearing 0), the old puck heading 350.
+        let mut r = route();
+        r.shape = (0..=4)
+            .map(|i| offset(at(0.0), 0.0, 250.0 * f64::from(i)))
+            .collect();
+        let old = PuckPose {
+            pos: r.shape[0],
+            heading_deg: 350.0,
+            along_m: 0.0,
+            segment: 0,
+            on_route: true,
+        };
+        let mut g = Glide::continue_from(&r, &old, 0);
+        let mut st = state(NavStatus::OnRoute, None);
+        st.matched = Some(MatchedPos {
+            pos: r.shape[0],
+            shape_index: 0,
+            along_m: 0.0,
+        });
+        g.on_fix(&st, &fix(0.0, 0.0, 0));
+        let first = g.at(0).unwrap().heading_deg;
+        assert!((first - 350.0).abs() < 0.1, "{first}");
+        for t in (0..=2000).step_by(20) {
+            let h = g.at(t).unwrap().heading_deg;
+            assert!(h >= 350.0 - 1e-3 || h <= 1e-3, "{h}");
+        }
     }
 
     #[test]

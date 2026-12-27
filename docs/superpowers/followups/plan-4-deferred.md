@@ -371,10 +371,11 @@ simulated drive with `d`):
 - Missed turn `w`: puck leaves the route, reroute, follow continues.
   Pending owner check.
 
-Open, fix before `Glide` drives the phone in 4.3b/4.4: the puck snaps (usually
-a few metres) when it rejoins the route from off-route and on a reroute; the
-spec says "blending into each new fix instead of jumping". Found by the final
-whole-branch review, which also left some minors marked "can wait".
+Fixed in Plan 4.3b (Task 1): the puck snapped (usually a few metres) when it
+rejoined the route from off-route and on a reroute. `Glide` now keeps a
+decaying display offset (position and heading), and the viewer builds the new
+route's `Glide` with `Glide::continue_from`. The final whole-branch review also
+left some minors marked "can wait".
 
 Phone, measured by Claude over wireless adb on 2026-12-27 (debug build of
 bdee7a9, Puy-de-Dôme pack, night mode unless noted). Not yet tried by hand by

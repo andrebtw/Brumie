@@ -219,6 +219,8 @@ pub struct Drive {
     last_fix: Option<Fix>,
     /// Smooths the puck along the current route.
     glide: Glide,
+    /// The pose last drawn and its time, for the next route's glide.
+    shown: Option<(PuckPose, u64)>,
     /// The generation whose route `glide` was built for.
     glide_generation: u32,
     /// The generation whose route the simulator drives.
@@ -250,6 +252,7 @@ impl Drive {
         let glide = Glide::new(driver.route());
         Drive {
             glide,
+            shown: None,
             glide_generation: state.generation,
             driver,
             sim: SimDrive::new(path, seed),
@@ -343,7 +346,12 @@ impl Drive {
         if self.glide_generation == self.state.generation {
             return;
         }
-        self.glide = Glide::new(self.driver.route());
+        // Continue from where the puck was drawn, so it blends into the
+        // new route instead of snapping.
+        self.glide = match self.shown {
+            Some((pose, now_ms)) => Glide::continue_from(self.driver.route(), &pose, now_ms),
+            None => Glide::new(self.driver.route()),
+        };
         self.glide_generation = self.state.generation;
         if let Some(fix) = self.last_fix {
             self.glide.on_fix(&self.state, &fix);
@@ -453,7 +461,9 @@ impl Drive {
     /// Where the puck is drawn at `now_ms` on the simulator's clock (the
     /// clock of the fixes); `None` before the first fix.
     pub fn pose(&mut self, now_ms: u64) -> Option<PuckPose> {
-        self.glide.at(now_ms)
+        let pose = self.glide.at(now_ms);
+        self.shown = pose.map(|p| (p, now_ms));
+        pose
     }
 
     /// What the map shows at the simulator's clock: the driven part of the

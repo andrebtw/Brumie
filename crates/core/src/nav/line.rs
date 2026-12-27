@@ -49,6 +49,14 @@ pub(crate) fn local(a: LonLat, b: LonLat, k: f64) -> (f64, f64) {
     ((b.lon - a.lon) * k * M_PER_DEG, (b.lat - a.lat) * M_PER_DEG)
 }
 
+/// The point `(dx, dy)` metres (east, north) from `a`; `k` as from [`scale`].
+pub(crate) fn shifted(a: LonLat, dx: f64, dy: f64, k: f64) -> LonLat {
+    LonLat {
+        lon: a.lon + dx / (k * M_PER_DEG),
+        lat: a.lat + dy / M_PER_DEG,
+    }
+}
+
 /// Longitude scale (cos of the latitude) for a segment.
 pub(crate) fn scale(a: LonLat, b: LonLat) -> f64 {
     libm::cos(((a.lat + b.lat) / 2.0).to_radians())
