@@ -6,6 +6,7 @@ pub mod cache;
 pub mod overlay;
 pub mod prep;
 pub mod tessellate;
+mod text;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
 pub use overlay::{MapOverlay, Puck};
@@ -15,7 +16,9 @@ pub use tessellate::{
     TILE_VERTEX_BUDGET, TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
+use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::TileId;
+use brumie_core::labels::Sprite;
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::{Rgba, Style};
 use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PITCH_DEG, MAX_VISIBLE_TILES};
@@ -258,19 +261,21 @@ impl FrameBuffers {
         index_count
     }
 
-    /// Draws the first `index_count` indices with the uniform at
-    /// `uniform_offset`.
+    /// Draws the indices in `indices` with the uniform at `uniform_offset`.
     fn draw<'p>(
         &self,
         pass: &mut wgpu::RenderPass<'p>,
         bind_group: &wgpu::BindGroup,
         uniform_offset: u32,
-        index_count: u32,
+        indices: std::ops::Range<u32>,
     ) {
+        if indices.is_empty() {
+            return;
+        }
         pass.set_bind_group(0, bind_group, &[uniform_offset]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..index_count, 0, 0..1);
+        pass.draw_indexed(indices, 0, 0..1);
     }
 }
 
@@ -302,6 +307,10 @@ pub struct MapRenderer {
     /// How long a style switch may wait for the new tiles; `None` waits for
     /// as long as it takes (tests, so the result never depends on wall time).
     switch_timeout: Option<Duration>,
+    /// Label sprites from the glyph atlas, drawn above the haze.
+    text: text::TextPass,
+    /// Sprites set by [`MapRenderer::set_test_sprites`].
+    test_sprites: Vec<Sprite>,
 }
 
 #[derive(Clone, Copy)]
@@ -440,7 +449,26 @@ impl MapRenderer {
             last_wanted: Vec::new(),
             shown: None,
             switch_timeout: Some(Duration::from_millis(STYLE_SWITCH_MAX_MS)),
+            text: text::TextPass::new(device, format, SAMPLE_COUNT),
+            test_sprites: Vec::new(),
         }
+    }
+
+    /// Uploads the pack's glyph atlas (an R8Unorm texture), replacing any
+    /// previous one. Labels are drawn only once an atlas is set.
+    pub fn set_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas: Arc<GlyphAtlas>,
+    ) {
+        self.text.set_atlas(device, queue, atlas);
+    }
+
+    /// Sprites drawn after the placed labels, for reference images.
+    #[doc(hidden)]
+    pub fn set_test_sprites(&mut self, sprites: Vec<Sprite>) {
+        self.test_sprites = sprites;
     }
 
     /// The target format given to [`MapRenderer::new`].
@@ -463,8 +491,9 @@ impl MapRenderer {
     }
 
     /// Tessellates the ground and screen-space overlays for `camera`,
-    /// uploads them with their uniforms, and returns their index counts
-    /// (0 for nothing).
+    /// uploads them with their uniforms, and returns the ground index count,
+    /// the haze's (the first indices of the screen mesh) and the whole screen
+    /// mesh's (0 for nothing).
     fn prepare_overlays(
         &mut self,
         device: &wgpu::Device,
@@ -472,7 +501,7 @@ impl MapRenderer {
         camera: &Camera,
         background: Rgba,
         srgb: bool,
-    ) -> (u32, u32) {
+    ) -> (u32, u32, u32) {
         let ground = if self.overlay.lines.is_empty() {
             0
         } else {
@@ -495,6 +524,7 @@ impl MapRenderer {
             );
         }
         let mut mesh = screen_mesh(camera, background);
+        let haze = mesh.indices.len() as u32;
         if let Some(pin) = self.overlay.pin {
             overlay::append(&mut mesh, overlay::pin_mesh(camera, pin));
         }
@@ -516,7 +546,7 @@ impl MapRenderer {
                 bytemuck::bytes_of(&u),
             );
         }
-        (ground, screen)
+        (ground, haze.min(screen), screen)
     }
 
     /// (Re)creates the multisampled color target when the size changes.
@@ -758,8 +788,11 @@ impl MapRenderer {
             queue.write_buffer(&self.uniforms, 0, &self.staging);
         }
 
-        let (ground_indices, screen_indices) =
+        let (ground_indices, haze_indices, screen_indices) =
             self.prepare_overlays(device, queue, camera, background, srgb);
+        let text_indices = self
+            .text
+            .prepare(queue, &self.test_sprites, screen_to_clip(w, h), srgb);
         let clear = clear_color(background, srgb);
         self.ensure_msaa(device, (w, h));
         let msaa = &self.msaa.as_ref().expect("created above").view;
@@ -790,17 +823,26 @@ impl MapRenderer {
                 pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..tile.index_count, 0, 0..1);
             }
-            // Ground overlays, then the screen-space ones (haze) above them.
-            for (buffers, slot, count) in [
-                (&self.ground, GROUND_SLOT, ground_indices),
-                (&self.screen, SCREEN_SLOT, screen_indices),
-            ] {
-                if count > 0
-                    && let Some(b) = buffers
-                {
-                    let offset = (self.uniform_stride * slot) as u32;
-                    b.draw(&mut pass, &self.bind_group, offset, count);
-                }
+            // Ground overlays, the haze, labels, then the pin and the puck.
+            let ground = (self.uniform_stride * GROUND_SLOT) as u32;
+            let screen = (self.uniform_stride * SCREEN_SLOT) as u32;
+            if let Some(b) = &self.ground {
+                b.draw(&mut pass, &self.bind_group, ground, 0..ground_indices);
+            }
+            if let Some(b) = &self.screen {
+                b.draw(&mut pass, &self.bind_group, screen, 0..haze_indices);
+            }
+            if text_indices > 0 {
+                self.text.draw(&mut pass, text_indices);
+                pass.set_pipeline(&self.pipeline);
+            }
+            if let Some(b) = &self.screen {
+                b.draw(
+                    &mut pass,
+                    &self.bind_group,
+                    screen,
+                    haze_indices..screen_indices,
+                );
             }
         }
         queue.submit([encoder.finish()]);
@@ -994,6 +1036,26 @@ pub fn render_to_rgba_on(
     render_headless(backend, camera, style, source, MapOverlay::default())
 }
 
+/// [`render_to_rgba`] with `atlas` set and `sprites` given to
+/// [`MapRenderer::set_test_sprites`].
+pub fn render_to_rgba_with_sprites(
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    atlas: Arc<GlyphAtlas>,
+    sprites: Vec<Sprite>,
+) -> Option<Vec<u8>> {
+    let labels = Some((atlas, sprites));
+    render_headless_with(
+        HeadlessBackend::Vulkan,
+        camera,
+        style,
+        source,
+        MapOverlay::default(),
+        labels,
+    )
+}
+
 fn render_headless(
     backend: HeadlessBackend,
     camera: &Camera,
@@ -1001,11 +1063,26 @@ fn render_headless(
     source: &dyn TileSource,
     overlay: MapOverlay,
 ) -> Option<Vec<u8>> {
+    render_headless_with(backend, camera, style, source, overlay, None)
+}
+
+fn render_headless_with(
+    backend: HeadlessBackend,
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    overlay: MapOverlay,
+    labels: Option<(Arc<GlyphAtlas>, Vec<Sprite>)>,
+) -> Option<Vec<u8>> {
     with_headless_device(backend, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
         renderer.set_style_switch_timeout(None);
         renderer.set_overlay(overlay);
+        if let Some((atlas, sprites)) = labels {
+            renderer.set_atlas(device, queue, atlas);
+            renderer.set_test_sprites(sprites);
+        }
         renderer.render(
             device,
             queue,

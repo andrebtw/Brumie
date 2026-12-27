@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reference-image tests. Run with `BRUMIE_UPDATE_REFS=1` to rewrite the PNGs.
 
+use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, WorldPoint, project, tile_origin, tile_size};
+use brumie_core::labels::{LabelKind, PoiClass, Sprite, layout_line, layout_point};
 use brumie_core::mvt::{
     Feature, GeomType, Geometry, Layer, Polygon, Tile, Value, encode, encode_geometry,
 };
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::{NAV_BLUE, OverlayColors, Rgba, Style};
+use brumie_core::style::{LabelPalette, NAV_BLUE, OverlayColors, Rgba, Style};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
     Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
-    render_to_rgba_on, render_to_rgba_with_overlay,
+    render_to_rgba_on, render_to_rgba_with_overlay, render_to_rgba_with_sprites,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,7 +151,13 @@ fn check_with(
     source: &dyn TileSource,
     overlay: MapOverlay,
 ) {
-    let Some(img) = render_to_rgba_with_overlay(camera, style, source, overlay) else {
+    let img = render_to_rgba_with_overlay(camera, style, source, overlay);
+    compare(name, camera, img);
+}
+
+/// Compares a rendered frame (`None`: no adapter) against `tests/ref/<name>`.
+fn compare(name: &str, camera: &Camera, img: Option<Vec<u8>>) {
+    let Some(img) = img else {
         eprintln!("SKIPPED {name}: no wgpu adapter (Vulkan fallback/lavapipe) available");
         return;
     };
@@ -617,4 +625,126 @@ fn driving_day() {
 #[test]
 fn driving_night() {
     driving("driving_night.png", true);
+}
+
+/// The fixture pack's glyph atlas.
+fn fixture_atlas() -> GlyphAtlas {
+    let bytes = std::fs::read(testdata("clermont.brumiepack")).unwrap();
+    let key: [u8; 32] = std::fs::read(testdata("dev.pub"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open pack");
+    pack.verify_sections().expect("verify pack");
+    GlyphAtlas::parse(pack.section(SectionKind::Atlas).expect("atlas section")).expect("atlas")
+}
+
+/// Every kind of sprite at pixel ratio 2 over the synthetic tile: a row of
+/// POI icons, "Rue Blatin" upright and turned 30°, "LES SALINS", a fuel
+/// station with its price pill, and a name with characters the atlas lacks
+/// (fallback boxes).
+fn sprites(name: &str, night: bool) {
+    let atlas = fixture_atlas();
+    let style = if night { Style::night() } else { Style::day() };
+    let palette: &LabelPalette = &style.labels;
+    let scale = 2.0;
+    let camera = Camera {
+        zoom: 13.5,
+        width: 480,
+        height: 360,
+        pixel_ratio: 2.0,
+        ..Synthetic::camera()
+    };
+    let mut out: Vec<Sprite> = Vec::new();
+    let classes = [
+        PoiClass::Pharmacy,
+        PoiClass::Grocery,
+        PoiClass::Bakery,
+        PoiClass::Restaurant,
+        PoiClass::Fuel,
+        PoiClass::Parking,
+        PoiClass::Other,
+    ];
+    for (i, class) in classes.into_iter().enumerate() {
+        let at = [48.0 + 64.0 * i as f32, 40.0];
+        layout_point(
+            &atlas,
+            palette,
+            &LabelKind::Poi(class),
+            "",
+            None,
+            at,
+            scale,
+            &mut out,
+        );
+    }
+    let mut boxes = Vec::new();
+    let mut flipped = false;
+    let upright = [[40.0, 110.0], [260.0, 110.0]];
+    assert!(layout_line(
+        &atlas,
+        &palette.street,
+        "Rue Blatin",
+        &upright,
+        110.0,
+        scale,
+        &mut flipped,
+        &mut out,
+        &mut boxes,
+    ));
+    let (s, c) = 30f32.to_radians().sin_cos();
+    let turned = [[290.0, 80.0], [290.0 + 200.0 * c, 80.0 + 200.0 * s]];
+    assert!(layout_line(
+        &atlas,
+        &palette.street,
+        "Rue Blatin",
+        &turned,
+        100.0,
+        scale,
+        &mut flipped,
+        &mut out,
+        &mut boxes,
+    ));
+    layout_point(
+        &atlas,
+        palette,
+        &LabelKind::Neighbourhood,
+        "Les Salins",
+        None,
+        [150.0, 180.0],
+        scale,
+        &mut out,
+    );
+    layout_point(
+        &atlas,
+        palette,
+        &LabelKind::Poi(PoiClass::Fuel),
+        "Total",
+        Some("1,79 €"),
+        [60.0, 250.0],
+        scale,
+        &mut out,
+    );
+    layout_point(
+        &atlas,
+        palette,
+        &LabelKind::Street,
+        "Rue 東京",
+        None,
+        [360.0, 310.0],
+        scale,
+        &mut out,
+    );
+    let img = render_to_rgba_with_sprites(&camera, &style, &Synthetic::new(), Arc::new(atlas), out);
+    compare(name, &camera, img);
+}
+
+#[test]
+fn sprites_day() {
+    sprites("sprites_day.png", false);
+}
+
+#[test]
+fn sprites_night() {
+    sprites("sprites_night.png", true);
 }
