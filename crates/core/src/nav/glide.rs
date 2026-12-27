@@ -15,6 +15,9 @@ pub const GLIDE_EXTRAPOLATE_MAX_S: f64 = 1.5;
 /// display offset after a rejoin or a reroute (under 1 m after 1.5 s for
 /// offsets up to about 300 m).
 pub const GLIDE_BLEND_TAU_S: f64 = 0.25;
+/// Time constant of the correction of the drawn position along the route
+/// toward the latest fix (see `Glide::at`).
+pub const GLIDE_CORRECT_TAU_S: f64 = 2.0;
 
 /// Where to draw the puck.
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +52,8 @@ pub struct Glide {
     anchor_along: f64,
     anchor_time_ms: u64,
     anchor_speed: f64,
+    /// The last on-route fix said Arrived: glide to the end quickly.
+    arrived: bool,
     shown_along: f64,
     last_step_ms: Option<u64>,
     /// The pose last returned (the off-route pose when off the route).
@@ -102,6 +107,7 @@ impl Glide {
             anchor_along: 0.0,
             anchor_time_ms: 0,
             anchor_speed: 0.0,
+            arrived: false,
             shown_along: 0.0,
             last_step_ms: None,
             pos: origin,
@@ -169,6 +175,7 @@ impl Glide {
                 self.anchor_along = along;
                 self.anchor_time_ms = fix.time_ms;
                 self.anchor_speed = sane_speed(fix.speed_mps);
+                self.arrived = state.status == NavStatus::Arrived;
             }
             None => {
                 if !self.started {
@@ -215,9 +222,23 @@ impl Glide {
             let target = (self.anchor_along
                 + self.anchor_speed * elapsed_s.min(GLIDE_EXTRAPOLATE_MAX_S))
             .min(self.line.length_m());
-            if target > self.shown_along {
-                self.shown_along += (target - self.shown_along) * alpha;
-            }
+            // Move at the fix speed and correct the position error slowly:
+            // GPS speed is steadier than GPS position, so a noisy fix a few
+            // metres behind or ahead changes the drawn speed a little
+            // instead of stopping or rushing the puck. Never backward.
+            let moving = elapsed_s < GLIDE_EXTRAPOLATE_MAX_S;
+            let predicted = if moving {
+                self.anchor_speed * dt_s
+            } else {
+                0.0
+            };
+            let correct = if self.arrived {
+                alpha
+            } else {
+                1.0 - libm::exp(-dt_s / GLIDE_CORRECT_TAU_S)
+            };
+            let step = predicted + (target - self.shown_along - predicted) * correct;
+            self.shown_along = (self.shown_along + step.max(0.0)).min(self.line.length_m());
             let (pos, bearing, segment) = self.line.point_at(self.shown_along);
             self.pos = pos;
             self.heading_deg = bearing;
@@ -344,6 +365,64 @@ mod tests {
             &state(NavStatus::OnRoute, Some(along)),
             &fix(along, speed, t),
         );
+    }
+
+    /// Drawn speed while fixes carry GPS position noise (Normal quality:
+    /// 5 m sigma along the road, 1 fix/s) at a true 13.9 m/s (50 km/h):
+    /// (share of 120 Hz frames under half the true speed, share over 1.5×).
+    fn drawn_speed_spread() -> (f64, f64) {
+        let mut g = Glide::new(&route());
+        let mut seed: u64 = 12345;
+        let mut gauss = move || {
+            let mut u = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+            };
+            let (a, b) = (u(), u());
+            libm::sqrt(-2.0 * libm::log(a)) * libm::cos(2.0 * core::f64::consts::PI * b)
+        };
+        let v = 13.9;
+        let (mut slow, mut fast, mut n) = (0, 0, 0);
+        let mut last = None;
+        for frame in 0..(60 * 120) {
+            let t_ms = frame * 1000 / 120;
+            if frame % 120 == 0 {
+                let true_along = v * (t_ms as f64 / 1000.0) + 20.0;
+                on(
+                    &mut g,
+                    (true_along + 5.0 * gauss()).max(0.0),
+                    v as f32,
+                    t_ms,
+                );
+            }
+            let a = g.at(t_ms).unwrap().along_m;
+            if let Some(prev) = last
+                && frame > 240
+                && a < 990.0
+            {
+                let speed = (a - prev) * 120.0;
+                n += 1;
+                if speed < 0.5 * v {
+                    slow += 1;
+                }
+                if speed > 1.5 * v {
+                    fast += 1;
+                }
+            }
+            last = Some(a);
+        }
+        (
+            f64::from(slow) / f64::from(n),
+            f64::from(fast) / f64::from(n),
+        )
+    }
+
+    #[test]
+    fn noisy_fixes_keep_the_drawn_speed_steady() {
+        // Chasing each fix within 0.25 s gave 12.7 % slow and 9.9 % fast
+        // frames: stop-and-go that looked like poor GPS.
+        let (slow, fast) = drawn_speed_spread();
+        assert!(slow < 0.01 && fast < 0.01, "slow {slow}, fast {fast}");
     }
 
     #[test]
