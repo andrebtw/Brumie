@@ -610,3 +610,7 @@ OK; two asks, fixed in f16da0d:
 - House numbers are exempt from the repeat rule (equal numbers on two
   streets both show).
 - Still-frame reference images unchanged.
+- Owner (after this round): "a lot better". Later ask, not done: still show
+  some things when zoomed far out (today the packer lifts POIs to z12 only,
+  and below that the tiles hold places and roads). Candidates: lift the
+  best POIs further (z11-z10, coarser grid), or other low-zoom content.
