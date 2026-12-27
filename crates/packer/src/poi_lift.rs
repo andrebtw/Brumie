@@ -93,6 +93,11 @@ fn weight(layer: &Layer, f: &Feature) -> u8 {
     }
 }
 
+/// A grid cell, (-1, -1) for a feature without a point.
+type Cell = (i64, i64);
+/// (weight, OpenMapTiles rank, feature order): smaller ranks first.
+type Score = (u8, u64, usize);
+
 /// Re-ranks the POIs of a z14 tile per grid cell: rank 1 is the best by
 /// ([`weight`], OpenMapTiles' rank, feature order). Returns whether a rank
 /// changed.
@@ -113,7 +118,7 @@ fn rerank(tile: &mut Tile) -> bool {
             let c = |v: i32| (i64::from(v) * g / extent).clamp(0, g - 1);
             Some((c(x), c(y)))
         };
-        let mut order: Vec<((i64, i64), (u8, u64, usize))> = layer
+        let mut order: Vec<(Cell, Score)> = layer
             .features
             .iter()
             .enumerate()
@@ -142,7 +147,7 @@ fn rerank(tile: &mut Tile) -> bool {
             let k = index_of(&mut layer.keys, &"rank".to_string());
             let v = index_of(&mut layer.values, &Value::Uint(r));
             let tags = &mut layer.features[i].tags;
-            match tags.chunks_exact(2).position(|kv| kv[0] == k) {
+            match tags.as_chunks::<2>().0.iter().position(|kv| kv[0] == k) {
                 Some(at) => tags[2 * at + 1] = v,
                 None => tags.extend([k, v]),
             }
