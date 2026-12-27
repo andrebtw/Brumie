@@ -423,27 +423,13 @@ impl MapView {
             inner.motion.step(&mut inner.camera, dt);
             let drawn = inner.draw(input != PendingInput::NONE);
             let tiles_in_flight = inner.prep.as_ref().is_some_and(|p| p.in_flight() > 0);
-            let more = match drawn {
-                Drawn::Frame {
-                    pending, animating, ..
-                } => {
-                    inner.failed_acquires = 0;
-                    frame_needs_more(pending, tiles_in_flight, animating)
-                }
-                Drawn::Skipped => tiles_in_flight,
-                Drawn::Retry => {
-                    inner.failed_acquires += 1;
-                    inner.failed_acquires <= MAX_ACQUIRE_RETRIES
-                }
-                Drawn::Nothing => false,
-            } || inner.motion.is_active();
-            inner.labels_animating = matches!(
-                drawn,
-                Drawn::Frame {
-                    animating: true,
-                    ..
-                }
+            let (more, animating) = frame_decision(
+                &drawn,
+                tiles_in_flight,
+                inner.motion.is_active(),
+                &mut inner.failed_acquires,
             );
+            inner.labels_animating = animating;
             inner.previous_frame_nanos = more.then_some(frame_time_nanos);
             (drawn, more)
         };
@@ -662,15 +648,15 @@ impl Inner {
     }
 
     /// Whether a frame can be left undrawn: the screen shows the current
-    /// camera and style, nothing moves or was touched, and no finished tile
-    /// waits for an upload.
+    /// camera and style, nothing moves or was touched, and `must_draw` is
+    /// false (no finished tile waits for an upload, no label is fading).
     fn can_skip(
         last_drawn: Option<(Camera, bool)>,
         now: (Camera, bool),
         changing: bool,
-        has_ready_tiles: bool,
+        must_draw: bool,
     ) -> bool {
-        !changing && !has_ready_tiles && last_drawn == Some(now)
+        !changing && !must_draw && last_drawn == Some(now)
     }
 
     /// Draws one frame into the attached surface, if any.
@@ -759,10 +745,32 @@ fn new_renderer(
     renderer
 }
 
-/// Whether the frame loop must go on after a drawn frame: tiles wait, or a
-/// label is still fading.
-fn frame_needs_more(pending: usize, tiles_in_flight: bool, labels_animating: bool) -> bool {
-    pending > 0 || tiles_in_flight || labels_animating
+/// What a frame leaves for the next one: `(more, labels_animating)`. `more`
+/// is whether `render_frame` asks for another frame: tiles wait, a label is
+/// fading, a surface texture is worth retrying or a motion runs.
+/// `labels_animating` stops the next frame from being skipped; only a drawn
+/// frame with a fading label sets it. Updates `failed_acquires`.
+fn frame_decision(
+    drawn: &Drawn,
+    tiles_in_flight: bool,
+    motion_active: bool,
+    failed_acquires: &mut u32,
+) -> (bool, bool) {
+    let (more, animating) = match *drawn {
+        Drawn::Frame {
+            pending, animating, ..
+        } => {
+            *failed_acquires = 0;
+            (pending > 0 || tiles_in_flight || animating, animating)
+        }
+        Drawn::Skipped => (tiles_in_flight, false),
+        Drawn::Retry => {
+            *failed_acquires += 1;
+            (*failed_acquires <= MAX_ACQUIRE_RETRIES, false)
+        }
+        Drawn::Nothing => (false, false),
+    };
+    (more || motion_active, animating)
 }
 
 /// A device and queue from `adapter`, reporting uncaptured errors to
@@ -941,7 +949,10 @@ mod tests {
         assert!(!skip(drawn, (moved, false), false, false), "camera moved");
         assert!(!skip(drawn, (cam, true), false, false), "style changed");
         assert!(!skip(drawn, (cam, false), true, false), "input or motion");
-        assert!(!skip(drawn, (cam, false), false, true), "tile to upload");
+        assert!(
+            !skip(drawn, (cam, false), false, true),
+            "tile to upload or label fading"
+        );
     }
 
     #[test]
@@ -951,14 +962,26 @@ mod tests {
 
     #[test]
     fn animating_labels_keep_frames_coming() {
-        // A still map with a fading label asks for another frame, and the
-        // frame is not skipped as unchanged; once the fade ends it stops.
-        assert!(frame_needs_more(0, false, true));
-        assert!(!frame_needs_more(0, false, false));
+        let frame = |animating| Drawn::Frame {
+            pending: 0,
+            animating,
+            label_ms: 0.0,
+        };
         let cam = camera(&sized_map());
         let drawn = Some((cam, false));
-        assert!(!Inner::can_skip(drawn, (cam, false), false, true));
-        assert!(Inner::can_skip(drawn, (cam, false), false, false));
+        let mut failed = 0;
+        // A fading label: another frame, and it is not skipped as unchanged.
+        let (more, animating) = frame_decision(&frame(true), false, false, &mut failed);
+        assert!(more && animating);
+        assert!(!Inner::can_skip(drawn, (cam, false), false, animating));
+        // The fade ended: the loop stops and the still frame may be skipped.
+        let (more, animating) = frame_decision(&frame(false), false, false, &mut failed);
+        assert!(!more && !animating);
+        assert!(Inner::can_skip(drawn, (cam, false), false, animating));
+        // Anything but a drawn, fading frame clears the flag.
+        for d in [Drawn::Skipped, Drawn::Retry, Drawn::Nothing] {
+            assert!(!frame_decision(&d, false, false, &mut failed).1);
+        }
     }
 
     /// A map whose camera has a size (no surface sets one on the desktop).
