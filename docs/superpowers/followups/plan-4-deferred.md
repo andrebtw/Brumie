@@ -539,15 +539,22 @@ Tuning pass (2026-12-27, branch `tuning-4-3b`), from the phone list above:
   `MapView::set_covered_rects`); the renderer adds them to the puck and pin
   as Placer markers (14 UI boxes at most).
 - Missing Clermont-Ferrand: reproduced on the phone at région zoom after a
-  pan (Cournon-d'Auvergne shown instead). Cause: the Placer sorted by
-  (priority, shown last frame, rank), and City and Town share priority 0,
-  so a town shown while the city was off screen or under the UI kept the
-  spot for good. Rank now sorts before "shown" (Claude's call; the plan
-  had shown first). Being shown only breaks ties, so a still camera
-  settles on the same labels whatever the path. Trade-off: while panning,
-  a better-ranked label coming on screen can now push out a shown one
-  (with a fade).
-- Phone check (S23, debug build of 3a0d885): labels stop at the chrome's
+  pan (Cournon-d'Auvergne shown instead). Cause: City and Town share
+  priority 0 and shown labels sort first, so the town, shown while the city
+  was under the UI, kept the spot for good. A first fix (rank before
+  "shown", 3a0d885) was replaced after the owner's rule: labels must not
+  disappear while zooming in or panning. Now (2265ef4): shown labels sort
+  first again (nothing new pushes one out; they go when they leave the
+  screen, get covered, or meet another shown label while zooming out), and
+  a place, POI or house number hidden only by the UI (`PlaceInput::covered`)
+  or by the screen edge (anchors up to 128 px off screen are laid out for
+  this) keeps its spot, so a lesser neighbour can't take it. What the puck or
+  pin covers holds nothing (the pin never moves off it); street names never
+  hold a spot (a first try reserved a cut street name and changed the
+  driving reference image). Still-frame reference images are unchanged.
+- Known limit: a city coming into view from beyond 128 px past the edge,
+  onto a town already shown, stays hidden until the town leaves the screen.
+- Phone check (S23, debug build of 3a0d885, before the rework above): labels stop at the chrome's
   edge; Clermont-Ferrand shows after the same pan and at z12 and z16-17;
   z16 shows only the named parking, z17 adds the unnamed ones.
 - Not seen on screen yet: a shared-ref stretch ("A 71 / A 89"), covered
