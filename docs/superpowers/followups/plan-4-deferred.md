@@ -559,3 +559,36 @@ Tuning pass (2026-12-27, branch `tuning-4-3b`), from the phone list above:
   z16 shows only the named parking, z17 adds the unnamed ones.
 - Not seen on screen yet: a shared-ref stretch ("A 71 / A 89"), covered
   by the unit test only.
+
+Owner's hands-on check of the tuning pass (2026-12-27), two asks:
+- Text faded out near the screen borders. Now (fcd2b3e) a label already
+  shown slides past the edge, cut by it, while its anchor is up to 128 px
+  off screen; a new label still shows only once it fits (a first try let
+  cut labels win the repeat slot: "evard Lafayette" instead of the whole
+  name, and house numbers next to the pin lost to same-numbered ones off
+  screen). Still-frame reference images unchanged.
+- POIs: nothing before z14, then all at once. Cause: OpenMapTiles puts
+  POIs in z14 tiles only (the Clermont z14 tile holds ~2 600), and its
+  rank favours bus stops and public places. Fixes:
+  - app (1847db5): POIs show by rank as the zoom grows, rank ≤
+    2^(1.5·(z−14)), at least 1 (1 up to z14, 2 at z15, 8 at z16, 22 at
+    z17, 64 at z18);
+  - packer (dec1c2d, 34c0890): re-ranks every z14 tile's POIs per 6×6
+    cell, everyday classes first (fuel, grocery, pharmacy, restaurant,
+    bakery, parking, then other named places, then unnamed; OpenMapTiles'
+    rank breaks ties), and lifts the best everyday POI per cell into z13
+    (from the four z14 children) and z12 (from the z13 picks) with rank 1.
+    `wrap`/`build` do it before signing; `lift-pois` re-signs an existing
+    pack and is idempotent. Puy-de-Dôme: 2293 z14 tiles re-ranked, 1048
+    POIs into 431 z13 tiles, 775 into 219 z12 tiles, 4 s, pack +0.5 MB.
+    Lifted pack: data/puy-de-dome.lifted.brumiepack (dev key); the old one
+    is kept.
+  - Core under the `write` feature (packer only): the PMTiles writer now
+    keeps header fields and metadata and shares identical tiles;
+    `PmTiles::metadata`; the MVT encoder; `labels::poi_class` is public.
+  - Headless renders over Clermont: z12.5 a few fuel stations, a Lidl, a
+    restaurant; z13.5 supermarkets; z14.5 shops and the first restaurants;
+    z15.5 pharmacies, restaurants, shops. Bus stops only from z14 on.
+- Open for the owner: the class order (fuel first) makes z13 mostly
+  supermarkets; bus/tram stops still show from z14 (product question from
+  Plan 3).
