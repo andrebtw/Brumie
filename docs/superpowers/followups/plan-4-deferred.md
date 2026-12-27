@@ -592,3 +592,21 @@ Owner's hands-on check of the tuning pass (2026-12-27), two asks:
 - Open for the owner: the class order (fuel first) makes z13 mostly
   supermarkets; bus/tram stops still show from z14 (product question from
   Plan 3).
+
+Owner's second hands-on check (2026-12-27), on the lifted pack: class order
+OK; two asks, fixed in f16da0d:
+- Icons still faded near the borders. Causes: a shown label was kept only
+  while its anchor (the icon) was within 128 px past the edge, so a POI's
+  name still on screen faded with it; and the 2048-candidate frame cap
+  (nearest tile first) dropped edge tiles' labels at street level. Now a
+  shown label stays while any part of it is on screen (anchors up to
+  512 px off screen are laid out), and the cap never drops a shown label.
+- A POI (Pharmacie Psaltis) vanished when a place name came in, until
+  zoomed far in. Now three collision layers: place names (keep clear of
+  each other and of street names, drawn on top), street names (clear of
+  everything), icons (POIs and house numbers: clear of street names and
+  each other, not of place names). A first try with two layers put street
+  names under place names (text under text) and was dropped.
+- House numbers are exempt from the repeat rule (equal numbers on two
+  streets both show).
+- Still-frame reference images unchanged.
