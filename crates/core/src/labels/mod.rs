@@ -108,3 +108,11 @@ pub struct LabelCandidate {
     /// FNV-1a 64 of (kind, text): identity across tiles and frames.
     pub key: u64,
 }
+
+impl LabelCandidate {
+    /// The anchor's world point. `None` for a line too short or an anchor
+    /// that is not finite (such a candidate is never placed).
+    pub fn anchor(&self) -> Option<WorldPoint> {
+        place::anchor_world(&self.geom).map(|(p, _)| p)
+    }
+}

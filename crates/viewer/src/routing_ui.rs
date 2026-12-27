@@ -344,6 +344,7 @@ impl RouteUi {
             color: route_color(c.types.first().copied().unwrap_or(c.route.route_type)),
             width_px,
             casing: None,
+            avoid_labels: true,
         };
         let mut out: Vec<OverlayLine> = shown
             .iter()
@@ -438,6 +439,7 @@ mod tests {
         assert!(text[2].contains(" km"));
         assert!(!ui.lines().is_empty());
         assert_eq!(ui.lines().len(), text.len() - 2);
+        assert!(ui.lines().iter().all(|l| l.avoid_labels));
     }
 
     #[test]

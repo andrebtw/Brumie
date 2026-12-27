@@ -304,13 +304,18 @@ impl TextPass {
         self.atlas = Some(Atlas { atlas, bind_group });
     }
 
-    /// Uploads the drawable ones of `sprites` (the first
-    /// [`MAX_PLACED_SPRITES`]) with the screen-to-clip matrix `m`; returns
+    /// The atlas set by [`TextPass::set_atlas`], if it was kept.
+    pub(crate) fn atlas(&self) -> Option<&Arc<GlyphAtlas>> {
+        self.atlas.as_ref().map(|a| &a.atlas)
+    }
+
+    /// Uploads the drawable ones of `layers`' sprites, in order (the first
+    /// [`MAX_PLACED_SPRITES`]), with the screen-to-clip matrix `m`; returns
     /// the index count to draw, 0 without an atlas.
     pub(crate) fn prepare(
         &mut self,
         queue: &wgpu::Queue,
-        sprites: &[Sprite],
+        layers: &[&[Sprite]],
         m: [[f32; 3]; 3],
         srgb: bool,
     ) -> u32 {
@@ -319,8 +324,9 @@ impl TextPass {
         };
         let size = atlas.atlas.size();
         self.staging.clear();
-        for s in sprites
+        for s in layers
             .iter()
+            .flat_map(|l| l.iter())
             .filter(|s| drawable(s, size))
             .take(MAX_PLACED_SPRITES)
         {

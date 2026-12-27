@@ -3,7 +3,9 @@
 
 use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, WorldPoint, project, tile_origin, tile_size};
-use brumie_core::labels::{LabelKind, PoiClass, Sprite, layout_line, layout_point};
+use brumie_core::labels::{
+    Detail, LabelKind, PoiClass, PriceTags, Sprite, layout_line, layout_point,
+};
 use brumie_core::mvt::{
     Feature, GeomType, Geometry, Layer, Polygon, Tile, Value, encode, encode_geometry,
 };
@@ -13,7 +15,8 @@ use brumie_core::style::{LabelPalette, NAV_BLUE, OverlayColors, Rgba, Style};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
     Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
-    render_to_rgba_on, render_to_rgba_with_overlay, render_to_rgba_with_sprites,
+    render_to_rgba_on, render_to_rgba_with_labels, render_to_rgba_with_overlay,
+    render_to_rgba_with_sprites,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -222,12 +225,14 @@ fn route_lines() {
             color: Rgba([0x8B, 0x5C, 0xF6, 0xFF]),
             width_px: 5.0,
             casing: None,
+            avoid_labels: true,
         },
         OverlayLine {
             points: vec![at(0.1, 0.15), at(0.5, 0.45), at(0.9, 0.85)],
             color: Rgba([0x1F, 0xA4, 0x63, 0xFF]),
             width_px: 8.0,
             casing: None,
+            avoid_labels: true,
         },
     ];
     check_with(
@@ -593,6 +598,7 @@ fn driving(name: &str, night: bool) {
         color,
         width_px,
         casing,
+        avoid_labels: casing.is_some(),
     };
     let overlay = MapOverlay {
         lines: vec![
@@ -747,4 +753,391 @@ fn sprites_day() {
 #[test]
 fn sprites_night() {
     sprites("sprites_night.png", true);
+}
+
+/// Interns keys and values while building one MVT layer.
+struct LayerBuilder(Layer);
+
+impl LayerBuilder {
+    fn new(name: &str) -> Self {
+        LayerBuilder(Layer {
+            name: name.into(),
+            extent: 4096,
+            keys: Vec::new(),
+            values: Vec::new(),
+            features: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, id: Option<u64>, kind: GeomType, g: Geometry, tags: &[(&str, &str)]) {
+        let mut t = Vec::new();
+        for (k, v) in tags {
+            let ki = match self.0.keys.iter().position(|x| x == k) {
+                Some(i) => i,
+                None => {
+                    self.0.keys.push((*k).into());
+                    self.0.keys.len() - 1
+                }
+            };
+            let val = Value::String((*v).into());
+            let vi = match self.0.values.iter().position(|x| *x == val) {
+                Some(i) => i,
+                None => {
+                    self.0.values.push(val);
+                    self.0.values.len() - 1
+                }
+            };
+            t.extend([ki as u32, vi as u32]);
+        }
+        self.0.features.push(Feature {
+            id,
+            kind,
+            tags: t,
+            geometry: encode_geometry(&g),
+        });
+    }
+}
+
+/// The label scene is laid out in design units, squeezed by this about
+/// [`SCENE_CENTER`] into tile units, so one zoom 17 view holds it.
+const SCENE_SCALE: f64 = 0.55;
+const SCENE_CENTER: [i32; 2] = [2150, 2200];
+
+/// Design units to tile units (see [`SCENE_SCALE`]).
+fn sc(p: [i32; 2]) -> [i32; 2] {
+    let f = |v: i32, c: i32| (f64::from(c) + f64::from(v - c) * SCENE_SCALE).round() as i32;
+    [f(p[0], SCENE_CENTER[0]), f(p[1], SCENE_CENTER[1])]
+}
+
+/// A quadratic curve from `a` to `c` bending toward `b`, in 16 steps, in
+/// tile units.
+fn curve(a: [i32; 2], b: [i32; 2], c: [i32; 2]) -> Vec<[i32; 2]> {
+    (0..=16)
+        .map(|i| {
+            let t = f64::from(i) / 16.0;
+            let q = |a: i32, b: i32, c: i32| {
+                let (a, b, c) = (f64::from(a), f64::from(b), f64::from(c));
+                ((1.0 - t) * (1.0 - t) * a + 2.0 * (1.0 - t) * t * b + t * t * c).round() as i32
+            };
+            sc([q(a[0], b[0], c[0]), q(a[1], b[1], c[1])])
+        })
+        .collect()
+}
+
+/// Streets of the label scene: name, class, geometry in tile units.
+fn label_streets() -> Vec<(&'static str, &'static str, Vec<[i32; 2]>)> {
+    vec![
+        (
+            "Rue Blatin",
+            "secondary",
+            curve([1300, 1750], [2048, 1450], [2850, 1800]),
+        ),
+        (
+            "Avenue des Paulines",
+            "tertiary",
+            curve([1500, 3000], [1850, 2150], [1600, 1250]),
+        ),
+        (
+            "Rue Gonod",
+            "minor",
+            curve([1950, 2800], [2300, 2250], [2950, 2350]),
+        ),
+        (
+            "Boulevard Lafayette",
+            "primary",
+            curve([1100, 2650], [2000, 3000], [3000, 2950]),
+        ),
+        (
+            "Rue du Port",
+            "minor",
+            curve([2300, 1300], [2480, 1650], [2420, 2050]),
+        ),
+    ]
+}
+
+/// Where the label scene's fuel station is, and its feature id.
+const FUEL_ID: u64 = 42;
+/// The destination of the driving label scene, in tile units.
+const LABEL_PIN: [i32; 2] = [2700, 2390];
+
+/// One z14 tile (at [`SYNTH_TILE`]) with label layers: curved named streets,
+/// a town and a neighbourhood, POIs of the six classes and two others, and
+/// house numbers along Rue Gonod (near [`LABEL_PIN`]) and far from it.
+struct LabelScene(Vec<u8>);
+
+impl LabelScene {
+    fn new() -> Self {
+        let square = |x0: i32, y0: i32, x1: i32, y1: i32| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let poly = |p: [[i32; 2]; 4]| {
+            Geometry::Polygons(vec![Polygon {
+                exterior: p.map(sc).to_vec(),
+                holes: vec![],
+            }])
+        };
+        let mut water = LayerBuilder::new("water");
+        water.add(
+            None,
+            GeomType::Polygon,
+            poly(square(-64, -64, 1350, 1150)),
+            &[],
+        );
+        let mut park = LayerBuilder::new("park");
+        park.add(
+            None,
+            GeomType::Polygon,
+            poly(square(2600, 1000, 3300, 1600)),
+            &[],
+        );
+        let mut building = LayerBuilder::new("building");
+        for (x, y) in [
+            (2000, 2050),
+            (2150, 1950),
+            (2500, 2500),
+            (1700, 2350),
+            (2250, 2650),
+        ] {
+            building.add(
+                None,
+                GeomType::Polygon,
+                poly(square(x, y, x + 110, y + 80)),
+                &[],
+            );
+        }
+        let mut roads = LayerBuilder::new("transportation");
+        let mut names = LayerBuilder::new("transportation_name");
+        for (name, class, pts) in label_streets() {
+            let g = || Geometry::Lines(vec![pts.clone()]);
+            roads.add(None, GeomType::LineString, g(), &[("class", class)]);
+            names.add(
+                None,
+                GeomType::LineString,
+                g(),
+                &[("class", class), ("name", name)],
+            );
+        }
+        let mut place = LayerBuilder::new("place");
+        let pt = |x: i32, y: i32| Geometry::Points(vec![sc([x, y])]);
+        place.add(
+            None,
+            GeomType::Point,
+            pt(1750, 1620),
+            &[("class", "town"), ("name", "Chamalières")],
+        );
+        place.add(
+            None,
+            GeomType::Point,
+            pt(2200, 2520),
+            &[("class", "suburb"), ("name", "Les Salins")],
+        );
+        let mut poi = LayerBuilder::new("poi");
+        let pois: [(u64, i32, i32, &str, &str, &str); 8] = [
+            (1, 1786, 2127, "pharmacy", "pharmacy", "Pharmacie Delille"),
+            (2, 2230, 1870, "shop", "convenience", "Carrefour City"),
+            (3, 1880, 2380, "bakery", "bakery", "Boulangerie Jaude"),
+            (4, 2470, 2180, "restaurant", "restaurant", "Le Bistrot"),
+            (FUEL_ID, 2100, 3200, "fuel", "fuel", "Total"),
+            (6, 1908, 2248, "parking", "parking", "Parking Jaude"),
+            (7, 2223, 1424, "museum", "museum", "Musée Bargoin"),
+            (8, 1650, 1900, "school", "school", "École Jules Ferry"),
+        ];
+        for (id, x, y, class, subclass, name) in pois {
+            poi.add(
+                Some(id),
+                GeomType::Point,
+                pt(x, y),
+                &[("class", class), ("subclass", subclass), ("name", name)],
+            );
+        }
+        let mut numbers = LayerBuilder::new("housenumber");
+        // Along Rue Gonod near the pin, both sides; and a few far from it.
+        for i in 0..8 {
+            let x = 2420 + 70 * i;
+            let n = (2 * i + 1).to_string();
+            numbers.add(
+                None,
+                GeomType::Point,
+                pt(x, 2330),
+                &[("housenumber", n.as_str())],
+            );
+            let n = (2 * i + 2).to_string();
+            numbers.add(
+                None,
+                GeomType::Point,
+                pt(x + 20, 2440),
+                &[("housenumber", n.as_str())],
+            );
+        }
+        for (i, (x, y)) in [(1450, 1700), (1530, 1660), (1400, 2050)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = (31 + 2 * i).to_string();
+            numbers.add(
+                None,
+                GeomType::Point,
+                pt(x, y),
+                &[("housenumber", n.as_str())],
+            );
+        }
+        let tile = Tile {
+            layers: [water, park, building, roads, names, place, poi, numbers]
+                .into_iter()
+                .map(|b| b.0)
+                .collect(),
+        };
+        LabelScene(encode(&tile))
+    }
+}
+
+impl TileSource for LabelScene {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        (id == SYNTH_TILE).then(|| self.0.clone())
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        (14, 14)
+    }
+}
+
+/// A point of the label scene, in design units (see [`SCENE_SCALE`]).
+fn tile_point(p: [i32; 2]) -> WorldPoint {
+    let p = sc(p);
+    let o = tile_origin(SYNTH_TILE);
+    let t = tile_size(SYNTH_TILE.z) / 4096.0;
+    WorldPoint {
+        x: o.x + t * f64::from(p[0]),
+        y: o.y + t * f64::from(p[1]),
+    }
+}
+
+fn fuel_price() -> PriceTags {
+    PriceTags::new(vec![(FUEL_ID, "1,79 €".into())])
+}
+
+fn check_labels(name: &str, camera: &Camera, style: &Style, overlay: MapOverlay, detail: Detail) {
+    let img = render_to_rgba_with_labels(
+        camera,
+        style,
+        &LabelScene::new(),
+        overlay,
+        Arc::new(fixture_atlas()),
+        detail,
+        fuel_price(),
+    );
+    compare(name, camera, img);
+}
+
+/// Browsing at zoom 17, flat: every label class, house numbers included.
+fn labels_browsing(name: &str, night: bool) {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 17.0,
+        width: 600,
+        height: 900,
+        pixel_ratio: 1.5,
+        bearing_deg: 0.0,
+        pitch_deg: 0.0,
+    };
+    let style = if night { Style::night() } else { Style::day() };
+    check_labels(
+        name,
+        &camera,
+        &style,
+        MapOverlay::default(),
+        Detail::Browsing,
+    );
+}
+
+#[test]
+fn labels_browsing_day() {
+    labels_browsing("labels_browsing_day.png", false);
+}
+
+#[test]
+fn labels_browsing_night() {
+    labels_browsing("labels_browsing_night.png", true);
+}
+
+/// Driving, tilted: the route (with casing) crosses Rue Gonod and ends at
+/// the pin; house numbers show near the pin only, other POIs not at all.
+fn labels_driving(name: &str, night: bool) {
+    let colors = if night {
+        OverlayColors::NIGHT
+    } else {
+        OverlayColors::DAY
+    };
+    let start = tile_point([1830, 3450]);
+    let puck = tile_point([1850, 3100]);
+    let route = vec![
+        puck,
+        tile_point([1880, 2560]),
+        tile_point([2450, 2420]),
+        tile_point(LABEL_PIN),
+    ];
+    let camera = Camera {
+        center: tile_point([2200, 2480]),
+        zoom: 16.8,
+        width: 600,
+        height: 1000,
+        pixel_ratio: 1.5,
+        bearing_deg: 20.0,
+        pitch_deg: 50.0,
+    };
+    let overlay = MapOverlay {
+        lines: vec![
+            OverlayLine {
+                points: vec![start, puck],
+                color: colors.trail,
+                width_px: 14.0,
+                casing: None,
+                avoid_labels: false,
+            },
+            OverlayLine {
+                points: route,
+                color: NAV_BLUE,
+                width_px: 12.0,
+                casing: Some(Casing {
+                    color: colors.route_casing,
+                    width_px: 17.0,
+                }),
+                avoid_labels: true,
+            },
+        ],
+        puck: Some(Puck {
+            pos: puck,
+            heading_deg: 10.0,
+        }),
+        pin: Some(tile_point(LABEL_PIN)),
+    };
+    let style = if night { Style::night() } else { Style::day() };
+    check_labels(name, &camera, &style, overlay, Detail::Driving);
+}
+
+#[test]
+fn labels_driving_day() {
+    labels_driving("labels_driving_day.png", false);
+}
+
+#[test]
+fn labels_driving_night() {
+    labels_driving("labels_driving_night.png", true);
+}
+
+#[test]
+fn labels_rotated_tilted() {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 17.0,
+        width: 600,
+        height: 900,
+        pixel_ratio: 1.5,
+        bearing_deg: 120.0,
+        pitch_deg: 60.0,
+    };
+    check_labels(
+        "labels_rotated_tilted.png",
+        &camera,
+        &Style::day(),
+        MapOverlay::default(),
+        Detail::Browsing,
+    );
 }

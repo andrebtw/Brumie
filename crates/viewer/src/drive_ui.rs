@@ -510,6 +510,8 @@ impl Drive {
                 color: colors.route_casing,
                 width_px: ROUTE_CASING_PX,
             }),
+            // The route ahead keeps labels clear; the driven trail does not.
+            avoid_labels: casing,
         };
         let puck = pose.map(|p| Puck {
             pos: project(p.pos),
@@ -945,8 +947,13 @@ mod tests {
         assert_eq!(o.lines.len(), 2);
         assert!(o.lines[0].color == OverlayColors::DAY.trail && o.lines[0].casing.is_none());
         assert_eq!(o.lines[0].width_px, 14.0);
+        assert!(
+            !o.lines[0].avoid_labels,
+            "labels may cover the driven trail"
+        );
         let rest = &o.lines[1];
         assert!(rest.color == NAV_BLUE && rest.width_px == 12.0);
+        assert!(rest.avoid_labels, "labels keep clear of the route ahead");
         assert_eq!(rest.casing.map(|c| c.width_px), Some(17.0));
         assert!(o.puck.is_some() && o.pin.is_some());
         let (night, _) = d.frame(true);

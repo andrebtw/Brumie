@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Tiles prepared (decoded and tessellated) on a worker thread, so the render
-//! thread only uploads finished meshes.
+//! Tiles prepared (decoded, tessellated, label candidates extracted) on a
+//! worker thread, so the render thread only uploads finished meshes.
 //!
 //! One worker blocks on a [`Condvar`] while it has nothing to do: it never
 //! polls. The queue of wanted tiles is replaced as a whole whenever the camera
@@ -12,6 +12,7 @@ use crate::TileSource;
 use crate::cache::CacheKey;
 use crate::tessellate::{TileMesh, tessellate_tile};
 use brumie_core::geo::TileId;
+use brumie_core::labels::{self, LabelCandidate};
 use brumie_core::mvt;
 use brumie_core::style::Style;
 use std::collections::VecDeque;
@@ -34,24 +35,42 @@ pub struct PrepJob {
 }
 
 /// A prepared tile. `mesh` is `None` when there is nothing to draw (missing
-/// or undecodable tile, or no matching features).
+/// or undecodable tile, or no matching features); `labels` are the tile's
+/// label candidates (at most `MAX_TILE_CANDIDATES`), kept even without a
+/// mesh.
 pub struct PreparedTile {
     pub key: CacheKey,
     pub mesh: Option<TileMesh>,
+    pub labels: Vec<LabelCandidate>,
 }
 
-/// Decodes and tessellates one tile. `None` if there is nothing to draw.
-pub(crate) fn build_mesh(
+/// What [`build_tile`] made of one tile.
+pub(crate) struct BuiltTile {
+    pub mesh: Option<TileMesh>,
+    pub labels: Vec<LabelCandidate>,
+}
+
+/// Decodes one tile, tessellates it and extracts its label candidates.
+/// A missing or undecodable tile gives no mesh and no labels.
+pub(crate) fn build_tile(
     source: &dyn TileSource,
     id: TileId,
     style: &Style,
     style_zoom: u8,
     pixel_ratio: f32,
-) -> Option<TileMesh> {
-    let bytes = source.tile(id)?;
-    let tile = mvt::decode(&bytes).ok()?;
+) -> BuiltTile {
+    let decoded = source.tile(id).and_then(|b| mvt::decode(&b).ok());
+    let Some(tile) = decoded else {
+        return BuiltTile {
+            mesh: None,
+            labels: Vec::new(),
+        };
+    };
     let mesh = tessellate_tile(&tile, style, style_zoom, id.z, pixel_ratio);
-    (!mesh.indices.is_empty()).then_some(mesh)
+    BuiltTile {
+        mesh: (!mesh.indices.is_empty()).then_some(mesh),
+        labels: labels::extract(&tile, id),
+    }
 }
 
 #[derive(Default)]
@@ -198,8 +217,8 @@ fn worker_loop(
             }
         };
         let key = job.key;
-        let mesh = catch_unwind(AssertUnwindSafe(|| {
-            build_mesh(
+        let built = catch_unwind(AssertUnwindSafe(|| {
+            build_tile(
                 source,
                 key.tile,
                 &job.style,
@@ -211,13 +230,16 @@ fn worker_loop(
         s.current = None;
         // A panic outside the per-feature guard costs this tile only: it
         // counts as "nothing to draw", so it is never asked for again.
-        let mesh = mesh.unwrap_or(None);
+        let BuiltTile { mesh, labels } = built.unwrap_or(BuiltTile {
+            mesh: None,
+            labels: Vec::new(),
+        });
         if s.stop {
             return;
         }
         s.unreceived.push(key);
         drop(s);
-        if tx.send(PreparedTile { key, mesh }).is_err() {
+        if tx.send(PreparedTile { key, mesh, labels }).is_err() {
             return;
         }
         notify();
@@ -389,6 +411,52 @@ mod tests {
         let t = recv_blocking(&prep, &notified);
         assert_eq!(t.key, key(7));
         assert!(t.mesh.is_none());
+    }
+
+    /// One z14 tile with a named street and nothing to draw.
+    struct OneStreet;
+
+    impl TileSource for OneStreet {
+        fn tile(&self, _id: TileId) -> Option<Vec<u8>> {
+            use brumie_core::mvt::{Feature, GeomType, Geometry, Layer, Tile, Value};
+            let layer = Layer {
+                name: "transportation_name".into(),
+                extent: 4096,
+                keys: vec!["class".into(), "name".into()],
+                values: vec![
+                    Value::String("secondary".into()),
+                    Value::String("Rue Blatin".into()),
+                ],
+                features: vec![Feature {
+                    id: None,
+                    kind: GeomType::LineString,
+                    tags: vec![0, 0, 1, 1],
+                    geometry: mvt::encode_geometry(&Geometry::Lines(vec![vec![
+                        [100, 2048],
+                        [4000, 2048],
+                    ]])),
+                }],
+            };
+            Some(mvt::encode(&Tile {
+                layers: vec![layer],
+            }))
+        }
+        fn zoom_range(&self) -> (u8, u8) {
+            (0, 14)
+        }
+    }
+
+    #[test]
+    fn worker_results_carry_labels() {
+        let (notify, notified) = counting_notify();
+        let prep = TilePrep::spawn(Arc::new(OneStreet), notify);
+        prep.want(jobs(&[3]));
+        let t = recv_blocking(&prep, &notified);
+        // Nothing in the style draws `transportation_name`: no mesh, but
+        // the candidates are kept.
+        assert!(t.mesh.is_none());
+        assert!(!t.labels.is_empty());
+        assert!(t.labels.iter().all(|c| c.text == "Rue Blatin"));
     }
 
     #[test]

@@ -212,6 +212,7 @@ mod tests {
                 color: NAV_BLUE,
                 width_px: 4.0,
                 casing: None,
+                avoid_labels: true,
             }],
             puck: Some(Puck {
                 pos: p,

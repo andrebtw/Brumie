@@ -613,6 +613,47 @@ fn repeated_names_are_spaced() {
 }
 
 #[test]
+fn candidate_anchor_is_the_placed_point() {
+    let cam = camera();
+    let p = at(&cam, [300.0, 400.0]);
+    assert_eq!(point(LabelKind::Town, 0, "Riom", p).anchor(), Some(p));
+    let s = street_px(&cam, "Rue Blatin", [100.0, 1000.0], [900.0, 1000.0]);
+    let mid = cam.world_to_screen(s.anchor().unwrap()).unwrap();
+    assert!((mid[0] - 500.0).abs() < 0.01 && (mid[1] - 1000.0).abs() < 0.01);
+    let mut bad = s.clone();
+    if let Geom::Line { anchor_m, .. } = &mut bad.geom {
+        *anchor_m = f32::NAN;
+    }
+    assert_eq!(bad.anchor(), None);
+}
+
+#[test]
+fn nearest_candidate_keeps_the_shown_label() {
+    // "Riom" shown twice, 800 px apart. A new candidate appears 100 px from
+    // the second, close enough to match it but too close to the first to be
+    // placed (a repeat): it must not take the second's opacity away.
+    let cam = camera();
+    let town = |y: f32| point(LabelKind::Town, 0, "Riom", at(&cam, [540.0, y]));
+    let (a, b, near_b) = (town(200.0), town(1000.0), town(900.0));
+    let mut o = Opts::new();
+    o.fade_s = FADE;
+    let mut p = Placer::new();
+    for _ in 0..20 {
+        frame(&mut p, &cam, &[&[a.clone(), b.clone()]], &o);
+    }
+    assert_eq!(p.labels.iter().filter(|l| l.opacity == 1.0).count(), 2);
+    frame(&mut p, &cam, &[&[a.clone(), near_b.clone(), b.clone()]], &o);
+    let shown: Vec<f32> = p
+        .labels
+        .iter()
+        .filter(|l| l.placed)
+        .map(|l| l.opacity)
+        .collect();
+    assert_eq!(shown, vec![1.0, 1.0]);
+    assert!(!p.animating());
+}
+
+#[test]
 fn fades_and_stops_animating() {
     let cam = camera();
     let c = point(LabelKind::Town, 0, "Riom", at(&cam, [540.0, 900.0]));

@@ -305,6 +305,9 @@ pub struct OverlayLine {
     pub color: Rgba,
     pub width_px: f32,
     pub casing: Option<Casing>,
+    /// Labels keep clear of this line (the active route and route choices;
+    /// not the driven trail).
+    pub avoid_labels: bool,
 }
 
 impl core::fmt::Debug for OverlayLine {
@@ -314,6 +317,7 @@ impl core::fmt::Debug for OverlayLine {
             .field("color", &self.color)
             .field("width_px", &self.width_px)
             .field("casing", &self.casing)
+            .field("avoid_labels", &self.avoid_labels)
             .finish()
     }
 }
@@ -1171,6 +1175,7 @@ mod tests {
             color: Rgba([139, 92, 246, 255]),
             width_px,
             casing: None,
+            avoid_labels: false,
         }
     }
 
@@ -1334,6 +1339,7 @@ mod tests {
                 color: Rgba([139, 92, 246, 255]),
                 width_px: 20.0,
                 casing,
+                avoid_labels: false,
             };
             let mesh = tessellate_overlay(&[line], &camera);
             assert!(!mesh.vertices.is_empty());
@@ -1390,6 +1396,7 @@ mod tests {
                         color: Rgba([139, 92, 246, 255]),
                         width_px,
                         casing: None,
+                        avoid_labels: false,
                     };
                     let lines = [
                         line(vec![at(0.0, 5.0), at(0.0, -2.0)], 12.0),

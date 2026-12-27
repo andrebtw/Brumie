@@ -17,10 +17,12 @@ pub use tessellate::{
 };
 
 use brumie_core::atlas::GlyphAtlas;
-use brumie_core::geo::TileId;
-use brumie_core::labels::Sprite;
+use brumie_core::geo::{TileId, tile_origin, tile_size};
+use brumie_core::labels::{
+    Detail, FADE_MS, Keepout, LabelCandidate, PlaceInput, Placer, PriceTags, Sprite,
+};
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::{Rgba, Style};
+use brumie_core::style::{LabelPalette, Rgba, Style};
 use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PITCH_DEG, MAX_VISIBLE_TILES};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,7 +43,13 @@ pub struct RenderOutcome {
     pub pending_tiles: usize,
     /// Tiles uploaded to the GPU (or prepared, in inline mode) this frame.
     pub uploaded_tiles: usize,
+    /// Some label is fading in or out: draw another frame while true.
+    pub labels_animating: bool,
 }
+
+/// Longest time step a label fade advances by in one frame (s), so a frame
+/// after a long pause does not jump.
+const MAX_LABEL_DT_S: f32 = 0.1;
 
 /// Where a frame gets its tiles from.
 pub enum TileFeed<'a> {
@@ -190,11 +198,18 @@ fn screen_mesh(camera: &Camera, background: Rgba) -> TileMesh {
     mesh
 }
 
-/// A tile's mesh on the GPU. `None` in the cache means "nothing to draw".
+/// A tile's mesh on the GPU.
 struct GpuTile {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+}
+
+/// A prepared tile in the cache: its mesh (`None`: nothing to draw) and its
+/// label candidates, kept even without a mesh.
+struct CachedTile {
+    gpu: Option<GpuTile>,
+    labels: Vec<LabelCandidate>,
 }
 
 /// Reused GPU buffers of a mesh rebuilt every frame (an overlay). They only
@@ -292,7 +307,7 @@ pub struct MapRenderer {
     bind_group: wgpu::BindGroup,
     staging: Vec<u8>,
     msaa: Option<Msaa>,
-    cache: TileCache<Option<GpuTile>>,
+    cache: TileCache<CachedTile>,
     style: StyleGeneration,
     overlay: MapOverlay,
     /// The ground overlay mesh (lines, in local px).
@@ -311,6 +326,57 @@ pub struct MapRenderer {
     text: text::TextPass,
     /// Sprites set by [`MapRenderer::set_test_sprites`].
     test_sprites: Vec<Sprite>,
+    /// Places the labels of the drawn tiles every frame.
+    placer: Placer,
+    label_detail: Detail,
+    prices: PriceTags,
+    label_fade: Duration,
+    /// The label colors of the style drawn (lags during a style switch).
+    label_palette: LabelPalette,
+    /// The overlay lines labels avoid; `half_width_px` is refreshed every
+    /// frame from `keepout_half_logical` times the pixel ratio.
+    keepouts: Vec<Keepout>,
+    keepout_half_logical: Vec<f32>,
+    /// When the last frame was drawn, for the label fades.
+    last_frame: Option<Instant>,
+    /// Fixed label time step for tests (see `set_label_frame_time`).
+    fixed_label_dt: Option<Duration>,
+}
+
+/// Where the labels of one visible tile come from: the cached tile whose
+/// mesh is drawn there, and the requested tile (an ancestor standing in
+/// gives only the candidates inside it).
+#[derive(Clone, Copy)]
+struct LabelSource {
+    mesh: CacheKey,
+    request: TileId,
+}
+
+/// Screen bounds `[x0, y0, x1, y1]` of a mesh's vertices; `None` if empty.
+fn mesh_bounds(mesh: &TileMesh) -> Option<[f32; 4]> {
+    let first = mesh.vertices.first()?.pos;
+    let init = [first[0], first[1], first[0], first[1]];
+    Some(mesh.vertices.iter().fold(init, |b, v| {
+        [
+            b[0].min(v.pos[0]),
+            b[1].min(v.pos[1]),
+            b[2].max(v.pos[0]),
+            b[3].max(v.pos[1]),
+        ]
+    }))
+}
+
+/// What [`MapRenderer::prepare_overlays`] uploaded.
+struct OverlayDraws {
+    /// Index count of the ground overlay.
+    ground: u32,
+    /// Index count of the haze (the first indices of the screen mesh).
+    haze: u32,
+    /// Index count of the whole screen mesh.
+    screen: u32,
+    /// Screen boxes of the drawn pin and puck, for the label placement.
+    markers: [[f32; 4]; 2],
+    marker_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -451,7 +517,52 @@ impl MapRenderer {
             switch_timeout: Some(Duration::from_millis(STYLE_SWITCH_MAX_MS)),
             text: text::TextPass::new(device, format, SAMPLE_COUNT),
             test_sprites: Vec::new(),
+            placer: Placer::new(),
+            label_detail: Detail::Browsing,
+            prices: PriceTags::default(),
+            label_fade: Duration::from_millis(u64::from(FADE_MS)),
+            label_palette: Style::day().labels,
+            keepouts: Vec::new(),
+            keepout_half_logical: Vec::new(),
+            last_frame: None,
+            fixed_label_dt: None,
         }
+    }
+
+    /// Which labels show: [`Detail::Browsing`] (the default) or the
+    /// everyday subset of [`Detail::Driving`].
+    pub fn set_label_detail(&mut self, d: Detail) {
+        self.label_detail = d;
+    }
+
+    /// Fuel prices shown next to fuel stations, by POI feature id.
+    pub fn set_price_tags(&mut self, tags: PriceTags) {
+        self.prices = tags;
+    }
+
+    /// How long a label takes to fade in or out; zero snaps. The default is
+    /// [`FADE_MS`].
+    pub fn set_label_fade(&mut self, fade: Duration) {
+        self.label_fade = fade;
+    }
+
+    /// Advances label fades by `dt` per frame instead of the wall time
+    /// between frames (`None`: wall time), so tests do not depend on timing.
+    #[doc(hidden)]
+    pub fn set_label_frame_time(&mut self, dt: Option<Duration>) {
+        self.fixed_label_dt = dt;
+    }
+
+    /// The label time step of this frame, in s: the time since the last
+    /// frame (0 for the first), at most [`MAX_LABEL_DT_S`].
+    fn label_dt(&mut self) -> f32 {
+        let now = Instant::now();
+        let last = self.last_frame.replace(now);
+        let dt = match self.fixed_label_dt {
+            Some(d) => d,
+            None => last.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)),
+        };
+        dt.as_secs_f32().clamp(0.0, MAX_LABEL_DT_S)
     }
 
     /// Uploads the pack's glyph atlas (an R8Unorm texture), replacing any
@@ -486,14 +597,24 @@ impl MapRenderer {
     /// Sets what is drawn above the map: ground lines in order (the last
     /// one is on top), then the haze, the pin and the puck. Lines are
     /// re-tessellated in local px on every frame, markers in screen px.
+    /// Labels keep clear of the lines with `avoid_labels`, by half the
+    /// casing's width (or the line's, without casing).
     pub fn set_overlay(&mut self, overlay: MapOverlay) {
+        self.keepouts.clear();
+        self.keepout_half_logical.clear();
+        for l in overlay.lines.iter().filter(|l| l.avoid_labels) {
+            let half = l.casing.map_or(l.width_px, |c| c.width_px) / 2.0;
+            self.keepout_half_logical.push(half);
+            self.keepouts.push(Keepout {
+                points: l.points.clone(),
+                half_width_px: half,
+            });
+        }
         self.overlay = overlay;
     }
 
-    /// Tessellates the ground and screen-space overlays for `camera`,
-    /// uploads them with their uniforms, and returns the ground index count,
-    /// the haze's (the first indices of the screen mesh) and the whole screen
-    /// mesh's (0 for nothing).
+    /// Tessellates the ground and screen-space overlays for `camera` and
+    /// uploads them with their uniforms (index counts 0 for nothing).
     fn prepare_overlays(
         &mut self,
         device: &wgpu::Device,
@@ -501,7 +622,7 @@ impl MapRenderer {
         camera: &Camera,
         background: Rgba,
         srgb: bool,
-    ) -> (u32, u32, u32) {
+    ) -> OverlayDraws {
         let ground = if self.overlay.lines.is_empty() {
             0
         } else {
@@ -525,11 +646,16 @@ impl MapRenderer {
         }
         let mut mesh = screen_mesh(camera, background);
         let haze = mesh.indices.len() as u32;
-        if let Some(pin) = self.overlay.pin {
-            overlay::append(&mut mesh, overlay::pin_mesh(camera, pin));
-        }
-        if let Some(puck) = self.overlay.puck {
-            overlay::append(&mut mesh, overlay::puck_mesh(camera, puck));
+        let mut markers = [[0.0; 4]; 2];
+        let mut marker_count = 0;
+        let pin = self.overlay.pin.map(|p| overlay::pin_mesh(camera, p));
+        let puck = self.overlay.puck.map(|p| overlay::puck_mesh(camera, p));
+        for m in [pin, puck].into_iter().flatten() {
+            if let Some(b) = mesh_bounds(&m) {
+                markers[marker_count] = b;
+                marker_count += 1;
+            }
+            overlay::append(&mut mesh, m);
         }
         let screen = FrameBuffers::upload(
             &mut self.screen,
@@ -546,7 +672,13 @@ impl MapRenderer {
                 bytemuck::bytes_of(&u),
             );
         }
-        (ground, haze.min(screen), screen)
+        OverlayDraws {
+            ground,
+            haze: haze.min(screen),
+            screen,
+            markers,
+            marker_count,
+        }
     }
 
     /// (Re)creates the multisampled color target when the size changes.
@@ -622,6 +754,12 @@ impl MapRenderer {
     /// meshes of the same area at another zoom (same tile at another style
     /// zoom, an ancestor, or children of the same style generation) where
     /// there are some.
+    ///
+    /// Once an atlas is set, the label candidates of the tiles drawn (an
+    /// ancestor standing in gives only those inside the requested tile)
+    /// are placed every frame, clear of the `avoid_labels` lines and the
+    /// markers, and drawn above the haze. While a label fades,
+    /// [`RenderOutcome::labels_animating`] asks for another frame.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -671,9 +809,10 @@ impl MapRenderer {
                             continue;
                         }
                         budget -= 1;
-                        let gpu = prep::build_mesh(source, req.source, style, zs, pixel_ratio)
-                            .and_then(|m| Self::upload(device, &m));
-                        self.cache.insert(key, gpu);
+                        let built = prep::build_tile(source, req.source, style, zs, pixel_ratio);
+                        let gpu = built.mesh.and_then(|m| Self::upload(device, &m));
+                        let labels = built.labels;
+                        self.cache.insert(key, CachedTile { gpu, labels });
                         uploaded_tiles += 1;
                     }
                 }
@@ -690,7 +829,8 @@ impl MapRenderer {
                         && requests.iter().any(|r| r.source == done.key.tile);
                     if wanted {
                         let gpu = done.mesh.and_then(|m| Self::upload(device, &m));
-                        self.cache.insert(done.key, gpu);
+                        let labels = done.labels;
+                        self.cache.insert(done.key, CachedTile { gpu, labels });
                         uploaded_tiles += 1;
                     }
                     if started.elapsed() >= budget {
@@ -740,6 +880,9 @@ impl MapRenderer {
         let shown = self.shown_generation(generation, style, &requests, zs);
         let (draw_gen, background) = (shown.generation, shown.background);
         let mut draws: Vec<(CacheKey, u32)> = Vec::with_capacity(MAX_VISIBLE_TILES);
+        // At most one per request plus one per draw, so bounded by twice
+        // `MAX_VISIBLE_TILES`.
+        let mut label_sources: Vec<LabelSource> = Vec::with_capacity(requests.len());
         let mut kept_stand_ins = 0;
         self.staging.clear();
         let extent = f64::from(MESH_EXTENT);
@@ -750,11 +893,20 @@ impl MapRenderer {
                 style_zoom: zs,
             };
             let meshes = match self.cache.peek(&key) {
-                Some(Some(_)) => [Some(key), None, None, None],
-                Some(None) => continue,
+                Some(t) => {
+                    // A tile's own labels count even when it has no mesh.
+                    label_sources.push(LabelSource {
+                        mesh: key,
+                        request: req.draw,
+                    });
+                    if t.gpu.is_none() {
+                        continue;
+                    }
+                    [Some(key), None, None, None]
+                }
                 // Fallbacks assume `source == draw`, true until world copies.
                 None if req.draw == req.source => {
-                    fallback_tiles(&self.cache, req.source, draw_gen, zs)
+                    fallback_tiles(&self.cache, |t| t.gpu.is_some(), req.source, draw_gen, zs)
                 }
                 None => continue,
             };
@@ -782,17 +934,84 @@ impl MapRenderer {
                     kept_stand_ins += 1;
                 }
                 draws.push((mesh, offset));
+                if mesh != key {
+                    label_sources.push(LabelSource {
+                        mesh,
+                        request: req.draw,
+                    });
+                }
             }
         }
         if !self.staging.is_empty() {
             queue.write_buffer(&self.uniforms, 0, &self.staging);
         }
 
+        let overlays = self.prepare_overlays(device, queue, camera, background, srgb);
         let (ground_indices, haze_indices, screen_indices) =
-            self.prepare_overlays(device, queue, camera, background, srgb);
-        let text_indices = self
-            .text
-            .prepare(queue, &self.test_sprites, screen_to_clip(w, h), srgb);
+            (overlays.ground, overlays.haze, overlays.screen);
+
+        // Labels: the candidates of every drawn tile, nearest tile first,
+        // placed against the route and the markers. Without an atlas
+        // nothing is placed.
+        let dt_s = self.label_dt();
+        let fade_s = self.label_fade.as_secs_f32();
+        let mut labels_animating = false;
+        let placed: &[Sprite] = match self.text.atlas().cloned() {
+            None => &[],
+            Some(atlas) => {
+                for (k, half) in self.keepouts.iter_mut().zip(&self.keepout_half_logical) {
+                    k.half_width_px = half * pixel_ratio;
+                }
+                let stand_in = |s: &LabelSource| s.mesh.tile.z < s.request.z;
+                // An ancestor's candidates outside the requested tile belong
+                // to the neighbouring requests: keep only those inside.
+                let clipped: Vec<Vec<LabelCandidate>> = label_sources
+                    .iter()
+                    .filter(|s| stand_in(s))
+                    .map(|s| {
+                        self.cache.peek(&s.mesh).map_or_else(Vec::new, |t| {
+                            labels_inside(&t.labels, s.request).cloned().collect()
+                        })
+                    })
+                    .collect();
+                let mut clipped = clipped.iter();
+                let tiles: Vec<&[LabelCandidate]> = label_sources
+                    .iter()
+                    .filter_map(|s| {
+                        if stand_in(s) {
+                            clipped.next().map(Vec::as_slice)
+                        } else {
+                            self.cache.peek(&s.mesh).map(|t| t.labels.as_slice())
+                        }
+                    })
+                    .collect();
+                let input = PlaceInput {
+                    camera,
+                    atlas: &atlas,
+                    palette: &self.label_palette,
+                    detail: self.label_detail,
+                    tiles: &tiles,
+                    route: &self.keepouts,
+                    markers: &overlays.markers[..overlays.marker_count],
+                    destination: self.overlay.pin,
+                    prices: &self.prices,
+                    dt_s,
+                    fade_s,
+                };
+                let sprites = self.placer.place(&input);
+                // Every drawn label has sprites carrying its opacity, so this
+                // is `Placer::animating`, plus labels just placed at opacity
+                // 0 (no time passed yet), which also need another frame.
+                labels_animating = fade_s > 0.0 && sprites.iter().any(|s| s.opacity < 1.0);
+                sprites
+            }
+        };
+        let text_indices = self.text.prepare(
+            queue,
+            &[placed, &self.test_sprites],
+            screen_to_clip(w, h),
+            srgb,
+        );
         let clear = clear_color(background, srgb);
         self.ensure_msaa(device, (w, h));
         let msaa = &self.msaa.as_ref().expect("created above").view;
@@ -815,7 +1034,10 @@ impl MapRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             for (key, offset) in &draws {
-                let Some(Some(tile)) = self.cache.peek(key) else {
+                let Some(CachedTile {
+                    gpu: Some(tile), ..
+                }) = self.cache.peek(key)
+                else {
                     continue;
                 };
                 pass.set_bind_group(0, &self.bind_group, &[*offset]);
@@ -849,8 +1071,18 @@ impl MapRenderer {
         RenderOutcome {
             pending_tiles,
             uploaded_tiles,
+            labels_animating,
         }
     }
+}
+
+/// The candidates of `labels` whose anchor lies in `tile`'s area.
+fn labels_inside(labels: &[LabelCandidate], tile: TileId) -> impl Iterator<Item = &LabelCandidate> {
+    let (o, s) = (tile_origin(tile), tile_size(tile.z));
+    labels.iter().filter(move |c| {
+        c.anchor()
+            .is_some_and(|p| p.x >= o.x && p.x < o.x + s && p.y >= o.y && p.y < o.y + s)
+    })
 }
 
 impl MapRenderer {
@@ -886,7 +1118,7 @@ impl MapRenderer {
             let old_visible = self
                 .cache
                 .iter()
-                .any(|(k, v)| k.generation == shown.generation && v.is_some());
+                .any(|(k, v)| k.generation == shown.generation && v.gpu.is_some());
             if timed_out || all_ready || !old_visible {
                 shown = Shown {
                     generation,
@@ -896,6 +1128,9 @@ impl MapRenderer {
             }
         } else {
             shown.background = style.background;
+        }
+        if shown.generation == generation && self.label_palette != style.labels {
+            self.label_palette = style.labels.clone();
         }
         self.shown = Some(shown);
         shown
@@ -908,13 +1143,15 @@ impl MapRenderer {
 /// tile zoom first, then the closest style zoom); with neither, its cached
 /// children, up to four. Each is drawn clipped to `tile`'s area. Only reads
 /// the cache, so it adds no memory and never changes what is evicted.
+/// `has_mesh` tells cached values with something to draw.
 fn fallback_tiles<V>(
-    cache: &TileCache<Option<V>>,
+    cache: &TileCache<V>,
+    has_mesh: impl Fn(&V) -> bool,
     tile: TileId,
     generation: u64,
     zs: u8,
 ) -> [Option<CacheKey>; 4] {
-    let usable = |k: &CacheKey, v: &Option<V>| k.generation == generation && v.is_some();
+    let usable = |k: &CacheKey, v: &V| k.generation == generation && has_mesh(v);
     let mut cover: Option<(CacheKey, (u8, u8))> = None;
     let mut children: [Option<(CacheKey, u8)>; 4] = [None; 4];
     for (k, v) in cache.iter() {
@@ -1045,7 +1282,12 @@ pub fn render_to_rgba_with_sprites(
     atlas: Arc<GlyphAtlas>,
     sprites: Vec<Sprite>,
 ) -> Option<Vec<u8>> {
-    let labels = Some((atlas, sprites));
+    let labels = Some(HeadlessLabels {
+        atlas,
+        sprites,
+        detail: Detail::Browsing,
+        prices: PriceTags::default(),
+    });
     render_headless_with(
         HeadlessBackend::Vulkan,
         camera,
@@ -1054,6 +1296,42 @@ pub fn render_to_rgba_with_sprites(
         MapOverlay::default(),
         labels,
     )
+}
+
+/// [`render_to_rgba`] with `overlay`, `atlas` set and labels placed at
+/// `detail` with `prices`, fades off (one frame shows the settled labels).
+pub fn render_to_rgba_with_labels(
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    overlay: MapOverlay,
+    atlas: Arc<GlyphAtlas>,
+    detail: Detail,
+    prices: PriceTags,
+) -> Option<Vec<u8>> {
+    let labels = Some(HeadlessLabels {
+        atlas,
+        sprites: Vec::new(),
+        detail,
+        prices,
+    });
+    render_headless_with(
+        HeadlessBackend::Vulkan,
+        camera,
+        style,
+        source,
+        overlay,
+        labels,
+    )
+}
+
+/// Label settings of a headless frame.
+struct HeadlessLabels {
+    atlas: Arc<GlyphAtlas>,
+    /// Given to [`MapRenderer::set_test_sprites`].
+    sprites: Vec<Sprite>,
+    detail: Detail,
+    prices: PriceTags,
 }
 
 fn render_headless(
@@ -1072,16 +1350,19 @@ fn render_headless_with(
     style: &Style,
     source: &dyn TileSource,
     overlay: MapOverlay,
-    labels: Option<(Arc<GlyphAtlas>, Vec<Sprite>)>,
+    labels: Option<HeadlessLabels>,
 ) -> Option<Vec<u8>> {
     with_headless_device(backend, |device, queue| {
         let target = HeadlessTarget::new(device, camera);
         let mut renderer = MapRenderer::new(device, HeadlessTarget::FORMAT);
         renderer.set_style_switch_timeout(None);
         renderer.set_overlay(overlay);
-        if let Some((atlas, sprites)) = labels {
-            renderer.set_atlas(device, queue, atlas);
-            renderer.set_test_sprites(sprites);
+        if let Some(l) = labels {
+            renderer.set_atlas(device, queue, l.atlas);
+            renderer.set_test_sprites(l.sprites);
+            renderer.set_label_detail(l.detail);
+            renderer.set_price_tags(l.prices);
+            renderer.set_label_fade(Duration::ZERO);
         }
         renderer.render(
             device,
@@ -1336,6 +1617,9 @@ impl HeadlessTarget {
 }
 
 #[cfg(test)]
+mod label_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1391,14 +1675,14 @@ mod tests {
         c.insert(ck(14, 8330, 5860, 1, 15), Some(()));
         c.insert(ck(14, 8330, 5860, 0, 17), None);
         assert_eq!(
-            fallback_tiles(&c, t, 0, 14),
+            fallback_tiles(&c, Option::is_some, t, 0, 14),
             [Some(ck(13, 4165, 2930, 0, 13)), None, None, None]
         );
         // The same tile at another style zoom wins; the closest style zoom first.
         c.insert(ck(14, 8330, 5860, 0, 12), Some(()));
         c.insert(ck(14, 8330, 5860, 0, 15), Some(()));
         assert_eq!(
-            fallback_tiles(&c, t, 0, 14),
+            fallback_tiles(&c, Option::is_some, t, 0, 14),
             [Some(ck(14, 8330, 5860, 0, 15)), None, None, None]
         );
     }
@@ -1418,7 +1702,7 @@ mod tests {
         c.insert(ck(14, 8332, 5860, 0, 14), Some(()));
         c.insert(ck(15, 16660, 11720, 0, 15), Some(()));
         assert_eq!(
-            fallback_tiles(&c, t, 0, 13),
+            fallback_tiles(&c, Option::is_some, t, 0, 13),
             [
                 Some(ck(14, 8330, 5860, 0, 14)),
                 None,
@@ -1426,7 +1710,7 @@ mod tests {
                 Some(ck(14, 8331, 5861, 0, 14)),
             ]
         );
-        assert_eq!(fallback_tiles(&c, t, 1, 13), [None; 4]);
+        assert_eq!(fallback_tiles(&c, Option::is_some, t, 1, 13), [None; 4]);
     }
 
     #[test]

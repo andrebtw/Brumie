@@ -137,6 +137,9 @@ struct Cand {
     seg: u32,
     /// Matching label of the previous frame, or [`NO_PREV`].
     prev: u32,
+    /// Screen distance to that label (bits of a non-negative f32, so they
+    /// sort like the distance); `u32::MAX` without one.
+    prev_dist: u32,
     /// Placed in the previous frame.
     shown: bool,
 }
@@ -237,9 +240,20 @@ impl Placer {
             }
             self.gather(input, ratio);
             let tiles = input.tiles;
+            // Of the candidates matching one shown label, the nearest is
+            // tried first, so a candidate that cannot be placed (a repeat
+            // of the same name) never takes the label's opacity away.
             self.cands.sort_unstable_by_key(|c| {
                 let l = &tiles[c.tile as usize][c.idx as usize];
-                (l.priority, !c.shown, l.rank, l.key, c.tile, c.idx)
+                (
+                    l.priority,
+                    !c.shown,
+                    l.rank,
+                    l.key,
+                    c.prev_dist,
+                    c.tile,
+                    c.idx,
+                )
             });
             for i in 0..self.cands.len() {
                 if self.next.len() >= MAX_PLACED_LABELS {
@@ -343,7 +357,7 @@ impl Placer {
                 if !(a[0] >= 0.0 && a[1] >= 0.0 && a[0] <= w && a[1] <= h) {
                     continue;
                 }
-                let prev = self.find_prev(c.key, a, match_px);
+                let (prev, prev_dist) = self.find_prev(c.key, a, match_px);
                 let shown = prev != NO_PREV && self.labels[prev as usize].placed;
                 self.cands.push(Cand {
                     tile: ti as u32,
@@ -352,6 +366,7 @@ impl Placer {
                     world,
                     seg,
                     prev,
+                    prev_dist,
                     shown,
                 });
             }
@@ -359,8 +374,9 @@ impl Placer {
     }
 
     /// The previous frame's label with this key whose anchor is nearest to
-    /// `a`, within `max_px`.
-    fn find_prev(&self, key: u64, a: [f32; 2], max_px: f32) -> u32 {
+    /// `a`, within `max_px`, and its distance as sortable bits (see
+    /// `Cand::prev_dist`).
+    fn find_prev(&self, key: u64, a: [f32; 2], max_px: f32) -> (u32, u32) {
         let start = self.labels.partition_point(|l| l.key < key);
         let mut best = (NO_PREV, max_px);
         for (i, l) in self.labels[start..].iter().enumerate() {
@@ -372,7 +388,11 @@ impl Placer {
                 best = ((start + i) as u32, d);
             }
         }
-        best.0
+        match best.0 {
+            NO_PREV => (NO_PREV, u32::MAX),
+            // Finite and non-negative: the bits order like the value.
+            i => (i, best.1.to_bits()),
+        }
     }
 
     /// Lays out candidate `i` (in sorted order) and places it, fades it out,
@@ -517,6 +537,15 @@ impl Placer {
             .any(|l| l.opacity > 0.0 && l.opacity < 1.0)
     }
 
+    /// Key, screen anchor, opacity and "placed" (not fading out) of every
+    /// label drawn in the last frame. For tests: never print the anchors.
+    #[doc(hidden)]
+    pub fn drawn_labels(&self) -> impl Iterator<Item = (u64, [f32; 2], f32, bool)> + '_ {
+        self.labels
+            .iter()
+            .map(|l| (l.key, l.anchor, l.opacity, l.placed))
+    }
+
     /// Collision boxes of the labels placed in the last frame.
     pub fn shown_boxes(&self) -> &[[f32; 4]] {
         &self.boxes
@@ -611,7 +640,7 @@ fn wanted(c: &LabelCandidate, detail: Detail, zoom: f32, dest: Option<(WorldPoin
 
 /// The anchor's world point and, for a line, the segment holding it.
 /// `None` for a line too short or an anchor that is not finite.
-fn anchor_world(g: &Geom) -> Option<(WorldPoint, u32)> {
+pub(super) fn anchor_world(g: &Geom) -> Option<(WorldPoint, u32)> {
     let (points, anchor_m, z) = match g {
         Geom::Point(p) => return Some((*p, 0)),
         Geom::Line {
