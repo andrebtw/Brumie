@@ -44,6 +44,8 @@ pub const HALO_PX: f32 = 1.6;
 pub const HOUSENUMBER_BROWSE_MIN_ZOOM: f32 = 17.0;
 pub const HOUSENUMBER_DRIVE_MIN_ZOOM: f32 = 15.0;
 pub const HOUSENUMBER_DEST_RADIUS_M: f32 = 200.0;
+/// Browsing shows parkings without a name from this zoom on.
+pub const UNNAMED_PARKING_BROWSE_MIN_ZOOM: f32 = 17.0;
 
 /// How much the screen shows: driving shows the everyday subset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

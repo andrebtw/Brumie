@@ -572,6 +572,33 @@ fn house_numbers_near_destination_only() {
 }
 
 #[test]
+fn unnamed_parkings_wait_for_z17_while_browsing() {
+    let mut cam = camera();
+    let poi = |kind: LabelKind, text: &str, s: [f32; 2], id: u64| LabelCandidate {
+        feature_id: Some(id),
+        key: label_key(kind, text, Some(id)),
+        ..point(kind, 4, text, at(&cam, s))
+    };
+    let parking = LabelKind::Poi(PoiClass::Parking);
+    let unnamed = poi(parking, "", [400.0, 900.0], 1);
+    let named = poi(parking, "Parking Jaude", [700.0, 1200.0], 2);
+    let fuel = poi(LabelKind::Poi(PoiClass::Fuel), "", [300.0, 1800.0], 3);
+    let tiles: [&[LabelCandidate]; 1] = [&[unnamed.clone(), named.clone(), fuel.clone()]];
+    let mut o = Opts::new();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(!placed(&p, unnamed.key), "unnamed parking, browsing z16");
+    assert!(placed(&p, named.key) && placed(&p, fuel.key));
+    o.detail = Detail::Driving;
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(placed(&p, unnamed.key), "driving keeps unnamed parkings");
+    o.detail = Detail::Browsing;
+    cam.zoom = 17.0;
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(placed(&p, unnamed.key), "browsing z17");
+}
+
+#[test]
 fn repeated_names_are_spaced() {
     let cam = camera();
     let pts = [at(&cam, [540.0, 50.0]), at(&cam, [540.0, 2290.0])];
@@ -673,6 +700,8 @@ fn nearby_unnamed_pois_settle() {
     let shown = parking([540.0, 1100.0], 5, 11);
     let town = point(LabelKind::Town, 0, "Riom", at(&cam, [540.0, 1000.0]));
     let mut o = Opts::new();
+    // Driving: browsing hides unnamed parkings at this zoom.
+    o.detail = Detail::Driving;
     o.fade_s = FADE;
     let mut p = Placer::new();
     let tiles = [town, blocked, shown.clone()];
