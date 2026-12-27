@@ -429,3 +429,49 @@ intervals up to the 100 ms reset.
 
 Tuning asks (zoom curve, widths, constants) go here once the owner has
 tried it; they are follow-up commits, not a re-plan.
+
+## Plan 4.3b (labels)
+
+Built on branch `plan-4-3b-labels` (9 tasks, subagent-driven, every task
+reviewed). Atlas: Clermont fixture 264 glyphs, 804 kern pairs, 1024×320;
+Puy-de-Dôme 314 glyphs, 1014 kern pairs, 1024×384 (155 KB). The only char
+without a Figtree glyph in Puy-de-Dôme is U+200B, which extraction drops.
+
+Phone, measured by Claude over wireless adb on 2026-12-27 (debug build of
+1f0af46, Puy-de-Dôme pack rebuilt with the atlas, night mode, Browsing
+detail). Same method as Plan 4.3a (SurfaceFlinger present times of the map
+SurfaceView; "late" = over 1.5 vsync; two-finger gestures through `uinput`).
+
+- Labels show at every zoom: cities and road numbers at région zoom,
+  neighbourhoods (uppercase, spaced), road numbers along their roads and
+  street names along curves in Clermont, POI icons with names at street level.
+- Pans over Clermont at street level: 943 intervals, 0 late, p95 8.3 ms.
+- Flings: 837 intervals, 2 late (0.2 %, max 16.7 ms), p95 8.3 ms.
+- Rotate 60° with two fingers: 176 intervals, 1 late (first frame,
+  83 ms), p95 8.3 ms. Tilt to 60°: 190 intervals, 2 late, p95 8.3 ms.
+  Tilted, far labels are smaller and fade into the haze.
+- Label placement time (overlay): 0.4 ms at région zoom, 2.7 ms at city
+  zoom, 5.8 ms p95 at street level with many POIs (cpu p95 6.4 ms, still
+  120 fps).
+- Battery: with the map still, the newest SurfaceFlinger frame did not
+  change over 3 s, so frames stop once fades end.
+- No flicker seen while rotating in screenshots, and no label drawn over
+  another.
+
+Seen on the phone, for the owner's tuning pass:
+- Labels draw under the screen's chrome: the dev-key banner, "Change map
+  pack", the stats overlay, the attribution and the status bar (for example
+  "Marsat" under "Change map pack"). The UI's covered rects could be passed
+  to the Placer as marker boxes.
+- Road numbers with several refs show raw: "A 71;A 89". Split on `;` (show
+  the first, or "A 71 / A 89").
+- Browsing at street level is crowded with unnamed parking discs (dozens on
+  screen). Options: hide unnamed parking while browsing below z17, or lower
+  parking's priority.
+- Two neighbouring labels can read as one ("Beauregard-l'Évêque Rue des
+  Gravières"): collision padding is 2 px.
+- The Clermont-Ferrand city label is absent at z12-13 over the city.
+- Parking disc `#3D63C9` is close to police blue (plan writer's call).
+
+Owner check (viewer drive with driving detail and `p` prices, phone by
+hand): pending.
