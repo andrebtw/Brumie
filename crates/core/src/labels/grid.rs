@@ -28,6 +28,8 @@ enum Item {
     Rect([f32; 4]),
     /// A marker (puck, pin): never shrunk by the hysteresis.
     Marker([f32; 4]),
+    /// UI over the map: as a marker, but a label it hides keeps its spot.
+    Covered([f32; 4]),
     /// Segment `a`–`b` grown by `r`.
     Capsule { a: [f32; 2], b: [f32; 2], r: f32 },
 }
@@ -123,7 +125,7 @@ pub(crate) fn seg_rect_dist2(a: [f32; 2], b: [f32; 2], r: [f32; 4]) -> f32 {
 
 fn hits(item: &Item, b: [f32; 4], shrink: f32) -> bool {
     match *item {
-        Item::Marker(r) => rects_overlap(r, b),
+        Item::Marker(r) | Item::Covered(r) => rects_overlap(r, b),
         Item::Rect(r) => rects_overlap(
             r,
             [b[0] + shrink, b[1] + shrink, b[2] - shrink, b[3] - shrink],
@@ -190,6 +192,17 @@ impl Grid {
     /// markers or keep-out capsules) `b` counts `shrink` px smaller on every
     /// side.
     pub(crate) fn hits(&self, b: [f32; 4], shrink: f32) -> bool {
+        self.hits_if(b, shrink, |_| true)
+    }
+
+    /// [`Grid::hits`] ignoring the UI's boxes: does `b` collide with a
+    /// label box, a marker, a keep-out capsule (or a cell that ran out of
+    /// room)?
+    pub(crate) fn hits_besides_covered(&self, b: [f32; 4], shrink: f32) -> bool {
+        self.hits_if(b, shrink, |it| !matches!(it, Item::Covered(_)))
+    }
+
+    fn hits_if(&self, b: [f32; 4], shrink: f32, counts: impl Fn(&Item) -> bool) -> bool {
         let Some((c0, r0, c1, r1)) = self.cells(b) else {
             return false;
         };
@@ -202,7 +215,8 @@ impl Grid {
                 let mut e = self.heads[cell];
                 while e != NONE {
                     let entry = self.entries[e as usize];
-                    if hits(&self.items[entry.item as usize], b, shrink) {
+                    let item = &self.items[entry.item as usize];
+                    if counts(item) && hits(item, b, shrink) {
                         return true;
                     }
                     e = entry.next;
@@ -245,6 +259,10 @@ impl Grid {
     /// Inserts a marker box (see [`Grid::insert_rect`]).
     pub(crate) fn insert_marker(&mut self, b: [f32; 4]) -> bool {
         self.insert_box(Item::Marker(b), b)
+    }
+
+    pub(crate) fn insert_covered(&mut self, b: [f32; 4]) -> bool {
+        self.insert_box(Item::Covered(b), b)
     }
 
     fn insert_box(&mut self, it: Item, b: [f32; 4]) -> bool {

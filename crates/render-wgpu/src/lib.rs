@@ -347,8 +347,6 @@ pub struct MapRenderer {
     fixed_label_dt: Option<Duration>,
     /// Screen boxes of the UI over the map (see `set_covered_boxes`).
     covered: Vec<[f32; 4]>,
-    /// This frame's marker boxes for the label placement, reused.
-    marker_boxes: Vec<[f32; 4]>,
 }
 
 /// Overlay markers (puck, pin) drawn by the renderer itself; the UI's boxes
@@ -541,7 +539,6 @@ impl MapRenderer {
             last_frame: None,
             fixed_label_dt: None,
             covered: Vec::with_capacity(MAX_COVERED_BOXES),
-            marker_boxes: Vec::with_capacity(MAX_MARKERS),
         }
     }
 
@@ -1036,10 +1033,6 @@ impl MapRenderer {
                         }
                     })
                     .collect();
-                self.marker_boxes.clear();
-                self.marker_boxes
-                    .extend_from_slice(&overlays.markers[..overlays.marker_count]);
-                self.marker_boxes.extend_from_slice(&self.covered);
                 let input = PlaceInput {
                     camera,
                     atlas: &atlas,
@@ -1047,7 +1040,8 @@ impl MapRenderer {
                     detail: self.label_detail,
                     tiles: &tiles,
                     route: &self.keepouts,
-                    markers: &self.marker_boxes,
+                    markers: &overlays.markers[..overlays.marker_count],
+                    covered: &self.covered,
                     destination: self.overlay.pin,
                     prices: &self.prices,
                     dt_s,

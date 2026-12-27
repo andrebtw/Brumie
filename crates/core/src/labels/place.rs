@@ -43,6 +43,10 @@ const LABEL_BOXES_CAP: usize = 2 * MAX_LABEL_CHARS;
 const LINE_SIDE_POINTS: usize = MAX_LINE_POINTS / 2;
 /// Earth's equator length, m (Web Mercator sphere).
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
+/// Labels whose anchor is this far off screen (logical px) are laid out
+/// only to hold their spot: one coming into view is not beaten by a lesser
+/// label that showed first.
+const EDGE_RESERVE_PX: f32 = 128.0;
 /// An opacity this close to 0 or 1 snaps there (float steps).
 const OPACITY_EPS: f32 = 1e-3;
 const NO_PREV: u32 = u32::MAX;
@@ -117,9 +121,12 @@ pub struct PlaceInput<'a> {
     /// pass the detail filter with an anchor on screen are kept.
     pub tiles: &'a [&'a [LabelCandidate]],
     pub route: &'a [Keepout],
-    /// Screen boxes labels keep clear of: the puck, the pin, the UI drawn
-    /// over the map. The first [`MAX_MARKERS`] are used.
+    /// Screen boxes of the puck and the pin: labels keep clear of them.
     pub markers: &'a [[f32; 4]],
+    /// Screen boxes of the UI over the map: labels keep clear of them, and
+    /// a label they hide keeps its spot. With `markers`, the first
+    /// [`MAX_MARKERS`] are used.
+    pub covered: &'a [[f32; 4]],
     pub destination: Option<WorldPoint>,
     pub prices: &'a PriceTags,
     pub dt_s: f32,
@@ -235,26 +242,31 @@ impl Placer {
         if cam.width > 0 && cam.height > 0 {
             let ratio = cam.effective_pixel_ratio() as f32;
             self.mark_route(cam, input.route, ratio);
-            for m in input.markers.iter().take(MAX_MARKERS) {
-                if m.iter().all(|v| v.is_finite()) {
-                    self.grid.insert_marker(*m);
-                }
+            let finite = |m: &&[f32; 4]| m.iter().all(|v| v.is_finite());
+            let markers = input.markers.iter().take(MAX_MARKERS);
+            let covered = input.covered.iter().take(MAX_MARKERS - markers.len());
+            for m in markers.filter(finite) {
+                self.grid.insert_marker(*m);
+            }
+            for m in covered.filter(finite) {
+                self.grid.insert_covered(*m);
             }
             self.gather(input, ratio);
             let tiles = input.tiles;
-            // Priority, then rank: being shown only breaks ties, so a
-            // label shown while a better one was off screen or covered
-            // gives way once that one is back (the frame a still camera
-            // settles on does not depend on how it got there). Of the
-            // candidates matching one shown label, the nearest is tried
-            // first, so a candidate that cannot be placed (a repeat of the
-            // same name) never takes the label's opacity away.
+            // Labels shown last frame first: a label on screen keeps its
+            // place, whatever comes into view or appears with a new zoom
+            // level; it goes only when it leaves the screen, is covered,
+            // or two shown labels meet (zooming out). Then priority and
+            // rank. Of the candidates matching one shown label, the nearest
+            // is tried first, so a candidate that cannot be placed (a
+            // repeat of the same name) never takes the label's opacity
+            // away.
             self.cands.sort_unstable_by_key(|c| {
                 let l = &tiles[c.tile as usize][c.idx as usize];
                 (
+                    !c.shown,
                     l.priority,
                     l.rank,
-                    !c.shown,
                     l.key,
                     c.prev_dist,
                     c.tile,
@@ -336,7 +348,9 @@ impl Placer {
     }
 
     /// Keeps the candidates that pass the detail filter and have an anchor
-    /// on screen, in tile order, and matches each with the previous frame.
+    /// on screen or within [`EDGE_RESERVE_PX`] of it (those only hold their
+    /// spot, see `try_place`), in tile order, and matches each with the
+    /// previous frame.
     fn gather(&mut self, input: &PlaceInput, ratio: f32) {
         let cam = input.camera;
         let zoom = cam.pose().zoom as f32;
@@ -346,6 +360,7 @@ impl Placer {
         });
         let (w, h) = (cam.width as f32, cam.height as f32);
         let match_px = LABEL_MATCH_PX * ratio;
+        let edge = EDGE_RESERVE_PX * ratio;
         for (ti, tile) in input.tiles.iter().enumerate() {
             for (ci, c) in tile.iter().enumerate() {
                 if self.cands.len() >= MAX_FRAME_CANDIDATES {
@@ -360,7 +375,7 @@ impl Placer {
                 let Some(a) = cam.world_to_screen(world) else {
                     continue;
                 };
-                if !(a[0] >= 0.0 && a[1] >= 0.0 && a[0] <= w && a[1] <= h) {
+                if !(a[0] >= -edge && a[1] >= -edge && a[0] <= w + edge && a[1] <= h + edge) {
                     continue;
                 }
                 let (prev, prev_dist) = self.find_prev(c.key, a, match_px);
@@ -479,11 +494,25 @@ impl Placer {
             .label_boxes
             .iter()
             .all(|b| b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= w && b[3] <= h);
-        let place = inside
-            && !(!c.text.is_empty() && self.repeats(c.key, cand.anchor, LABEL_REPEAT_PX * ratio))
+        // Free but for the UI over the map and the screen edge.
+        let free = !(!c.text.is_empty()
+            && self.repeats(c.key, cand.anchor, LABEL_REPEAT_PX * ratio))
             && self.boxes.len() + self.label_boxes.len() <= MAX_COLLISION_BOXES
             && self.grid.fits(&self.label_boxes)
-            && !self.label_boxes.iter().any(|b| self.grid.hits(*b, shrink));
+            && !self
+                .label_boxes
+                .iter()
+                .any(|b| self.grid.hits_besides_covered(*b, shrink));
+        let place = free && inside && !self.label_boxes.iter().any(|b| self.grid.hits(*b, shrink));
+        if free && !place && matches!(c.geom, Geom::Point(_)) {
+            // A place or POI hidden only by the UI or the screen edge keeps
+            // its spot, so a lesser neighbour does not take it meanwhile
+            // and it shows again once uncovered. Street names slide along
+            // their road and hold nothing.
+            for b in &self.label_boxes {
+                self.grid.insert_rect(*b);
+            }
+        }
 
         if prev.is_some() {
             self.used[cand.prev as usize] = true;

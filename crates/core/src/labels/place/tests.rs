@@ -79,6 +79,7 @@ struct Opts {
     detail: Detail,
     route: Vec<Keepout>,
     markers: Vec<[f32; 4]>,
+    covered: Vec<[f32; 4]>,
     destination: Option<WorldPoint>,
     prices: PriceTags,
     dt_s: f32,
@@ -93,6 +94,7 @@ impl Opts {
             detail: Detail::Browsing,
             route: Vec::new(),
             markers: Vec::new(),
+            covered: Vec::new(),
             destination: None,
             prices: PriceTags::default(),
             dt_s: DT,
@@ -110,6 +112,7 @@ fn frame(p: &mut Placer, cam: &Camera, tiles: &[&[LabelCandidate]], o: &Opts) ->
         tiles,
         route: &o.route,
         markers: &o.markers,
+        covered: &o.covered,
         destination: o.destination,
         prices: &o.prices,
         dt_s: o.dt_s,
@@ -387,24 +390,38 @@ fn higher_priority_wins() {
 }
 
 #[test]
-fn shown_label_wins_ties_only() {
+fn shown_label_keeps_its_place() {
     let cam = camera();
     let mut a = point(LabelKind::Village, 2, "Aubiere", at(&cam, [540.0, 1000.0]));
     a.rank = 5;
     let mut b = point(LabelKind::Village, 2, "Beaumont", at(&cam, [550.0, 1010.0]));
-    b.rank = 5;
+    b.rank = 1;
     let o = Opts::new();
     let mut p = Placer::new();
     frame(&mut p, &cam, &[core::slice::from_ref(&a)], &o);
     assert!(placed(&p, a.key));
-    // Same priority and rank: the shown label keeps its place.
     frame(&mut p, &cam, &[&[b.clone(), a.clone()]], &o);
     assert!(placed(&p, a.key));
     assert!(!placed(&p, b.key));
-    // A better rank wins over a shown label, as on a fresh placer.
-    b.rank = 1;
-    frame(&mut p, &cam, &[&[b.clone(), a.clone()]], &o);
-    assert!(placed(&p, b.key) && !placed(&p, a.key));
+    // A fresh placer prefers B's better rank: the hysteresis did it.
+    let mut fresh = Placer::new();
+    frame(&mut fresh, &cam, &[&[b.clone(), a.clone()]], &o);
+    assert!(placed(&fresh, b.key) && !placed(&fresh, a.key));
+}
+
+#[test]
+fn shown_label_is_not_pushed_out_by_a_higher_priority_one() {
+    // Zooming in brings new candidates (a major road's number here) on top
+    // of labels already shown: those stay.
+    let cam = camera();
+    let village = point(LabelKind::Village, 2, "Aubiere", at(&cam, [540.0, 1000.0]));
+    let city = point(LabelKind::City, 0, "Clermont", at(&cam, [560.0, 1010.0]));
+    let o = Opts::new();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[core::slice::from_ref(&village)], &o);
+    assert!(placed(&p, village.key));
+    frame(&mut p, &cam, &[&[city.clone(), village.clone()]], &o);
+    assert!(placed(&p, village.key) && !placed(&p, city.key));
 }
 
 #[test]
@@ -600,10 +617,9 @@ fn unnamed_parkings_wait_for_z17_while_browsing() {
 }
 
 #[test]
-fn a_city_takes_its_place_back_from_a_shown_town() {
-    // Clermont-Ferrand under a marker (the UI) while Cournon, overlapping
-    // it, shows; once the marker is gone the city must win, as it does when
-    // both appear together.
+fn a_label_under_the_ui_keeps_its_spot_not_under_the_pin() {
+    // Clermont-Ferrand under a marker (the UI): Cournon, overlapping it,
+    // must not take its spot, so the city shows once the marker is gone.
     let cam = camera();
     let city = LabelCandidate {
         rank: 1,
@@ -624,15 +640,62 @@ fn a_city_takes_its_place_back_from_a_shown_town() {
     frame(&mut p, &cam, &tiles, &o);
     assert!(placed(&p, city.key) && !placed(&p, town.key), "together");
     let mut p = Placer::new();
+    // Covers the city's box (y 967-1033), not the town's (from y 1017).
+    o.covered = vec![[300.0, 900.0, 780.0, 1000.0]];
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(!placed(&p, city.key) && !placed(&p, town.key), "spot kept");
+    o.covered.clear();
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(
+        placed(&p, city.key) && !placed(&p, town.key),
+        "the city is back"
+    );
+    // The pin or the puck hide a label without keeping its spot: the pin
+    // stays over it, its neighbours show.
+    let mut p = Placer::new();
     o.markers = vec![[300.0, 900.0, 780.0, 1000.0]];
     frame(&mut p, &cam, &tiles, &o);
     assert!(
         !placed(&p, city.key) && placed(&p, town.key),
-        "city covered"
+        "under the pin"
     );
-    o.markers.clear();
-    frame(&mut p, &cam, &tiles, &o);
-    assert!(placed(&p, city.key), "the city comes back");
+}
+
+#[test]
+fn a_label_entering_from_the_edge_keeps_its_spot() {
+    // The city's anchor is just left of the screen: its box is cut by the
+    // edge, so it does not show, but the town overlapping it must wait.
+    let cam = camera();
+    let city = LabelCandidate {
+        rank: 1,
+        ..point(
+            LabelKind::City,
+            0,
+            "Clermont-Ferrand",
+            at(&cam, [-20.0, 1000.0]),
+        )
+    };
+    let town = LabelCandidate {
+        rank: 5,
+        ..point(LabelKind::Town, 0, "Cournon", at(&cam, [60.0, 1040.0]))
+    };
+    let tiles: [&[LabelCandidate]; 1] = [&[city.clone(), town.clone()]];
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &tiles, &Opts::new());
+    assert!(!placed(&p, city.key) && !placed(&p, town.key));
+    // Far beyond the edge, the city no longer holds anything.
+    let far = LabelCandidate {
+        rank: 1,
+        ..point(
+            LabelKind::City,
+            0,
+            "Clermont-Ferrand",
+            at(&cam, [-2000.0, 1000.0]),
+        )
+    };
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&[far, town.clone()]], &Opts::new());
+    assert!(placed(&p, town.key));
 }
 
 #[test]
@@ -785,10 +848,10 @@ fn hidden_label_fades_out_without_boxes() {
     for _ in 0..20 {
         frame(&mut p, &cam, &[core::slice::from_ref(&a)], &o);
     }
-    // A city lands on it: higher priority, Aubiere fades out.
-    let city = point(LabelKind::City, 0, "Clermont", at(&cam, [540.0, 1000.0]));
-    let s = frame(&mut p, &cam, &[&[a.clone(), city.clone()]], &o);
-    assert!(placed(&p, city.key) && !placed(&p, a.key));
+    // The UI covers it: Aubiere fades out.
+    o.markers = vec![[400.0, 950.0, 700.0, 1050.0]];
+    let s = frame(&mut p, &cam, &[core::slice::from_ref(&a)], &o);
+    assert!(!placed(&p, a.key));
     let op = opacity(&p, a.key).unwrap();
     assert!(op > 0.0 && op < 1.0);
     assert!(s.iter().any(|s| s.opacity == op));
@@ -796,7 +859,7 @@ fn hidden_label_fades_out_without_boxes() {
     let fading = p.labels.iter().find(|l| l.key == a.key).unwrap();
     assert_eq!(fading.boxes.0, fading.boxes.1);
     for _ in 0..20 {
-        frame(&mut p, &cam, &[&[a.clone(), city.clone()]], &o);
+        frame(&mut p, &cam, &[core::slice::from_ref(&a)], &o);
     }
     assert_eq!(opacity(&p, a.key), None);
     assert!(!p.animating());
@@ -939,7 +1002,9 @@ fn fading_labels_are_drawn_first() {
     for _ in 0..20 {
         frame(&mut p, &cam, &[core::slice::from_ref(&poi)], &o);
     }
-    let city = point(LabelKind::City, 0, "Clermont", at(&cam, [600.0, 1000.0]));
+    // The UI covers the POI (it fades out) while a city shows elsewhere.
+    o.markers = vec![[400.0, 950.0, 900.0, 1050.0]];
+    let city = point(LabelKind::City, 0, "Clermont", at(&cam, [540.0, 1300.0]));
     let s = frame(&mut p, &cam, &[&[poi.clone(), city.clone()]], &o);
     assert!(placed(&p, city.key) && !placed(&p, poi.key));
     let is_city = |s: &Sprite| s.fill == o.palette.city.color;
