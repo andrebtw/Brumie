@@ -82,6 +82,8 @@ pub fn extract(tile: &Tile, id: TileId) -> Vec<LabelCandidate> {
 /// Tile-unit to world conversion for one layer.
 struct Ctx {
     origin: WorldPoint,
+    /// Zoom of the tile.
+    z: u8,
     /// World units per tile unit.
     scale: f64,
     extent: i32,
@@ -95,6 +97,7 @@ impl Ctx {
         let extent = layer.extent.min(i32::MAX as u32);
         Ctx {
             origin: tile_origin(id),
+            z: id.z,
             scale: tile_size(id.z) / f64::from(layer.extent),
             extent: extent as i32,
             unit: 1.0 / f64::from(layer.extent),
@@ -174,7 +177,7 @@ fn kind_byte(kind: LabelKind) -> u8 {
 }
 
 /// FNV-1a 64 over the kind byte and the text bytes.
-fn label_key(kind: LabelKind, text: &str) -> u64 {
+pub(super) fn label_key(kind: LabelKind, text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in core::iter::once(kind_byte(kind)).chain(text.bytes()) {
         h ^= u64::from(b);
@@ -257,6 +260,7 @@ fn transportation_name(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
                         let geom = Geom::Line {
                             points: Arc::clone(&pts),
                             anchor_m: (d * ctx.unit) as f32,
+                            z: ctx.z,
                         };
                         sink.push(candidate(
                             LabelKind::Street,
@@ -273,6 +277,7 @@ fn transportation_name(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
                         let geom = Geom::Line {
                             points: Arc::clone(&pts),
                             anchor_m: (d * ctx.unit) as f32,
+                            z: ctx.z,
                         };
                         sink.push(candidate(
                             LabelKind::RoadRef,
@@ -599,7 +604,13 @@ mod tests {
         let out = run(vec![l]);
         assert!(!out.is_empty());
         for c in &out {
-            if let Geom::Line { points, anchor_m } = &c.geom {
+            if let Geom::Line {
+                points,
+                anchor_m,
+                z,
+            } = &c.geom
+            {
+                assert_eq!(*z, TILE.z);
                 // The anchor is in the second half of the walk (x >= 0).
                 assert!(*anchor_m >= 1.0 - 1e-6, "{anchor_m}");
                 assert!(points.len() == 2);

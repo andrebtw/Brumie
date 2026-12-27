@@ -298,14 +298,15 @@ fn poi_symbol(c: PoiClass) -> Option<IconKind> {
 }
 
 /// Lays out a point label at `at` and returns its bounding box
-/// `[x0, y0, x1, y1]` (screen px, padded by [`LABEL_PADDING_PX`]).
+/// `[x0, y0, x1, y1]` (screen px, padded by [`LABEL_PADDING_PX`] × `scale`).
 ///
 /// Places and house numbers: the text centered on `at`. POIs: the icon
 /// centered on `at` (a class-colored disc whose 2 px border is the SDF halo
 /// in the name's halo color, then the white symbol; `Other` has none), then
 /// the price pill when `price` is given, then the name, left-aligned, 4 px
 /// after the icon or pill. Sprite order: disc, symbol, pill left half, pill
-/// middle, pill right half, price glyphs, name glyphs.
+/// middle (left out when it has no width), pill right half, price glyphs,
+/// name glyphs.
 #[allow(clippy::too_many_arguments)]
 pub fn layout_point(
     atlas: &GlyphAtlas,
@@ -374,7 +375,7 @@ pub fn layout_point(
             [text_x0, at[1] - em / 2.0, text_x0 + w, at[1] + em / 2.0],
         );
     }
-    let p = LABEL_PADDING_PX;
+    let p = LABEL_PADDING_PX * scale;
     [b[0] - p, b[1] - p, b[2] + p, b[3] + p]
 }
 
@@ -424,7 +425,9 @@ fn push_pill(
             w: 1.min(disc.w),
             ..disc
         };
-        out.push(piece(column, (lc + rc) / 2.0, middle));
+        if middle > 0.0 {
+            out.push(piece(column, (lc + rc) / 2.0, middle));
+        }
         out.push(piece(
             Rect {
                 x: disc.x + disc.w / 2,
@@ -500,7 +503,7 @@ fn wrap(a: f32) -> f32 {
 /// `anchor_px` along it, each glyph rotated to the local tangent. Pushes the
 /// glyph sprites to `out` and one collision box per glyph to `boxes` (the
 /// axis-aligned box of the rotated glyph cell, advance × em, plus
-/// [`LABEL_PADDING_PX`]).
+/// [`LABEL_PADDING_PX`] × `scale`).
 ///
 /// Returns `false` with nothing pushed when the text does not fit on the line
 /// around the anchor, when two consecutive glyphs turn by more than
@@ -556,6 +559,7 @@ pub fn layout_line(
     let em = paint.size_px * scale;
     let baseline = cap_height(atlas, paint, scale) / 2.0;
     let max_turn = MAX_GLYPH_TURN_DEG * PI / 180.0;
+    let pad = LABEL_PADDING_PX * scale;
     let mut prev_angle: Option<f32> = None;
     let mut ok = true;
     run(atlas, paint, text, scale, |g| {
@@ -585,8 +589,8 @@ pub fn layout_line(
             out.push(text_sprite(g, k, center, angle, paint, scale));
         }
         let (hw, hh) = (g.advance / 2.0, em / 2.0);
-        let ex = libm::fabsf(cos) * hw + libm::fabsf(sin) * hh + LABEL_PADDING_PX;
-        let ey = libm::fabsf(sin) * hw + libm::fabsf(cos) * hh + LABEL_PADDING_PX;
+        let ex = libm::fabsf(cos) * hw + libm::fabsf(sin) * hh + pad;
+        let ey = libm::fabsf(sin) * hw + libm::fabsf(cos) * hh + pad;
         boxes.push([p[0] - ex, p[1] - ey, p[0] + ex, p[1] + ey]);
     });
     if !ok {
@@ -754,7 +758,7 @@ mod tests {
         assert!(((b[0] + b[2]) / 2.0 - 300.0).abs() < 1e-3);
         assert!(((b[1] + b[3]) / 2.0 - 200.0).abs() < 1e-3);
         let w = 80.0 * k(&palette.city, 2.0);
-        assert!((b[2] - b[0] - w - 2.0 * crate::labels::LABEL_PADDING_PX).abs() < 1e-3);
+        assert!((b[2] - b[0] - w - 2.0 * 2.0 * crate::labels::LABEL_PADDING_PX).abs() < 1e-3);
         assert!(out.windows(2).all(|p| p[0].center[0] < p[1].center[0]));
         assert!(
             out.iter()
@@ -856,6 +860,12 @@ mod tests {
             (left_edge - (100.0 + 24.0 + 8.0)).abs() < 1e-3,
             "{left_edge}"
         );
+        // A price too short to stretch the pill: no zero-width middle.
+        out.clear();
+        layout_point(&a, &p, &kind, "", Some(""), [100.0, 100.0], 2.0, &mut out);
+        // This atlas has no fuel symbol: the disc, then the two halves.
+        assert_eq!(out.len(), 1 + 2);
+        assert!(out.iter().all(|s| s.size[0] > 0.0));
     }
 
     fn tangent_deg(a: f32) -> f32 {

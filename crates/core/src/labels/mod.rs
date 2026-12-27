@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Map labels: candidates extracted from decoded tiles (this module), laid out
-//! as glyph runs and placed per frame (later tasks).
+//! Map labels: candidates extracted from decoded tiles, laid out as glyph
+//! runs and placed per frame.
 //!
 //! Labels use the local `name` tag only. Nothing here prints a position.
 
@@ -10,9 +10,12 @@ use alloc::sync::Arc;
 use core::fmt;
 
 mod extract;
+mod grid;
 mod layout;
+mod place;
 pub use extract::extract;
 pub use layout::{Shaped, Sprite, layout_line, layout_point, shape};
+pub use place::{Keepout, PlaceInput, Placer, PriceTags};
 
 pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_LINE_POINTS: usize = 256;
@@ -77,10 +80,12 @@ pub enum LabelKind {
 pub enum Geom {
     Point(WorldPoint),
     /// `anchor_m`: distance of the anchor along `points`, in world units times
-    /// 2^z of the tile (so one tile edge is 1.0).
+    /// 2^z of the tile (so one tile edge is 1.0). `z`: zoom of the tile the
+    /// candidate came from (`anchor_m * tile_size(z)` is the world distance).
     Line {
         points: Arc<[WorldPoint]>,
         anchor_m: f32,
+        z: u8,
     },
 }
 
