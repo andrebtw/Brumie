@@ -387,23 +387,24 @@ fn higher_priority_wins() {
 }
 
 #[test]
-fn shown_label_keeps_its_place() {
+fn shown_label_wins_ties_only() {
     let cam = camera();
     let mut a = point(LabelKind::Village, 2, "Aubiere", at(&cam, [540.0, 1000.0]));
     a.rank = 5;
     let mut b = point(LabelKind::Village, 2, "Beaumont", at(&cam, [550.0, 1010.0]));
-    b.rank = 1;
+    b.rank = 5;
     let o = Opts::new();
     let mut p = Placer::new();
     frame(&mut p, &cam, &[core::slice::from_ref(&a)], &o);
     assert!(placed(&p, a.key));
+    // Same priority and rank: the shown label keeps its place.
     frame(&mut p, &cam, &[&[b.clone(), a.clone()]], &o);
     assert!(placed(&p, a.key));
     assert!(!placed(&p, b.key));
-    // A fresh placer prefers B's better rank: the hysteresis did it.
-    let mut fresh = Placer::new();
-    frame(&mut fresh, &cam, &[&[b.clone(), a.clone()]], &o);
-    assert!(placed(&fresh, b.key) && !placed(&fresh, a.key));
+    // A better rank wins over a shown label, as on a fresh placer.
+    b.rank = 1;
+    frame(&mut p, &cam, &[&[b.clone(), a.clone()]], &o);
+    assert!(placed(&p, b.key) && !placed(&p, a.key));
 }
 
 #[test]
@@ -596,6 +597,42 @@ fn unnamed_parkings_wait_for_z17_while_browsing() {
     cam.zoom = 17.0;
     frame(&mut p, &cam, &tiles, &o);
     assert!(placed(&p, unnamed.key), "browsing z17");
+}
+
+#[test]
+fn a_city_takes_its_place_back_from_a_shown_town() {
+    // Clermont-Ferrand under a marker (the UI) while Cournon, overlapping
+    // it, shows; once the marker is gone the city must win, as it does when
+    // both appear together.
+    let cam = camera();
+    let city = LabelCandidate {
+        rank: 1,
+        ..point(
+            LabelKind::City,
+            0,
+            "Clermont-Ferrand",
+            at(&cam, [540.0, 1000.0]),
+        )
+    };
+    let town = LabelCandidate {
+        rank: 5,
+        ..point(LabelKind::Town, 0, "Cournon", at(&cam, [560.0, 1050.0]))
+    };
+    let tiles: [&[LabelCandidate]; 1] = [&[city.clone(), town.clone()]];
+    let mut o = Opts::new();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(placed(&p, city.key) && !placed(&p, town.key), "together");
+    let mut p = Placer::new();
+    o.markers = vec![[300.0, 900.0, 780.0, 1000.0]];
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(
+        !placed(&p, city.key) && placed(&p, town.key),
+        "city covered"
+    );
+    o.markers.clear();
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(placed(&p, city.key), "the city comes back");
 }
 
 #[test]

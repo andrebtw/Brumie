@@ -242,15 +242,19 @@ impl Placer {
             }
             self.gather(input, ratio);
             let tiles = input.tiles;
-            // Of the candidates matching one shown label, the nearest is
-            // tried first, so a candidate that cannot be placed (a repeat
-            // of the same name) never takes the label's opacity away.
+            // Priority, then rank: being shown only breaks ties, so a
+            // label shown while a better one was off screen or covered
+            // gives way once that one is back (the frame a still camera
+            // settles on does not depend on how it got there). Of the
+            // candidates matching one shown label, the nearest is tried
+            // first, so a candidate that cannot be placed (a repeat of the
+            // same name) never takes the label's opacity away.
             self.cands.sort_unstable_by_key(|c| {
                 let l = &tiles[c.tile as usize][c.idx as usize];
                 (
                     l.priority,
-                    !c.shown,
                     l.rank,
+                    !c.shown,
                     l.key,
                     c.prev_dist,
                     c.tile,
