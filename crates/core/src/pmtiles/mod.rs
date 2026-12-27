@@ -10,12 +10,12 @@ use core::fmt;
 use crate::geo::{LonLat, TileId, tile_hilbert_id};
 
 mod gzip;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "write"))]
 mod write;
 
 pub(crate) use gzip::gunzip;
-#[cfg(any(test, feature = "test-util"))]
-pub use write::write_pmtiles;
+#[cfg(any(test, feature = "write"))]
+pub use write::{PmMeta, write_pmtiles, write_pmtiles_with};
 
 /// Largest decompressed tile accepted.
 pub const MAX_TILE_BYTES: usize = 4 * 1024 * 1024;
@@ -322,6 +322,16 @@ impl<'a> PmTiles<'a> {
         })
     }
 
+    /// The metadata (JSON), decompressed; empty when there is none.
+    pub fn metadata(&self) -> Result<Vec<u8>, PmError> {
+        let h = &self.header;
+        if h.metadata_length == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = section(self.bytes, h.metadata_offset, h.metadata_length)?;
+        inflate(raw, h.internal_compression, MAX_DIRECTORY_BYTES).map(|c| c.into_owned())
+    }
+
     pub fn header(&self) -> &Header {
         &self.header
     }
@@ -387,6 +397,58 @@ mod tests {
             (tid(1, 1, 0), b"one-one-zero".to_vec()),
             (tid(14, 8000, 5000), vec![7u8; 3000]),
         ]
+    }
+
+    #[test]
+    fn writer_keeps_header_metadata_and_shares_identical_tiles() {
+        let meta = PmMeta {
+            min_zoom: 2,
+            max_zoom: 14,
+            bounds: (
+                LonLat {
+                    lon: 2.38,
+                    lat: 45.28,
+                },
+                LonLat {
+                    lon: 3.99,
+                    lat: 46.26,
+                },
+            ),
+            center: LonLat {
+                lon: 3.08,
+                lat: 45.77,
+            },
+            center_zoom: 9,
+            metadata: b"{\"name\":\"x\"}".to_vec(),
+        };
+        let mut tiles = sample();
+        tiles.push((tid(14, 8001, 5000), vec![7u8; 3000]));
+        for c in [Compression::None, Compression::Gzip] {
+            let file = write_pmtiles_with(&tiles, c, &meta);
+            let pm = PmTiles::open(&file).unwrap();
+            let h = pm.header();
+            assert_eq!((h.min_zoom, h.max_zoom, h.center_zoom), (2, 14, 9));
+            assert!((h.bounds.0.lon - 2.38).abs() < 1e-6 && (h.bounds.1.lat - 46.26).abs() < 1e-6);
+            assert!((h.center.lat - 45.77).abs() < 1e-6);
+            assert_eq!(pm.metadata().unwrap(), meta.metadata);
+            for (t, body) in &tiles {
+                assert_eq!(pm.tile(*t).unwrap().as_deref(), Some(body.as_slice()));
+            }
+            // The two identical 3000-byte tiles are stored once.
+            let once = write_pmtiles_with(&tiles[..3], c, &meta);
+            assert!(
+                file.len() < once.len() + 64,
+                "{} vs {}",
+                file.len(),
+                once.len()
+            );
+        }
+        let empty = PmMeta {
+            metadata: Vec::new(),
+            ..meta
+        };
+        let file = write_pmtiles_with(&sample(), Compression::Gzip, &empty);
+        assert!(PmTiles::open(&file).unwrap().metadata().unwrap().is_empty());
     }
 
     #[test]

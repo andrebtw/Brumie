@@ -5,6 +5,7 @@ mod planetiler;
 
 use brumie_packer::atlas::{build_atlas, label_chars};
 use brumie_packer::osm::{self, Bounds};
+use brumie_packer::poi_lift::lift_pois;
 use brumie_packer::{ban, search::build_search};
 
 use std::fs::{self, OpenOptions};
@@ -91,6 +92,21 @@ enum Cmd {
     /// tiles, and re-sign it. The input pack must verify with the public key
     /// of --key.
     AddAtlas {
+        #[arg(long)]
+        pack: PathBuf,
+        /// Secret key file (32 raw bytes).
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        key_id: u8,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Lift the best z14 POIs into the z13 and z12 map tiles of a signed
+    /// pack (so they show before z14), rebuild its Atlas and re-sign it. The
+    /// input pack must verify with the public key of --key. Running it on a
+    /// lifted pack adds nothing.
+    LiftPois {
         #[arg(long)]
         pack: PathBuf,
         /// Secret key file (32 raw bytes).
@@ -212,6 +228,12 @@ fn run(cli: Cli) -> Result<(), String> {
             key_id,
             out,
         } => add_atlas(&pack, &key, key_id, &out),
+        Cmd::LiftPois {
+            pack,
+            key,
+            key_id,
+            out,
+        } => lift_pois_cmd(&pack, &key, key_id, &out),
         Cmd::Build {
             pbf,
             bounds,
@@ -446,6 +468,14 @@ fn wrap(
     }
 
     let key = read_secret(&c.key)?;
+    let lifted = lifted_tiles(&pm)?;
+    let (data, pm) = match &lifted {
+        Some(t) => (
+            t.as_slice(),
+            PmTiles::open(t).map_err(|e| format!("lifted tiles are invalid ({e})"))?,
+        ),
+        None => (data.as_slice(), pm),
+    };
     let atlas = atlas_section(&pm)?;
 
     let info = PackInfo {
@@ -460,7 +490,7 @@ fn wrap(
         }
         .to_string(),
     };
-    let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, &data)];
+    let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, data)];
     if let Some(r) = routing {
         sections.push((SectionKind::Routing, r));
     }
@@ -501,6 +531,63 @@ fn atlas_section(pm: &PmTiles) -> Result<Vec<u8>, String> {
         );
     }
     Ok(section)
+}
+
+/// The map tiles with the best z14 POIs lifted into z13 and z12 (see
+/// `poi_lift`), or `None` when there is nothing to lift from. Prints counts.
+fn lifted_tiles(pm: &PmTiles) -> Result<Option<Vec<u8>>, String> {
+    let started = Instant::now();
+    let Some((bytes, stats)) = lift_pois(pm)? else {
+        println!("poi lift: no z14 tiles, skipped");
+        return Ok(None);
+    };
+    println!(
+        "poi lift: {} POIs into {} z13 tiles, {} into {} z12 tiles in {:.1} s",
+        stats.pois[0],
+        stats.tiles[0],
+        stats.pois[1],
+        stats.tiles[1],
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Some(bytes))
+}
+
+/// Lifts POIs in a verified pack's map tiles, rebuilds the Atlas from them
+/// and re-signs, keeping every other section.
+fn lift_pois_cmd(pack: &Path, key: &Path, key_id: u8, out: &Path) -> Result<(), String> {
+    if out.exists() && fs::canonicalize(out).ok() == fs::canonicalize(pack).ok() {
+        return Err("--out must differ from --pack".into());
+    }
+    let key = read_secret(key)?;
+    let bytes = fs::read(pack).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
+    let input = open_verified(&bytes, &key, key_id)?;
+    let tiles = input
+        .section(SectionKind::MapTiles)
+        .ok_or("input pack has no map section")?;
+    let pm = PmTiles::open(tiles).map_err(|e| format!("map section is invalid ({e})"))?;
+    let Some(lifted) = lifted_tiles(&pm)? else {
+        return Err("nothing to lift: the map section has no z14 tiles".into());
+    };
+    let pm = PmTiles::open(&lifted).map_err(|e| format!("lifted tiles are invalid ({e})"))?;
+    let atlas = atlas_section(&pm)?;
+
+    let m = input.manifest();
+    let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, &lifted)];
+    sections.extend(
+        m.sections
+            .iter()
+            .filter(|s| !matches!(s.kind, SectionKind::MapTiles | SectionKind::Atlas))
+            .filter_map(|s| input.section(s.kind).map(|d| (s.kind, d))),
+    );
+    sections.push((SectionKind::Atlas, &atlas));
+    let info = PackInfo {
+        pack_id: m.pack_id.clone(),
+        build_date: today_yyyymmdd()?,
+        osm_date: m.osm_date,
+        ban_date: m.ban_date,
+        attribution: m.attribution.clone(),
+    };
+    sign_and_check(&info, &sections, key_id, &key, out)
 }
 
 /// Writes the signed pack to `out`, re-reads it and verifies it with the

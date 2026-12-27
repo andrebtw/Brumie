@@ -412,7 +412,8 @@ fn place(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
     }
 }
 
-fn poi_class(class: &str, subclass: &str) -> PoiClass {
+/// The label class of an OpenMapTiles POI (`class`, `subclass` tags).
+pub fn poi_class(class: &str, subclass: &str) -> PoiClass {
     match (class, subclass) {
         ("pharmacy", _) => PoiClass::Pharmacy,
         ("grocery", "supermarket") | ("shop", "convenience") => PoiClass::Grocery,

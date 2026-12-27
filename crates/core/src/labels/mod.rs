@@ -13,7 +13,7 @@ mod extract;
 mod grid;
 mod layout;
 mod place;
-pub use extract::extract;
+pub use extract::{extract, poi_class};
 pub use layout::{Shaped, Sprite, layout_line, layout_point, shape};
 pub use place::{Keepout, PlaceInput, Placer, PriceTags};
 

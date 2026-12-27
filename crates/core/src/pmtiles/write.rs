@@ -1,10 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! PMTiles writer, only for tests and the fuzz harness. Not part of the shipped core.
+//! PMTiles writer for the packer (feature `write`), tests and the fuzz
+//! harness. Not part of the shipped core.
 
 use alloc::vec::Vec;
 
+use alloc::collections::BTreeMap;
+
 use super::{Compression, Entry, HEADER_LEN};
-use crate::geo::{TileId, tile_hilbert_id};
+use crate::geo::{LonLat, TileId, tile_hilbert_id};
+
+/// Header fields and metadata a real archive carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmMeta {
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+    /// (min corner, max corner) as (lon, lat).
+    pub bounds: (LonLat, LonLat),
+    pub center: LonLat,
+    pub center_zoom: u8,
+    /// Metadata JSON, stored with the internal compression.
+    pub metadata: Vec<u8>,
+}
+
+impl PmMeta {
+    /// The fixed values of [`write_pmtiles`].
+    fn test_default() -> PmMeta {
+        PmMeta {
+            min_zoom: 0,
+            max_zoom: 14,
+            bounds: (
+                LonLat {
+                    lon: -1.0,
+                    lat: 40.0,
+                },
+                LonLat {
+                    lon: 10.0,
+                    lat: 50.0,
+                },
+            ),
+            center: LonLat { lon: 0.0, lat: 0.0 },
+            center_zoom: 0,
+            metadata: Vec::new(),
+        }
+    }
+}
+
+fn e7(v: f64) -> i32 {
+    libm::round(v * 1e7) as i32
+}
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -81,10 +124,34 @@ pub(crate) fn assemble(
     compression: Compression,
     tile_type: u8,
 ) -> Vec<u8> {
+    assemble_with(
+        root,
+        leaves,
+        tile_data,
+        compression,
+        tile_type,
+        &PmMeta::test_default(),
+    )
+}
+
+fn assemble_with(
+    root: &[u8],
+    leaves: &[u8],
+    tile_data: &[u8],
+    compression: Compression,
+    tile_type: u8,
+    meta: &PmMeta,
+) -> Vec<u8> {
     let root = compress(root, compression);
     let leaves = compress(leaves, compression);
+    let metadata = if meta.metadata.is_empty() {
+        Vec::new()
+    } else {
+        compress(&meta.metadata, compression)
+    };
     let root_off = HEADER_LEN as u64;
-    let leaf_off = root_off + root.len() as u64;
+    let meta_off = root_off + root.len() as u64;
+    let leaf_off = meta_off + metadata.len() as u64;
     let data_off = leaf_off + leaves.len() as u64;
     let c = match compression {
         Compression::Gzip => 2u8,
@@ -96,8 +163,8 @@ pub(crate) fn assemble(
     for v in [
         root_off,
         root.len() as u64,
-        data_off + tile_data.len() as u64,
-        0,
+        meta_off,
+        metadata.len() as u64,
         leaf_off,
         leaves.len() as u64,
         data_off,
@@ -108,15 +175,17 @@ pub(crate) fn assemble(
     ] {
         h.extend_from_slice(&v.to_le_bytes());
     }
-    h.extend_from_slice(&[1, c, c, tile_type, 0, 14]);
-    for v in [-10_000_000i32, 400_000_000, 100_000_000, 500_000_000] {
-        h.extend_from_slice(&v.to_le_bytes());
+    h.extend_from_slice(&[1, c, c, tile_type, meta.min_zoom, meta.max_zoom]);
+    let (lo, hi) = meta.bounds;
+    for v in [lo.lon, lo.lat, hi.lon, hi.lat] {
+        h.extend_from_slice(&e7(v).to_le_bytes());
     }
-    h.push(0);
-    h.extend_from_slice(&0i32.to_le_bytes());
-    h.extend_from_slice(&0i32.to_le_bytes());
+    h.push(meta.center_zoom);
+    h.extend_from_slice(&e7(meta.center.lon).to_le_bytes());
+    h.extend_from_slice(&e7(meta.center.lat).to_le_bytes());
     debug_assert_eq!(h.len(), HEADER_LEN);
     h.extend_from_slice(&root);
+    h.extend_from_slice(&metadata);
     h.extend_from_slice(&leaves);
     h.extend_from_slice(tile_data);
     h
@@ -142,4 +211,48 @@ pub fn write_pmtiles(tiles: &[(TileId, Vec<u8>)], compression: Compression) -> V
         data.extend_from_slice(&packed);
     }
     assemble(&encode_directory(&entries), &[], &data, compression, 1)
+}
+
+/// Writes a PMTiles v3 archive of vector tiles with a root directory only
+/// and the header fields and metadata of `meta`. Identical tiles are stored
+/// once (their entries share the offset).
+pub fn write_pmtiles_with(
+    tiles: &[(TileId, Vec<u8>)],
+    compression: Compression,
+    meta: &PmMeta,
+) -> Vec<u8> {
+    let mut sorted: Vec<(u64, &Vec<u8>)> = tiles
+        .iter()
+        .map(|(t, b)| (tile_hilbert_id(*t), b))
+        .collect();
+    sorted.sort_by_key(|(id, _)| *id);
+    let mut data = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: BTreeMap<Vec<u8>, (u64, u32)> = BTreeMap::new();
+    for (id, body) in sorted {
+        let packed = compress(body, compression);
+        let (offset, length) = match seen.get(&packed) {
+            Some(&at) => at,
+            None => {
+                let at = (data.len() as u64, packed.len() as u32);
+                data.extend_from_slice(&packed);
+                seen.insert(packed, at);
+                at
+            }
+        };
+        entries.push(Entry {
+            tile_id: id,
+            offset,
+            length,
+            run_length: 1,
+        });
+    }
+    assemble_with(
+        &encode_directory(&entries),
+        &[],
+        &data,
+        compression,
+        1,
+        meta,
+    )
 }

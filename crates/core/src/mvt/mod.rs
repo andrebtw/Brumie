@@ -13,9 +13,9 @@ use core::fmt;
 mod pbf;
 use pbf::{Reader, WIRE_FIXED32, WIRE_FIXED64, WIRE_LEN, WIRE_VARINT, zigzag32, zigzag64};
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "write"))]
 mod encode;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "write"))]
 pub use encode::{encode, encode_geometry};
 
 pub const MAX_LAYERS: usize = 64;

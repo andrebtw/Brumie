@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Tile encoder, only for tests and the fuzz harness. Not part of the shipped core.
+//! Tile encoder for the packer (feature `write`), tests and the fuzz
+//! harness. Not part of the shipped core.
 
 use alloc::vec::Vec;
 

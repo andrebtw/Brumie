@@ -5,5 +5,6 @@
 pub mod atlas;
 pub mod ban;
 pub mod osm;
+pub mod poi_lift;
 mod sdf;
 pub mod search;
