@@ -85,11 +85,11 @@ over the last 120 frames.
 ## Stutter input for 7.3 (tiles)
 
 Plan 4.3a Task 1 (7d20338) moved tile preparation to a worker thread with an
-upload time budget; Task 2 fixed the gaps below. **S23 re-measurement:
-pending (phone, batched with the Plan 4.3a owner check).** Target: p95 under
-8.3 ms for (a) the first 5 s after opening Puy-de-Dôme, (b) pan and fling over
-Clermont, (c) double taps across whole zooms; (d) day/night switch to be
-looked at. Numbers from Plan 4.2 for comparison:
+upload time budget; Task 2 fixed the gaps below. Target: p95 under 8.3 ms for
+(a) the first 5 s after opening Puy-de-Dôme, (b) pan and fling over Clermont,
+(c) double taps across whole zooms; (d) day/night switch to be looked at.
+Re-measured on the S23 on 2026-12-27 (head bdee7a9); results in "Plan 4.3a"
+below. Numbers from Plan 4.2 for comparison:
 
 - p95 16.7 ms during pan + fling on Clermont while new tiles load
   (`MAX_NEW_TILES_PER_FRAME = 2`): more than 5 % of frames take two vsyncs.
@@ -376,13 +376,55 @@ a few metres) when it rejoins the route from off-route and on a reroute; the
 spec says "blending into each new fix instead of jumping". Found by the final
 whole-branch review, which also left some minors marked "can wait".
 
-Phone (build from Task 8):
-- Rotate with two fingers; tilt up to 60°. Pending owner check.
-- Pinch without accidental rotation. Pending owner check.
-- Pan and fling while tilted. Pending owner check.
-- 120 Hz. Pending owner check.
-- Stutter measurement from Task 2 (a)–(d) and p95 of panning tilted from
-  Task 8. Pending owner check.
+Phone, measured by Claude over wireless adb on 2026-12-27 (debug build of
+bdee7a9, Puy-de-Dôme pack, night mode unless noted). Not yet tried by hand by
+the owner.
+
+How: one-finger gestures with `input swipe` / `input tap`; two-finger gestures
+through a virtual touchscreen made with the system `uinput` tool (JSON
+register + inject, 8 ms steps; writing to `/dev/input/event8` is blocked by
+SELinux). Frame times from SurfaceFlinger present timestamps of the map's
+SurfaceView layer (`dumpsys SurfaceFlinger --latency`, sampled every 0.2 s on
+the device, since it keeps only 64 frames). "Late" = interval over 1.5 vsync.
+The overlay's p95 is not used for motion: with the worker, frames drawn when
+a tile arrives after the camera stopped (no motion on screen) count as long
+intervals up to the 100 ms reset.
+
+- Rotate with two fingers: works, the map turns with the fingers (60°
+  clockwise finger twist turned the map about 60° clockwise). 79 intervals,
+  1 late (the first frame).
+- Tilt: two fingers up tilts (up = more), stops at 60°; two fingers down
+  flattens. 84 intervals, 1 late (first frame). At the 60° stop the camera
+  no longer changes, so frames are skipped (not jank).
+- Pinch with a ±6° twist (under the 8° gate): zooms, no rotation (bearing
+  unchanged by eye, out and back in). 81 and 79 intervals, 1 late each (first
+  frame).
+- Pan and fling at 60° tilt, rotated 60°: 3 pans, 531 intervals, 10 late
+  (1.9 %, max 41.7 ms), p95 8.3 ms. 3 flings, 591 intervals, 2 late, p95
+  8.3 ms. No holes seen afterwards; far tiles show the lower LOD.
+- 120 Hz: SurfaceFlinger period 8.33 ms; overlay 108–120 fps while moving.
+- (b) Pan and fling over Clermont, flat: slow pans 266 + 383 intervals, 4 + 9
+  late (1.5 % and 2.3 %, max 25 ms), p95 8.3 ms. Flings 414 intervals, 2
+  late, p95 8.3 ms. Plan 4.2 was p95 16.7 ms.
+- (c) Double taps (0.35 s ease): 5 measured. p95 8.3 ms in 3, 16.7 ms in 2.
+  Each has the first frame late (loop waking from idle) and 1–4 late frames
+  at 270–360 ms, the end of the ease, when the new zoom's tiles arrive (one
+  92 ms gap after the ease ended). Worth a look by hand: a hitch at the end of
+  the zoom, if visible.
+- (a) First seconds after opening: SurfaceFlinger has no history for the new
+  layer, so overlay only, 3 launches: 40–48 fps, p95 50.1–58.4 ms, cpu
+  2.8–4.2 ms (Plan 4.2: 46 fps, p95 58.4 ms, cpu 21.6 ms). The render thread
+  is no longer busy (cpu p95 down about 5×); the long intervals are waits for
+  the worker while nothing moves. Screen recording: the map appears about
+  1.4 s after the tap (splash included) and fills tile by tile within about
+  0.17 s. Target "p95 under 8.3 ms" is not met by the overlay figure, which
+  no longer measures stutter here.
+- (d) Day/night (`cmd uimode night no/yes`, restored to night): the whole
+  map switches in the same frames, no tile-by-tile patchwork. The change is
+  a crossfade over about 0.1 s of the whole window, status bar included
+  (system or activity recreation, not the renderer).
+- Pack edge: the straight empty edges south and east are the pack's
+  rectangle (`BOUNDS` 2.38,45.28,3.99,46.26), not missing tiles.
 
 Tuning asks (zoom curve, widths, constants) go here once the owner has
 tried it; they are follow-up commits, not a re-plan.
