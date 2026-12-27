@@ -512,5 +512,17 @@ Rulings made during execution (owner can revert any):
 - Empty-text keys (unnamed fuel/parking) are exempt from the repeat rule.
 - Line labels' off-screen check lives in the Placer, not `layout_line`.
 
-Owner check (viewer drive with driving detail and `p` prices, phone by
-hand): pending.
+Owner check, viewer drive (2026-12-27), three asks, all fixed on the branch:
+- Parking icons flashed at some zooms. Cause: unnamed parkings shared one
+  label key, so a blocked parking took over a shown one's fade every frame
+  (stuck at 5 % opacity, fades never ended, frame loop never idled: also a
+  battery bug). POI keys now include the feature id (f576528). A probe on
+  the Puy-de-Dôme pack now settles at every zoom 13-18.
+- The puck slowed down and sped up as if the GPS were poor. Cause (from
+  Plan 4.3a): on the route the puck chased each 1 Hz fix within 0.25 s and
+  never moved backward, so 5 m of position noise gave stop-and-go (12.7 %
+  of frames under half speed). It now moves at the fix speed and corrects
+  the position over 2 s (74583b4): 0 % under half speed.
+- Follow mode was too far: 0.5 zoom closer at every speed (owner's choice).
+
+Phone by hand: pending.
