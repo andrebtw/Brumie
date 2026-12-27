@@ -19,18 +19,18 @@ pub const FOLLOW_ENTER_TAU_S: f64 = 0.4;
 
 /// Zoom curve points: (speed km/h, zoom), linear in between.
 const ZOOM_CURVE: [(f64, f64); 5] = [
-    (20.0, 17.0),
-    (50.0, 16.3),
-    (80.0, 15.6),
-    (110.0, 15.0),
-    (130.0, 14.6),
+    (20.0, 17.5),
+    (50.0, 16.8),
+    (80.0, 16.1),
+    (110.0, 15.5),
+    (130.0, 15.1),
 ];
 /// Within this distance of a maneuver the zoom grows.
 const MANEUVER_ZOOM_RANGE_M: f64 = 300.0;
 /// Most zoom added right at the maneuver.
 const MANEUVER_ZOOM_BOOST: f64 = 0.6;
-const MIN_FOLLOW_ZOOM: f64 = 14.5;
-const MAX_FOLLOW_ZOOM: f64 = 17.5;
+const MIN_FOLLOW_ZOOM: f64 = 15.0;
+const MAX_FOLLOW_ZOOM: f64 = 18.0;
 
 /// What the follow camera needs each frame.
 #[derive(Clone, Copy, PartialEq)]
@@ -280,10 +280,10 @@ mod tests {
     #[test]
     fn follow_zoom_curve() {
         let kmh = |k: f32| k / 3.6;
-        assert!((follow_zoom(0.0, f64::INFINITY) - 17.0).abs() < 1e-9);
-        assert!((follow_zoom(kmh(80.0), f64::INFINITY) - 15.6).abs() < 1e-6);
-        assert!((follow_zoom(kmh(200.0), f64::INFINITY) - 14.6).abs() < 1e-9);
-        assert!((follow_zoom(f32::NAN, f64::INFINITY) - 17.0).abs() < 1e-9);
+        assert!((follow_zoom(0.0, f64::INFINITY) - 17.5).abs() < 1e-9);
+        assert!((follow_zoom(kmh(80.0), f64::INFINITY) - 16.1).abs() < 1e-6);
+        assert!((follow_zoom(kmh(200.0), f64::INFINITY) - 15.1).abs() < 1e-9);
+        assert!((follow_zoom(f32::NAN, f64::INFINITY) - 17.5).abs() < 1e-9);
         let mut prev = f64::INFINITY;
         for k in 0..=240 {
             let z = follow_zoom(kmh(k as f32), f64::INFINITY);
@@ -292,7 +292,7 @@ mod tests {
             assert!(follow_zoom(kmh(k as f32), 50.0) >= z);
             for d in [0.0, 100.0, 299.0, 1000.0, f64::NAN, -5.0] {
                 let b = follow_zoom(kmh(k as f32), d);
-                assert!((14.5..=17.5).contains(&b), "zoom {b} out of bounds");
+                assert!((15.0..=18.0).contains(&b), "zoom {b} out of bounds");
             }
         }
         assert!(follow_zoom(kmh(50.0), 0.0) > follow_zoom(kmh(50.0), 299.0));
