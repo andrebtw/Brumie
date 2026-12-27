@@ -6,7 +6,7 @@
 
 use crate::geo::WorldPoint;
 use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::fmt;
 
 mod extract;
@@ -77,7 +77,7 @@ pub enum Geom {
     /// `anchor_m`: distance of the anchor along `points`, in world units times
     /// 2^z of the tile (so one tile edge is 1.0).
     Line {
-        points: Vec<WorldPoint>,
+        points: Arc<[WorldPoint]>,
         anchor_m: f32,
     },
 }

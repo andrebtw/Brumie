@@ -8,6 +8,7 @@ use super::{
 use crate::geo::{TileId, WorldPoint, tile_origin, tile_size};
 use crate::mvt::{Feature, Geometry, Layer, Tile, Value, decode_geometry};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Raw candidates are trimmed down to the cap whenever this many pile up, so
@@ -216,13 +217,11 @@ fn lines_of(f: &Feature) -> Vec<Vec<[i32; 2]>> {
 }
 
 fn point_labels(
-    layer: &Layer,
     ctx: &Ctx,
     f: &Feature,
     sink: &mut Sink,
     mut make: impl FnMut(Geom) -> LabelCandidate,
 ) {
-    let _ = layer;
     for p in points_of(f) {
         if ctx.inside(f64::from(p[0]), f64::from(p[1])) {
             sink.push(make(Geom::Point(ctx.world(p))));
@@ -252,11 +251,11 @@ fn transportation_name(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
         let rank = rank_tag(layer, f, 99);
         for line in lines_of(f) {
             for piece in pieces(&line) {
-                let pts: Vec<WorldPoint> = piece.iter().map(|&p| ctx.world(p)).collect();
+                let pts: Arc<[WorldPoint]> = piece.iter().map(|&p| ctx.world(p)).collect();
                 if let Some(text) = &name {
                     for (d, _) in anchors(piece, ctx, false) {
                         let geom = Geom::Line {
-                            points: pts.clone(),
+                            points: Arc::clone(&pts),
                             anchor_m: (d * ctx.unit) as f32,
                         };
                         sink.push(candidate(
@@ -272,7 +271,7 @@ fn transportation_name(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
                 if let Some(text) = &road_ref {
                     for (d, _) in anchors(piece, ctx, true) {
                         let geom = Geom::Line {
-                            points: pts.clone(),
+                            points: Arc::clone(&pts),
                             anchor_m: (d * ctx.unit) as f32,
                         };
                         sink.push(candidate(
@@ -369,7 +368,7 @@ fn place(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
             continue;
         };
         let rank = rank_tag(layer, f, 99);
-        point_labels(layer, ctx, f, sink, |g| {
+        point_labels(ctx, f, sink, |g| {
             candidate(kind, prio, text.clone(), g, rank, None)
         });
     }
@@ -404,7 +403,7 @@ fn poi(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
             PRIO_POI
         };
         let rank = rank_tag(layer, f, 99);
-        point_labels(layer, ctx, f, sink, |g| {
+        point_labels(ctx, f, sink, |g| {
             candidate(LabelKind::Poi(class), prio, text.clone(), g, rank, f.id)
         });
     }
@@ -415,7 +414,7 @@ fn housenumber(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
         let Some(text) = clean_nonempty(str_tag(layer, f, "housenumber")) else {
             continue;
         };
-        point_labels(layer, ctx, f, sink, |g| {
+        point_labels(ctx, f, sink, |g| {
             candidate(
                 LabelKind::HouseNumber,
                 PRIO_HOUSE_NUMBER,
@@ -566,6 +565,82 @@ mod tests {
             .collect();
         assert_eq!(short.len(), 1);
         assert!((short[0] - 150.0 / 4096.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn road_ref_anchors_are_shifted() {
+        let mut tags = named("motorway", "A71");
+        tags.push(("ref", s("A71")));
+        let l = layer(
+            "transportation_name",
+            vec![line(tags, vec![[0, 10], [4096, 10]])],
+        );
+        let out = run(vec![l]);
+        let refs: Vec<f32> = out
+            .iter()
+            .filter(|c| c.kind == LabelKind::RoadRef)
+            .map(anchor_of)
+            .collect();
+        assert_eq!(refs.len(), 7);
+        for (i, a) in refs.iter().enumerate() {
+            let want = 512.0 * (i + 1) as f32 / 4096.0;
+            assert!((a - want).abs() < 1e-6, "{a} vs {want}");
+        }
+    }
+
+    #[test]
+    fn anchors_outside_the_tile_are_dropped() {
+        // A line running from the tile's buffer to its middle: the part
+        // outside [0, extent) belongs to the neighbour.
+        let l = layer(
+            "transportation_name",
+            vec![line(named("minor", "Rue"), vec![[-4096, 10], [2048, 10]])],
+        );
+        let out = run(vec![l]);
+        assert!(!out.is_empty());
+        for c in &out {
+            if let Geom::Line { points, anchor_m } = &c.geom {
+                // The anchor is in the second half of the walk (x >= 0).
+                assert!(*anchor_m >= 1.0 - 1e-6, "{anchor_m}");
+                assert!(points.len() == 2);
+            }
+        }
+        // A line wholly outside gives nothing; so does an outside point.
+        let l = layer(
+            "transportation_name",
+            vec![line(named("minor", "Rue"), vec![[-300, 10], [-10, 10]])],
+        );
+        assert!(run(vec![l]).is_empty());
+        let l = layer(
+            "place",
+            vec![
+                point(named("city", "Out"), [-5, 10]),
+                point(named("city", "Out"), [4096, 10]),
+                point(named("city", "In"), [4095, 10]),
+            ],
+        );
+        let out = run(vec![l]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "In");
+    }
+
+    #[test]
+    fn line_geometry_is_shared_between_anchors() {
+        let mut tags = named("primary", "Avenue X");
+        tags.push(("ref", s("N9")));
+        let l = layer(
+            "transportation_name",
+            vec![line(tags, vec![[0, 2000], [4096, 2000]])],
+        );
+        let out = run(vec![l]);
+        let ptrs: Vec<*const WorldPoint> = out
+            .iter()
+            .map(|c| match &c.geom {
+                Geom::Line { points, .. } => points.as_ptr(),
+                Geom::Point(_) => panic!(),
+            })
+            .collect();
+        assert!(out.len() > 2 && ptrs.iter().all(|p| *p == ptrs[0]));
     }
 
     #[test]
@@ -773,5 +848,37 @@ mod tests {
         let l = layer("place", vec![point(named("city", "P"), [100, 100])]);
         let out = run(vec![l]);
         assert!(alloc::format!("{:?}", out[0]).contains("<hidden>"));
+    }
+
+    /// Writes the committed fuzz seed. Run with `BRUMIE_WRITE_FUZZ_SEEDS=1` and
+    /// `--ignored`.
+    #[test]
+    #[ignore]
+    fn write_label_fuzz_seed() {
+        extern crate std;
+        if std::env::var_os("BRUMIE_WRITE_FUZZ_SEEDS").is_none() {
+            return;
+        }
+        let mut road = named("primary", "Avenue de la Gare");
+        road.push(("ref", s("N9")));
+        let tile = Tile {
+            layers: vec![
+                layer(
+                    "place",
+                    vec![point(named("city", "Clermont"), [2000, 2000])],
+                ),
+                layer("poi", vec![poi_feat("pharmacy", "pharmacy", "Pharmacie")]),
+                layer(
+                    "transportation_name",
+                    vec![line(road, vec![[0, 1000], [2000, 1200], [4096, 1000]])],
+                ),
+                layer(
+                    "housenumber",
+                    vec![point(vec![("housenumber", s("12"))], [50, 50])],
+                ),
+            ],
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/mvt");
+        std::fs::write(dir.join("labels.mvt"), encode(&tile)).unwrap();
     }
 }
