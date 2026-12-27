@@ -5,6 +5,7 @@
 //! compilation come in a later plan. Navigation blue, hazard orange and
 //! closure red are reserved and never used by base-map rules.
 
+use crate::atlas::FontWeight;
 use crate::mvt::{Feature, Layer, Value};
 use alloc::vec::Vec;
 
@@ -15,6 +16,7 @@ pub struct Rgba(pub [u8; 4]);
 pub struct Style {
     pub background: Rgba,
     pub rules: Vec<Rule>,
+    pub labels: LabelPalette,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +81,131 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
 pub const NAV_BLUE: Rgba = rgb(0x2F, 0x6B, 0xFF);
 pub const HAZARD_ORANGE: Rgba = rgb(0xFF, 0x7A, 0x2F);
 pub const CLOSURE_RED: Rgba = rgb(0xE5, 0x33, 0x2A);
+
+/// Reserved: police reports (never used by base-map or label colors).
+pub const POLICE_BLUE: Rgba = rgb(0x33, 0x46, 0xC9);
+
+/// Text style of one label role. Size is logical px at depth 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextPaint {
+    pub color: Rgba,
+    pub halo: Rgba,
+    pub size_px: f32,
+    pub weight: FontWeight,
+    pub uppercase: bool,
+    pub letter_spacing_em: f32,
+}
+
+/// Label colors and sizes (docs/design/README.md, "Labels").
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabelPalette {
+    pub street: TextPaint,
+    pub city: TextPaint,
+    pub town: TextPaint,
+    pub village: TextPaint,
+    pub neighbourhood: TextPaint,
+    pub poi: TextPaint,
+    pub house_number: TextPaint,
+    /// Disc colors in `PoiClass` order: Pharmacy, Grocery, Bakery,
+    /// Restaurant, Fuel, Parking, Other.
+    pub icon_fill: [Rgba; 7],
+    pub icon_symbol: Rgba,
+    pub price_fill: Rgba,
+    pub price_border: Rgba,
+    pub price_text: TextPaint,
+}
+
+const fn text(color: Rgba, halo: Rgba, size_px: f32, weight: FontWeight) -> TextPaint {
+    TextPaint {
+        color,
+        halo,
+        size_px,
+        weight,
+        uppercase: false,
+        letter_spacing_em: 0.0,
+    }
+}
+
+const ICON_FILL: [Rgba; 7] = [
+    rgb(0x2E, 0x8B, 0x57),
+    rgb(0x7A, 0x6A, 0x9E),
+    rgb(0x9A, 0x7B, 0x4F),
+    rgb(0x9A, 0x7B, 0x4F),
+    rgb(0x5B, 0x64, 0x72),
+    rgb(0x3D, 0x63, 0xC9),
+    rgb(0x7D, 0x85, 0x90),
+];
+
+impl LabelPalette {
+    pub fn day() -> LabelPalette {
+        use FontWeight::{Bold, SemiBold};
+        let halo = rgb(0xF2, 0xF0, 0xEB);
+        let city = rgb(0x2B, 0x2F, 0x36);
+        LabelPalette {
+            street: text(rgb(0x3A, 0x3F, 0x47), halo, 12.5, SemiBold),
+            city: text(city, halo, 16.0, Bold),
+            town: text(city, halo, 14.0, Bold),
+            village: text(city, halo, 12.5, SemiBold),
+            neighbourhood: TextPaint {
+                uppercase: true,
+                letter_spacing_em: 0.14,
+                ..text(rgb(0x5A, 0x56, 0x6E), halo, 12.0, Bold)
+            },
+            poi: text(rgb(0x6B, 0x71, 0x7C), halo, 11.5, SemiBold),
+            house_number: text(rgb(0x8A, 0x91, 0x9C), halo, 10.0, SemiBold),
+            icon_fill: ICON_FILL,
+            icon_symbol: rgb(0xFF, 0xFF, 0xFF),
+            price_fill: rgb(0xFF, 0xFF, 0xFF),
+            price_border: rgb(0xC9, 0xCD, 0xD3),
+            price_text: text(rgb(0x22, 0x26, 0x2C), rgb(0xFF, 0xFF, 0xFF), 11.0, Bold),
+        }
+    }
+
+    pub fn night() -> LabelPalette {
+        use FontWeight::{Bold, SemiBold};
+        let halo = rgb(0x11, 0x14, 0x18);
+        let city = rgb(0xE8, 0xEA, 0xEE);
+        LabelPalette {
+            street: text(rgb(0xD7, 0xDB, 0xE2), halo, 12.5, SemiBold),
+            city: text(city, halo, 16.0, Bold),
+            town: text(city, halo, 14.0, Bold),
+            village: text(city, halo, 12.5, SemiBold),
+            neighbourhood: TextPaint {
+                uppercase: true,
+                letter_spacing_em: 0.14,
+                ..text(rgb(0xA3, 0x9D, 0xC0), halo, 12.0, Bold)
+            },
+            poi: text(rgb(0xA9, 0xB0, 0xBB), halo, 11.5, SemiBold),
+            house_number: text(rgb(0x8A, 0x91, 0x9C), halo, 10.0, SemiBold),
+            icon_fill: ICON_FILL,
+            icon_symbol: rgb(0xFF, 0xFF, 0xFF),
+            price_fill: rgb(0x2A, 0x2F, 0x37),
+            price_border: rgb(0x3A, 0x40, 0x4A),
+            price_text: text(rgb(0xE8, 0xEA, 0xEE), rgb(0x2A, 0x2F, 0x37), 11.0, Bold),
+        }
+    }
+
+    /// Every color, for the reserved-color checks.
+    pub fn colors(&self) -> Vec<Rgba> {
+        let mut v = Vec::new();
+        for t in [
+            &self.street,
+            &self.city,
+            &self.town,
+            &self.village,
+            &self.neighbourhood,
+            &self.poi,
+            &self.house_number,
+            &self.price_text,
+        ] {
+            v.push(t.color);
+            v.push(t.halo);
+        }
+        v.extend_from_slice(&self.icon_fill);
+        v.extend([self.icon_symbol, self.price_fill, self.price_border]);
+        v
+    }
+}
 
 /// Colors of the navigation overlay that depend on day or night.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,6 +441,11 @@ fn build(p: &Palette) -> Style {
     Style {
         background: p.background,
         rules,
+        labels: if p.background == NIGHT.background {
+            LabelPalette::night()
+        } else {
+            LabelPalette::day()
+        },
     }
 }
 
@@ -541,9 +673,81 @@ mod tests {
                     Paint::Fill(c) | Paint::Line { color: c, .. } => all.push(c),
                 }
             }
+            all.extend(s.labels.colors());
             for c in all {
-                assert!(c != NAV_BLUE && c != HAZARD_ORANGE && c != CLOSURE_RED);
+                assert!(
+                    c != NAV_BLUE && c != HAZARD_ORANGE && c != CLOSURE_RED && c != POLICE_BLUE
+                );
             }
         }
+    }
+
+    #[test]
+    fn label_palette_exact() {
+        use FontWeight::{Bold, SemiBold};
+        let c = |r, g, b| rgb(r, g, b);
+        let d = Style::day().labels;
+        let n = Style::night().labels;
+        let tp = |p: &TextPaint| (p.color, p.halo, p.size_px, p.weight, p.uppercase);
+        let (dh, nh) = (c(0xF2, 0xF0, 0xEB), c(0x11, 0x14, 0x18));
+        assert_eq!(
+            tp(&d.street),
+            (c(0x3A, 0x3F, 0x47), dh, 12.5, SemiBold, false)
+        );
+        assert_eq!(
+            tp(&n.street),
+            (c(0xD7, 0xDB, 0xE2), nh, 12.5, SemiBold, false)
+        );
+        assert_eq!(
+            tp(&d.neighbourhood),
+            (c(0x5A, 0x56, 0x6E), dh, 12.0, Bold, true)
+        );
+        assert_eq!(
+            tp(&n.neighbourhood),
+            (c(0xA3, 0x9D, 0xC0), nh, 12.0, Bold, true)
+        );
+        assert_eq!(d.neighbourhood.letter_spacing_em, 0.14);
+        assert_eq!(d.street.letter_spacing_em, 0.0);
+        assert_eq!(tp(&d.city), (c(0x2B, 0x2F, 0x36), dh, 16.0, Bold, false));
+        assert_eq!(tp(&d.town), (c(0x2B, 0x2F, 0x36), dh, 14.0, Bold, false));
+        assert_eq!(
+            tp(&d.village),
+            (c(0x2B, 0x2F, 0x36), dh, 12.5, SemiBold, false)
+        );
+        assert_eq!(tp(&n.city), (c(0xE8, 0xEA, 0xEE), nh, 16.0, Bold, false));
+        assert_eq!(tp(&n.town), (c(0xE8, 0xEA, 0xEE), nh, 14.0, Bold, false));
+        assert_eq!(
+            tp(&n.village),
+            (c(0xE8, 0xEA, 0xEE), nh, 12.5, SemiBold, false)
+        );
+        assert_eq!(tp(&d.poi), (c(0x6B, 0x71, 0x7C), dh, 11.5, SemiBold, false));
+        assert_eq!(tp(&n.poi), (c(0xA9, 0xB0, 0xBB), nh, 11.5, SemiBold, false));
+        assert_eq!(
+            tp(&d.house_number),
+            (c(0x8A, 0x91, 0x9C), dh, 10.0, SemiBold, false)
+        );
+        assert_eq!(
+            tp(&n.house_number),
+            (c(0x8A, 0x91, 0x9C), nh, 10.0, SemiBold, false)
+        );
+        let fills = [
+            c(0x2E, 0x8B, 0x57),
+            c(0x7A, 0x6A, 0x9E),
+            c(0x9A, 0x7B, 0x4F),
+            c(0x9A, 0x7B, 0x4F),
+            c(0x5B, 0x64, 0x72),
+            c(0x3D, 0x63, 0xC9),
+            c(0x7D, 0x85, 0x90),
+        ];
+        assert_eq!(d.icon_fill, fills);
+        assert_eq!(n.icon_fill, fills);
+        assert_eq!(d.icon_symbol, c(255, 255, 255));
+        assert_eq!(d.price_fill, c(0xFF, 0xFF, 0xFF));
+        assert_eq!(d.price_border, c(0xC9, 0xCD, 0xD3));
+        assert_eq!(d.price_text.color, c(0x22, 0x26, 0x2C));
+        assert_eq!(n.price_fill, c(0x2A, 0x2F, 0x37));
+        assert_eq!(n.price_border, c(0x3A, 0x40, 0x4A));
+        assert_eq!(n.price_text.color, c(0xE8, 0xEA, 0xEE));
+        assert_eq!((d.price_text.size_px, d.price_text.weight), (11.0, Bold));
     }
 }

@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod atlas;
 pub mod geo;
 pub mod keys;
+pub mod labels;
 pub mod mvt;
 pub mod nav;
 pub mod pack;

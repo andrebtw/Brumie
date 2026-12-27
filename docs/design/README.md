@@ -79,3 +79,26 @@ outside). Casing is the fill plus 1 px below zoom 13 and plus 2 px from zoom 13.
 | Minor, service, track, path (from zoom 12) | 1 | 2 | 3.5 | 8 |
 
 Draw order: casings 20 to 25 (minor to motorway), fills 30 to 35.
+
+## Labels
+
+Colors and sizes are in `crates/core/src/style.rs` (`LabelPalette`). Sizes are
+logical px at depth 1, scaled by `clamp(1 / depth, 0.7, 1.15)`. Text has a halo
+in the map background color. Reserved colors (navigation blue, hazard orange,
+closure red, police blue) are never used for labels.
+
+| Role | Day text / halo | Night text / halo | Size, weight |
+|---|---|---|---|
+| Street, road number | `#3A3F47` / `#F2F0EB` | `#D7DBE2` / `#111418` | 12.5, SemiBold |
+| Neighbourhood (suburb, quarter, neighbourhood) | `#5A566E` / `#F2F0EB` | `#A39DC0` / `#111418` | 12, Bold, uppercase, letter spacing 0.14 em |
+| City / town / village | `#2B2F36` / `#F2F0EB` | `#E8EAEE` / `#111418` | 16 / 14 / 12.5, Bold / Bold / SemiBold |
+| POI name | `#6B717C` / `#F2F0EB` | `#A9B0BB` / `#111418` | 11.5, SemiBold |
+| House number | `#8A919C` / `#F2F0EB` | `#8A919C` / `#111418` | 10, SemiBold |
+
+POI icon: disc 20 px wide, 2 px border in the halo color, white symbol 13 px.
+Disc colors: pharmacy `#2E8B57`, parking `#3D63C9`, fuel `#5B6472`, grocery
+`#7A6A9E`, bakery and restaurant `#9A7B4F`, other POIs `#7D8590`.
+
+Fuel price pill (neutral, never orange): day fill `#FFFFFF`, border `#C9CDD3`,
+text `#22262C`; night fill `#2A2F37`, border `#3A404A`, text `#E8EAEE`. 11 px
+Bold, 18 px high, 1 px border.
