@@ -748,3 +748,68 @@ fn keepout_debug_hides_points() {
     let s = alloc::format!("{k:?}");
     assert!(!s.contains("123") && !s.contains("654"), "{s}");
 }
+
+#[test]
+fn off_screen_route_does_not_use_up_the_budget() {
+    let cam = camera();
+    let half = 8.0 * RATIO;
+    // 3000 points zigzagging far above the screen, then down across it.
+    let mut points: Vec<WorldPoint> = (0..3000)
+        .map(|i| {
+            let x = 540.0 + if i % 2 == 0 { -10.0 } else { 10.0 };
+            at(&cam, [x, -63_000.0 + 20.0 * i as f32])
+        })
+        .collect();
+    let (ra, rb) = ([540.0, -100.0], [540.0, 2440.0]);
+    points.push(at(&cam, ra));
+    points.push(at(&cam, rb));
+    let mut o = Opts::new();
+    o.route = vec![Keepout {
+        points,
+        half_width_px: half,
+    }];
+    let mut rng = Rng(11);
+    let cands: Vec<_> = (0..200)
+        .map(|_| {
+            let s = [540.0 + rng.f(-250.0, 250.0), rng.f(0.0, 2340.0)];
+            point(LabelKind::Village, 2, rng.pick(&WORDS), at(&cam, s))
+        })
+        .collect();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&cands], &o);
+    assert!(!p.shown_boxes().is_empty());
+    let r = half + ROUTE_CLEARANCE_PX * RATIO;
+    for b in p.shown_boxes() {
+        assert!(
+            seg_rect_dist2(ra, rb, *b) >= r * r,
+            "a label covers the route"
+        );
+    }
+}
+
+#[test]
+fn fading_labels_are_drawn_first() {
+    let cam = camera();
+    let poi = point(
+        LabelKind::Poi(PoiClass::Pharmacy),
+        4,
+        "Pharmacie",
+        at(&cam, [540.0, 1000.0]),
+    );
+    let mut o = Opts::new();
+    o.fade_s = FADE;
+    let mut p = Placer::new();
+    for _ in 0..20 {
+        frame(&mut p, &cam, &[core::slice::from_ref(&poi)], &o);
+    }
+    let city = point(LabelKind::City, 0, "Clermont", at(&cam, [600.0, 1000.0]));
+    let s = frame(&mut p, &cam, &[&[poi.clone(), city.clone()]], &o);
+    assert!(placed(&p, city.key) && !placed(&p, poi.key));
+    let is_city = |s: &Sprite| s.fill == o.palette.city.color;
+    let first_city = s.iter().position(is_city).unwrap();
+    let last_poi = s.iter().rposition(|s| !is_city(s)).unwrap();
+    assert!(
+        last_poi < first_city,
+        "the fading POI is drawn over the city"
+    );
+}

@@ -8,6 +8,7 @@
 //! position.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -20,9 +21,9 @@ use super::{
     MAX_LABEL_CHARS, MAX_LINE_POINTS, MAX_PLACED_LABELS, MAX_PLACED_SPRITES, MAX_PRICE_CHARS,
     MAX_PRICE_TAGS, MAX_ROUTE_SEGMENTS, PoiClass, ROUTE_CLEARANCE_PX,
 };
-use crate::atlas::GlyphAtlas;
+use crate::atlas::{GlyphAtlas, Rect};
 use crate::geo::{WorldPoint, tile_size, unproject};
-use crate::style::LabelPalette;
+use crate::style::{LabelPalette, Rgba};
 use crate::view::Camera;
 
 /// Route points closer than this (logical px) to the previous kept point
@@ -44,6 +45,21 @@ const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
 /// An opacity this close to 0 or 1 snaps there (float steps).
 const OPACITY_EPS: f32 = 1e-3;
 const NO_PREV: u32 = u32::MAX;
+const BLANK: Sprite = Sprite {
+    uv: Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    },
+    center: [0.0; 2],
+    size: [0.0; 2],
+    rotation_rad: 0.0,
+    fill: Rgba([0; 4]),
+    halo: Rgba([0; 4]),
+    halo_px: 0.0,
+    opacity: 0.0,
+};
 
 /// A route line labels keep clear of. `half_width_px` is in screen px.
 #[derive(Clone, PartialEq)]
@@ -144,7 +160,14 @@ struct Label {
 pub struct Placer {
     grid: Grid,
     cands: Vec<Cand>,
+    /// Fixed length [`MAX_PLACED_SPRITES`]: placed labels' sprites fill it
+    /// from the front, fading labels' from the back; `place` then moves the
+    /// fading ones first (drawn under the placed ones).
     sprites: Vec<Sprite>,
+    front: usize,
+    back: usize,
+    /// Sprites drawn this frame, at the start of `sprites`.
+    drawn: usize,
     boxes: Vec<[f32; 4]>,
     label_sprites: Vec<Sprite>,
     label_boxes: Vec<[f32; 4]>,
@@ -171,7 +194,10 @@ impl Placer {
         Placer {
             grid: Grid::new(),
             cands: Vec::with_capacity(MAX_FRAME_CANDIDATES),
-            sprites: Vec::with_capacity(MAX_PLACED_SPRITES),
+            sprites: vec![BLANK; MAX_PLACED_SPRITES],
+            front: 0,
+            back: MAX_PLACED_SPRITES,
+            drawn: 0,
             boxes: Vec::with_capacity(MAX_COLLISION_BOXES),
             label_sprites: Vec::with_capacity(LABEL_SPRITES_CAP),
             label_boxes: Vec::with_capacity(LABEL_BOXES_CAP),
@@ -192,7 +218,8 @@ impl Placer {
     /// opacity applied.
     pub fn place(&mut self, input: &PlaceInput) -> &[Sprite] {
         let cam = input.camera;
-        self.sprites.clear();
+        self.front = 0;
+        self.back = MAX_PLACED_SPRITES;
         self.boxes.clear();
         self.cands.clear();
         self.next.clear();
@@ -205,7 +232,7 @@ impl Placer {
             self.mark_route(cam, input.route, ratio);
             for m in input.markers.iter().take(MAX_MARKERS) {
                 if m.iter().all(|v| v.is_finite()) {
-                    self.grid.insert_rect(*m);
+                    self.grid.insert_marker(*m);
                 }
             }
             self.gather(input, ratio);
@@ -221,14 +248,21 @@ impl Placer {
                 self.try_place(input, i, ratio);
             }
         }
+        // Fading sprites first, then the placed ones, contiguous.
+        let fading = MAX_PLACED_SPRITES - self.back;
+        self.sprites.copy_within(self.back.., self.front);
+        self.drawn = self.front + fading;
+        self.sprites[..self.drawn].rotate_right(fading);
         core::mem::swap(&mut self.labels, &mut self.next);
         self.labels.sort_unstable_by_key(|l| (l.key, l.seq));
-        &self.sprites
+        &self.sprites[..self.drawn]
     }
 
     /// Marks the route keep-outs: screen segments (points at least
-    /// [`ROUTE_SIMPLIFY_PX`] apart, at most [`MAX_ROUTE_SEGMENTS`]) grown by
-    /// the half width plus [`ROUTE_CLEARANCE_PX`].
+    /// [`ROUTE_SIMPLIFY_PX`] apart) grown by the half width plus
+    /// [`ROUTE_CLEARANCE_PX`]. At most [`MAX_ROUTE_SEGMENTS`] segments that
+    /// reach the screen are marked; segments wholly off screen cost nothing
+    /// but the projection.
     fn mark_route(&mut self, cam: &Camera, route: &[Keepout], ratio: f32) {
         let min_step = ROUTE_SIMPLIFY_PX * ratio;
         let mut left = MAX_ROUTE_SEGMENTS;
@@ -265,8 +299,9 @@ impl Placer {
                     if left == 0 {
                         return;
                     }
-                    self.grid.insert_capsule(from, sb, r);
-                    left -= 1;
+                    if self.grid.insert_capsule(from, sb, r) {
+                        left -= 1;
+                    }
                     last = Some(sb);
                     pending = None;
                 } else {
@@ -399,7 +434,10 @@ impl Placer {
                 }
             }
         };
-        if !laid || self.label_sprites.len() + self.sprites.len() > MAX_PLACED_SPRITES {
+        // Returning here leaves the previous label untaken: if it was
+        // shown it disappears at once (nothing to draw a fade from).
+        let room = self.back - self.front;
+        if !laid || self.label_sprites.len() > room {
             return;
         }
 
@@ -443,7 +481,14 @@ impl Placer {
         for s in &mut self.label_sprites {
             s.opacity = opacity;
         }
-        self.sprites.extend_from_slice(&self.label_sprites);
+        let n = self.label_sprites.len();
+        if place {
+            self.sprites[self.front..self.front + n].copy_from_slice(&self.label_sprites);
+            self.front += n;
+        } else {
+            self.back -= n;
+            self.sprites[self.back..self.back + n].copy_from_slice(&self.label_sprites);
+        }
         let seq = self.next.len() as u32;
         self.next.push(Label {
             key: c.key,
@@ -512,8 +557,9 @@ fn flush(
     if let (Some(l), Some(p)) = (*last, pending.take())
         && *left > 0
     {
-        grid.insert_capsule(l, p, r);
-        *left -= 1;
+        if grid.insert_capsule(l, p, r) {
+            *left -= 1;
+        }
         *last = Some(p);
     }
 }

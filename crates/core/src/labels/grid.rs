@@ -25,13 +25,12 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 enum Item {
+    /// A placed label's box.
     Rect([f32; 4]),
+    /// A marker (puck, pin): never shrunk by the hysteresis.
+    Marker([f32; 4]),
     /// Segment `a`–`b` grown by `r`.
-    Capsule {
-        a: [f32; 2],
-        b: [f32; 2],
-        r: f32,
-    },
+    Capsule { a: [f32; 2], b: [f32; 2], r: f32 },
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +124,7 @@ pub(crate) fn seg_rect_dist2(a: [f32; 2], b: [f32; 2], r: [f32; 4]) -> f32 {
 
 fn hits(item: &Item, b: [f32; 4], shrink: f32) -> bool {
     match *item {
+        Item::Marker(r) => rects_overlap(r, b),
         Item::Rect(r) => rects_overlap(
             r,
             [b[0] + shrink, b[1] + shrink, b[2] - shrink, b[3] - shrink],
@@ -187,8 +187,9 @@ impl Grid {
         ))
     }
 
-    /// Does `b` collide with anything in the grid? Against boxes (not
-    /// keep-out capsules) `b` counts `shrink` px smaller on every side.
+    /// Does `b` collide with anything in the grid? Against label boxes (not
+    /// markers or keep-out capsules) `b` counts `shrink` px smaller on every
+    /// side.
     pub(crate) fn hits(&self, b: [f32; 4], shrink: f32) -> bool {
         let Some((c0, r0, c1, r1)) = self.cells(b) else {
             return false;
@@ -236,9 +237,18 @@ impl Grid {
         true
     }
 
-    /// Inserts a box; check [`Grid::fits`] first. Returns `false` (and
-    /// blocks the cells it could not reach) when the buffers are full.
+    /// Inserts a label box; check [`Grid::fits`] first. Returns `false`
+    /// (and blocks the cells it could not reach) when the buffers are full.
     pub(crate) fn insert_rect(&mut self, b: [f32; 4]) -> bool {
+        self.insert_box(Item::Rect(b), b)
+    }
+
+    /// Inserts a marker box (see [`Grid::insert_rect`]).
+    pub(crate) fn insert_marker(&mut self, b: [f32; 4]) -> bool {
+        self.insert_box(Item::Marker(b), b)
+    }
+
+    fn insert_box(&mut self, it: Item, b: [f32; 4]) -> bool {
         let Some((c0, r0, c1, r1)) = self.cells(b) else {
             return true;
         };
@@ -246,7 +256,7 @@ impl Grid {
             self.block(c0, r0, c1, r1);
             return false;
         }
-        self.items.push(Item::Rect(b));
+        self.items.push(it);
         let item = (self.items.len() - 1) as u32;
         let mut ok = true;
         for row in r0..=r1 {
@@ -272,9 +282,12 @@ impl Grid {
     /// Marks the capsule around segment `a`–`b` with radius `r`. Cells it
     /// cannot get an entry in are blocked, so a full grid errs on the side
     /// of hiding labels.
-    pub(crate) fn insert_capsule(&mut self, a: [f32; 2], b: [f32; 2], r: f32) {
+    ///
+    /// Returns whether the capsule reaches the grid at all (only those take
+    /// up room).
+    pub(crate) fn insert_capsule(&mut self, a: [f32; 2], b: [f32; 2], r: f32) -> bool {
         if !(a.iter().chain(&b).all(|v| v.is_finite()) && r.is_finite() && r >= 0.0) {
-            return;
+            return false;
         }
         let bbox = [
             a[0].min(b[0]) - r,
@@ -283,11 +296,11 @@ impl Grid {
             a[1].max(b[1]) + r,
         ];
         let Some(all) = self.cells(bbox) else {
-            return;
+            return false;
         };
         if self.items.len() >= MAX_ITEMS {
             self.block(all.0, all.1, all.2, all.3);
-            return;
+            return true;
         }
         self.items.push(Item::Capsule { a, b, r });
         let item = (self.items.len() - 1) as u32;
@@ -295,7 +308,7 @@ impl Grid {
         let m = r + self.cell;
         let (w, h) = (self.cols as f32 * self.cell, self.rows as f32 * self.cell);
         let Some((sa, sb)) = clip_seg(a, b, [-m, -m, w + m, h + m]) else {
-            return;
+            return true;
         };
         // The clipped part is at most the grid's diagonal plus margins long.
         // Samples about one cell apart: every cell within `r` of the
@@ -316,7 +329,7 @@ impl Grid {
                     self.mark_cell(col, row, a, b, r, item);
                 }
             }
-            return;
+            return true;
         }
         for k in 0..=steps {
             let t = if steps == 0 {
@@ -335,6 +348,7 @@ impl Grid {
                 }
             }
         }
+        true
     }
 
     /// Adds capsule `item` to a cell within `r` of its segment, unless the
@@ -377,6 +391,13 @@ mod tests {
         assert!(g.hits(near_box, 0.0) && !g.hits(near_box, 6.0));
         let near_route = [505.0, 100.0, 600.0, 200.0];
         assert!(g.hits(near_route, 6.0));
+        g.insert_marker([700.0, 100.0, 800.0, 200.0]);
+        assert!(
+            g.hits([795.0, 100.0, 900.0, 200.0], 6.0),
+            "markers never shrink"
+        );
+        // Off-grid capsules take no room.
+        assert!(!g.insert_capsule([-500.0, -500.0], [-400.0, -500.0], 10.0));
     }
 
     #[test]
