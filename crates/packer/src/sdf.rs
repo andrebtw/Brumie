@@ -20,6 +20,9 @@ pub struct Flattener {
     tolerance: f32,
     contours: Vec<Contour>,
     current: Contour,
+    /// Start of the current subpath: the current point after a close, and
+    /// where a line with no current point starts (SVG semantics).
+    start: [f32; 2],
 }
 
 fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
@@ -36,21 +39,23 @@ impl Flattener {
             tolerance,
             contours: Vec::new(),
             current: Vec::new(),
+            start: [0.0, 0.0],
         }
     }
 
     fn last(&self) -> [f32; 2] {
-        self.current.last().copied().unwrap_or([0.0, 0.0])
+        self.current.last().copied().unwrap_or(self.start)
     }
 
     pub fn move_to(&mut self, p: [f32; 2]) {
         self.close();
+        self.start = p;
         self.current.push(p);
     }
 
     pub fn line_to(&mut self, p: [f32; 2]) {
         if self.current.is_empty() {
-            self.current.push([0.0, 0.0]);
+            self.current.push(self.start);
         }
         self.current.push(p);
     }
@@ -99,7 +104,8 @@ impl Flattener {
         }
     }
 
-    /// Ends the current contour. Contours of fewer than 3 points are dropped.
+    /// Ends the current contour; the current point goes back to the subpath
+    /// start. Contours of fewer than 3 points are dropped.
     pub fn close(&mut self) {
         let mut c = core::mem::take(&mut self.current);
         if c.len() > 1 && c.first() == c.last() {
@@ -193,6 +199,44 @@ mod tests {
         assert!(at(5, 10).abs_diff(128) <= 16, "edge {}", at(5, 10));
         assert!(at(14, 10).abs_diff(128) <= 16, "edge {}", at(14, 10));
         assert_eq!(at(0, 0), 0, "far outside is clamped");
+    }
+
+    #[test]
+    fn line_after_close_starts_at_the_subpath_start() {
+        let mut f = Flattener::new(0.05);
+        f.move_to([5.0, 5.0]);
+        f.line_to([15.0, 5.0]);
+        f.line_to([15.0, 15.0]);
+        f.close();
+        // No move_to: SVG continues from the previous subpath's start.
+        f.line_to([5.0, 15.0]);
+        f.line_to([2.0, 10.0]);
+        let c = f.finish();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[1], vec![[5.0, 5.0], [5.0, 15.0], [2.0, 10.0]]);
+    }
+
+    /// Ink pixels (inside the outline) of `c`.
+    fn ink(w: FontWeight, c: char) -> usize {
+        let g = render_glyph(w, c).unwrap();
+        g.pixels.iter().filter(|&&v| v > 128).count()
+    }
+
+    #[test]
+    fn outlines_follow_the_weight() {
+        let (bold, semi) = (ink(FontWeight::Bold, 'm'), ink(FontWeight::SemiBold, 'm'));
+        assert!(bold > semi, "'m' ink: Bold {bold}, SemiBold {semi}");
+        // A 3.x px stem covers the same whole pixels in both weights, but
+        // the field is sub-pixel: the middle row of 'l' sums higher in Bold.
+        let stem = |w| {
+            let g = render_glyph(w, 'l').unwrap();
+            let row = g.height / 2;
+            g.pixels[row * g.width..][..g.width]
+                .iter()
+                .map(|&v| u32::from(v))
+                .sum::<u32>()
+        };
+        assert!(stem(FontWeight::Bold) > stem(FontWeight::SemiBold));
     }
 
     #[test]

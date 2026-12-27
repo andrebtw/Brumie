@@ -6,3 +6,14 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-or-later"
+
+# The packer builds the glyph atlas (SDF and kerning) in its tests; unoptimized
+# it takes ~50× longer.
+[profile.dev.package.brumie-packer]
+opt-level = 3
+
+[profile.dev.package.rustybuzz]
+opt-level = 3
+
+[profile.dev.package.ttf-parser]
+opt-level = 3

@@ -302,11 +302,20 @@ mod tests {
     /// Re-signs the fixture's map section into a new pack with
     /// `attribution`, signed by a test key with id 7, and loads it.
     fn load_with_attribution(attribution: &str) -> LoadedPack {
+        load_resigned(attribution, None)
+    }
+
+    /// As [`load_with_attribution`], with an optional Atlas section.
+    fn load_resigned(attribution: &str, atlas: Option<&[u8]>) -> LoadedPack {
         use brumie_core::pack::{PackInfo, write_pack};
         use ed25519_dalek::SigningKey;
         let fixture = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).unwrap();
         let tiles = fixture.mmap[fixture.tiles.clone()].to_vec();
         let key = SigningKey::from_bytes(&[7; 32]);
+        let mut sections: Vec<(SectionKind, &[u8])> = vec![(SectionKind::MapTiles, &tiles)];
+        if let Some(a) = atlas {
+            sections.push((SectionKind::Atlas, a));
+        }
         let bytes = write_pack(
             &PackInfo {
                 pack_id: "blank".into(),
@@ -315,13 +324,14 @@ mod tests {
                 ban_date: 0,
                 attribution: attribution.into(),
             },
-            &[(SectionKind::MapTiles, &tiles)],
+            &sections,
             7,
             &key,
         );
         let dir = std::env::temp_dir().join(format!(
-            "brumie-host-attr-{}-{}",
+            "brumie-host-attr-{}-{}-{}",
             attribution.len(),
+            atlas.map_or(0, <[u8]>::len),
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -355,6 +365,13 @@ mod tests {
         let p = load_with_attribution("© OSM x");
         assert!(p.atlas().is_none());
         assert!(p.routing().is_none() && p.search().is_none());
+    }
+
+    #[test]
+    fn garbage_atlas_still_loads() {
+        let p = load_resigned("© OSM x", Some(b"BRAT but not an atlas at all"));
+        assert!(p.atlas().is_none());
+        assert_eq!(p.attribution(), "© OSM x");
     }
 
     #[test]
