@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifts the best POIs of the z14 tiles into the z13 and z12 tiles.
+//! Ranks the POIs of the z14 tiles for the app and lifts the best of them
+//! into the z13 and z12 tiles.
 //!
-//! OpenMapTiles puts shops, restaurants and the like in z14 tiles only, so
-//! the map showed none below z14 and all of them at once from z14. Here each
-//! z13 tile gets, per cell of a [`GRID`] × [`GRID`] grid, the best named POI
-//! of its four z14 children (the everyday classes first, then the child's
-//! rank); each z12 tile gets the same from its four z13 tiles' picks. Lifted
-//! POIs keep their feature id and tags, with `rank` 1: the app shows rank-1
-//! POIs from the zoom of the tile that holds them on.
+//! OpenMapTiles puts shops, restaurants and the like in z14 tiles only, and
+//! its `rank` puts bus stops and public places ahead of them. Here:
+//! - every z14 tile's POIs are re-ranked per cell of a [`GRID`] × [`GRID`]
+//!   grid: the everyday classes first (fuel, grocery, pharmacy, restaurant,
+//!   bakery, parking), then other named places, then unnamed ones, with
+//!   OpenMapTiles' rank as the tie-break. The app shows POIs of rank up to
+//!   a limit that grows with the zoom, so the best of each cell come first;
+//! - each z13 tile gets, per grid cell, the best everyday POI of its four
+//!   z14 children, and each z12 tile the same from its four z13 tiles'
+//!   picks, with `rank` 1 (the app shows those from the tile's zoom on).
+//!   Lifted POIs keep their feature id and tags.
 //!
-//! Running it again adds nothing (ids already in a tile's `poi` layer are
-//! skipped). Prints counts only, never names or positions.
+//! Running it again changes nothing. Prints counts only, never names or
+//! positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,13 +30,16 @@ use brumie_core::pmtiles::{PmMeta, PmTiles, write_pmtiles_with};
 pub const SOURCE_ZOOM: u8 = 14;
 /// Cells per tile side: one lifted POI per cell at most.
 pub const GRID: u32 = 6;
-/// Child POIs ranked worse than this in their own cell are not lifted.
+/// Child POIs ranked (by [`rerank`]) worse than this in their own cell are
+/// not lifted.
 const MAX_SOURCE_RANK: u64 = 3;
 const LAYER: &str = "poi";
 const NEW_LAYER_EXTENT: u32 = 4096;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LiftStats {
+    /// z14 tiles whose POI ranks changed.
+    pub reranked: usize,
     /// Tiles that got POIs, at z13 and z12.
     pub tiles: [usize; 2],
     /// POIs added, at z13 and z12.
@@ -62,6 +70,88 @@ fn class_weight(c: PoiClass) -> u8 {
     }
 }
 
+fn class_of(layer: &Layer, f: &Feature) -> PoiClass {
+    poi_class(
+        str_tag(layer, f, "class").unwrap_or(""),
+        str_tag(layer, f, "subclass").unwrap_or(""),
+    )
+}
+
+fn named(layer: &Layer, f: &Feature) -> bool {
+    str_tag(layer, f, "name").is_some_and(|s| !s.trim().is_empty())
+}
+
+/// How a POI ranks in its cell: [`class_weight`] for named ones, then
+/// unnamed fuel and parking (icons), then the other unnamed ones (the app
+/// never shows them).
+fn weight(layer: &Layer, f: &Feature) -> u8 {
+    let class = class_of(layer, f);
+    match (named(layer, f), class) {
+        (true, c) => class_weight(c),
+        (false, PoiClass::Fuel | PoiClass::Parking) => 7,
+        (false, _) => 8,
+    }
+}
+
+/// Re-ranks the POIs of a z14 tile per grid cell: rank 1 is the best by
+/// ([`weight`], OpenMapTiles' rank, feature order). Returns whether a rank
+/// changed.
+fn rerank(tile: &mut Tile) -> bool {
+    let mut changed = false;
+    for layer in tile
+        .layers
+        .iter_mut()
+        .filter(|l| l.name == LAYER && l.extent > 0)
+    {
+        let extent = i64::from(layer.extent);
+        let cell_of = |f: &Feature| -> Option<(i64, i64)> {
+            let Ok(Geometry::Points(p)) = decode_geometry(f.kind, &f.geometry) else {
+                return None;
+            };
+            let &[x, y] = p.first()?;
+            let g = i64::from(GRID);
+            let c = |v: i32| (i64::from(v) * g / extent).clamp(0, g - 1);
+            Some((c(x), c(y)))
+        };
+        let mut order: Vec<((i64, i64), (u8, u64, usize))> = layer
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let cell = cell_of(f).unwrap_or((-1, -1));
+                let source = int_tag(layer, f, "rank").unwrap_or(u64::MAX);
+                (cell, (weight(layer, f), source, i))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut rank = 0u64;
+        let mut last_cell = None;
+        let mut new_ranks = vec![0u64; layer.features.len()];
+        for (cell, (_, _, i)) in &order {
+            if last_cell != Some(*cell) {
+                last_cell = Some(*cell);
+                rank = 0;
+            }
+            rank += 1;
+            new_ranks[*i] = rank;
+        }
+        for (i, r) in new_ranks.into_iter().enumerate() {
+            if int_tag(layer, &layer.features[i], "rank") == Some(r) {
+                continue;
+            }
+            let k = index_of(&mut layer.keys, &"rank".to_string());
+            let v = index_of(&mut layer.values, &Value::Uint(r));
+            let tags = &mut layer.features[i].tags;
+            match tags.chunks_exact(2).position(|kv| kv[0] == k) {
+                Some(at) => tags[2 * at + 1] = v,
+                None => tags.extend([k, v]),
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn str_tag<'a>(layer: &'a Layer, f: &Feature, key: &str) -> Option<&'a str> {
     match layer.tag(f, key)? {
         Value::String(s) => Some(s.as_str()),
@@ -77,8 +167,8 @@ fn int_tag(layer: &Layer, f: &Feature, key: &str) -> Option<u64> {
     }
 }
 
-/// The liftable POIs of a z14 tile: named points with an id and a source
-/// rank of at most [`MAX_SOURCE_RANK`].
+/// The liftable POIs of a re-ranked z14 tile: named everyday points with
+/// an id and a rank of at most [`MAX_SOURCE_RANK`].
 fn source_picks(tile: &Tile, id: TileId, order: &mut usize) -> Vec<Pick> {
     let mut out = Vec::new();
     let n = f64::from(1u32 << id.z);
@@ -94,7 +184,8 @@ fn source_picks(tile: &Tile, id: TileId, order: &mut usize) -> Vec<Pick> {
             if f.kind != GeomType::Point {
                 continue;
             }
-            if str_tag(layer, f, "name").is_none_or(|s| s.trim().is_empty()) {
+            let class = class_of(layer, f);
+            if !named(layer, f) || class == PoiClass::Other {
                 continue;
             }
             let Some(rank) = int_tag(layer, f, "rank").filter(|r| *r <= MAX_SOURCE_RANK) else {
@@ -109,10 +200,6 @@ fn source_picks(tile: &Tile, id: TileId, order: &mut usize) -> Vec<Pick> {
             if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
                 continue;
             }
-            let class = poi_class(
-                str_tag(layer, f, "class").unwrap_or(""),
-                str_tag(layer, f, "subclass").unwrap_or(""),
-            );
             let tags = f
                 .tags
                 .as_chunks::<2>()
@@ -268,6 +355,15 @@ pub fn lift_pois(pm: &PmTiles) -> Result<Option<(Vec<u8>, LiftStats)>, String> {
     }
     let mut tiles = all_tiles(pm)?;
     let mut stats = LiftStats::default();
+    for (_, bytes) in tiles.iter_mut().filter(|(k, _)| k.0 == SOURCE_ZOOM) {
+        let Ok(mut tile) = mvt::decode(bytes) else {
+            continue;
+        };
+        if rerank(&mut tile) {
+            *bytes = mvt::encode(&tile);
+            stats.reranked += 1;
+        }
+    }
     let mut order = 0usize;
     // z13 picks from the z14 children, kept for z12.
     let mut picks13: BTreeMap<(u8, u32, u32), Vec<Pick>> = BTreeMap::new();
@@ -470,23 +566,31 @@ mod tests {
             (
                 tid(14, x, y),
                 poi_tile(&[
-                    // Same z13 cell: fuel beats a better-ranked restaurant.
+                    // Same cell: fuel beats a better-ranked restaurant.
                     poi(1, [100, 100], "restaurant", "Chez A", 1),
                     poi(2, [200, 150], "fuel", "Total", 2),
-                    // Another cell: unnamed, then a rank too low, then a bakery.
+                    // Another cell: an unnamed restaurant (ranked last), a
+                    // named one ranked low by OpenMapTiles (ranked first
+                    // here), a bakery.
                     poi(3, [cell + 100, 100], "restaurant", "", 1),
                     poi(4, [cell + 120, 120], "restaurant", "Chez B", 7),
                     poi(5, [cell + 140, 140], "bakery", "Boulangerie", 3),
-                    // No rank: not lifted.
+                    // No rank from OpenMapTiles: ranked here, alone in its
+                    // cell.
                     Poi {
                         rank: None,
                         ..poi(6, [100, 2 * cell + 100], "pharmacy", "Pharmacie", 1)
                     },
+                    // A bus stop alone in its cell: rank 1, but never lifted.
+                    poi(8, [2 * cell + 100, 2 * cell + 100], "bus", "Arrêt", 1),
                 ]),
             ),
             (
                 tid(14, x + 1, y + 1),
-                poi_tile(&[poi(7, [2048, 2048], "grocery", "Épicerie", 1)]),
+                poi_tile(&[Poi {
+                    subclass: "supermarket",
+                    ..poi(7, [2048, 2048], "grocery", "Épicerie", 1)
+                }]),
             ),
             (tid(14, x + 1, y), plain_tile()),
             (tid(14, x, y + 1), plain_tile()),
@@ -517,39 +621,61 @@ mod tests {
     }
 
     #[test]
-    fn lifts_the_best_named_poi_per_cell() {
+    fn z14_pois_are_ranked_everyday_first() {
+        let src = archive();
+        let (out, stats) = lift_pois(&PmTiles::open(&src).unwrap()).unwrap().unwrap();
+        let pm = PmTiles::open(&out).unwrap();
+        let (x, y) = Z14;
+        let ranks: Vec<(u64, Option<u64>)> = pois_of(&pm, tid(14, x, y))
+            .into_iter()
+            .map(|(id, _, r)| (id, r))
+            .collect();
+        assert_eq!(
+            ranks,
+            vec![
+                (1, Some(2)),
+                (2, Some(1)),
+                (3, Some(3)),
+                (4, Some(1)),
+                (5, Some(2)),
+                (6, Some(1)),
+                (8, Some(1)),
+            ]
+        );
+        // The grocery's tile already had rank 1: unchanged.
+        assert_eq!(stats.reranked, 1);
+    }
+
+    #[test]
+    fn lifts_the_best_everyday_poi_per_cell() {
         let src = archive();
         let pm = PmTiles::open(&src).unwrap();
         let (out, stats) = lift_pois(&pm).unwrap().unwrap();
         let pm = PmTiles::open(&out).unwrap();
         let (x, y) = Z14;
-        // z13: fuel (not the restaurant), the bakery, the grocery; at half
-        // the child's coordinates (plus 2048 for the bottom-right child).
+        let third = 4096 / 3;
+        // z13: fuel (not the restaurant), Chez B (not the bakery), the
+        // pharmacy, the grocery, at half the child's coordinates (plus 2048
+        // for the bottom-right child); not the bus stop.
         assert_eq!(
             pois_of(&pm, tid(13, x / 2, y / 2)),
             vec![
                 (2, [100, 75], Some(1)),
-                (5, [(4096 / 3 + 140) / 2, 70], Some(1)),
+                (4, [(third + 120) / 2, 60], Some(1)),
+                (6, [50, (2 * third + 100) / 2], Some(1)),
                 (7, [3072, 3072], Some(1)),
             ]
         );
-        // z12: a z12 cell holds two z13 cells; fuel and bakery share one.
+        // z12: a z12 cell holds two z13 cells; fuel and Chez B share one.
         assert_eq!(
             pois_of(&pm, tid(12, x / 4, y / 4)),
-            vec![(2, [50, 37], Some(1)), (7, [1536, 1536], Some(1))]
+            vec![
+                (2, [50, 37], Some(1)),
+                (6, [25, (2 * third + 100) / 4], Some(1)),
+                (7, [1536, 1536], Some(1)),
+            ]
         );
-        assert_eq!(
-            stats,
-            LiftStats {
-                tiles: [1, 1],
-                pois: [3, 2]
-            }
-        );
-        // The z14 tiles are untouched; header and metadata are kept.
-        assert_eq!(
-            pm.tile(tid(14, x, y)).unwrap(),
-            PmTiles::open(&src).unwrap().tile(tid(14, x, y)).unwrap()
-        );
+        assert_eq!((stats.tiles, stats.pois), ([1, 1], [4, 3]));
         let h = pm.header();
         assert_eq!((h.min_zoom, h.max_zoom, h.center_zoom), (12, 14, 13));
         assert_eq!(pm.metadata().unwrap(), meta().metadata);
@@ -561,13 +687,13 @@ mod tests {
         let src = archive();
         let (once, _) = lift_pois(&PmTiles::open(&src).unwrap()).unwrap().unwrap();
         let (twice, stats) = lift_pois(&PmTiles::open(&once).unwrap()).unwrap().unwrap();
-        assert_eq!(stats.pois, [0, 0]);
+        assert_eq!((stats.reranked, stats.pois), (0, [0, 0]));
         let (a, b) = (
             PmTiles::open(&once).unwrap(),
             PmTiles::open(&twice).unwrap(),
         );
         let (x, y) = Z14;
-        for t in [tid(13, x / 2, y / 2), tid(12, x / 4, y / 4)] {
+        for t in [tid(14, x, y), tid(13, x / 2, y / 2), tid(12, x / 4, y / 4)] {
             assert_eq!(pois_of(&a, t), pois_of(&b, t));
         }
     }

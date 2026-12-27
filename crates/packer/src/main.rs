@@ -102,8 +102,9 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Lift the best z14 POIs into the z13 and z12 map tiles of a signed
-    /// pack (so they show before z14), rebuild its Atlas and re-sign it. The
+    /// Re-rank the z14 POIs (everyday classes first) and lift the best into
+    /// the z13 and z12 map tiles of a signed pack (so they show before
+    /// z14), rebuild its Atlas and re-sign it. The
     /// input pack must verify with the public key of --key. Running it on a
     /// lifted pack adds nothing.
     LiftPois {
@@ -542,7 +543,8 @@ fn lifted_tiles(pm: &PmTiles) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     };
     println!(
-        "poi lift: {} POIs into {} z13 tiles, {} into {} z12 tiles in {:.1} s",
+        "poi lift: re-ranked {} z14 tiles, {} POIs into {} z13 tiles, {} into {} z12 tiles in {:.1} s",
+        stats.reranked,
         stats.pois[0],
         stats.tiles[0],
         stats.pois[1],
