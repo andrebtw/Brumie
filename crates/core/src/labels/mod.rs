@@ -32,7 +32,8 @@ pub const MAX_PRICE_CHARS: usize = 24;
 pub const LINE_ANCHOR_DIVISOR: u32 = 8;
 pub const LABEL_REPEAT_PX: f32 = 280.0;
 pub const LABEL_MATCH_PX: f32 = 48.0;
-pub const LABEL_PADDING_PX: f32 = 2.0;
+/// Each side of a label box: two labels stay at least twice this apart.
+pub const LABEL_PADDING_PX: f32 = 4.0;
 /// Beyond the route casing's half width.
 pub const ROUTE_CLEARANCE_PX: f32 = 3.0;
 pub const MAX_GLYPH_TURN_DEG: f32 = 25.0;
