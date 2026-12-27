@@ -20,7 +20,7 @@ use super::{
     LABEL_SCALE_MIN, LabelCandidate, LabelKind, MAX_COLLISION_BOXES, MAX_FRAME_CANDIDATES,
     MAX_LABEL_CHARS, MAX_LINE_POINTS, MAX_MARKERS, MAX_PLACED_LABELS, MAX_PLACED_SPRITES,
     MAX_PRICE_CHARS, MAX_PRICE_TAGS, MAX_ROUTE_SEGMENTS, PoiClass, ROUTE_CLEARANCE_PX,
-    UNNAMED_PARKING_BROWSE_MIN_ZOOM,
+    UNNAMED_PARKING_BROWSE_MIN_ZOOM, poi_max_rank,
 };
 use crate::atlas::{GlyphAtlas, Rect};
 use crate::geo::{WorldPoint, tile_size, unproject};
@@ -668,6 +668,7 @@ fn clip_depth(
 /// metres per world unit there.
 fn wanted(c: &LabelCandidate, detail: Detail, zoom: f32, dest: Option<(WorldPoint, f64)>) -> bool {
     match c.kind {
+        LabelKind::Poi(_) if c.rank > poi_max_rank(zoom) => false,
         LabelKind::Poi(PoiClass::Other) => detail == Detail::Browsing,
         // Unnamed parkings crowd a browsed street map; while driving the
         // everyday set keeps them.

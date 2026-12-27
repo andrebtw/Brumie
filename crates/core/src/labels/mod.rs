@@ -47,6 +47,19 @@ pub const HALO_PX: f32 = 1.6;
 pub const HOUSENUMBER_BROWSE_MIN_ZOOM: f32 = 17.0;
 pub const HOUSENUMBER_DRIVE_MIN_ZOOM: f32 = 15.0;
 pub const HOUSENUMBER_DEST_RADIUS_M: f32 = 200.0;
+/// POIs show by importance as the zoom grows: at zoom `z`, those whose
+/// rank (OpenMapTiles' rank within a small grid cell, 1 the best) is at
+/// most this: 1 up to z14 (one per cell), 2 at z15, 8 at z16, 22 at z17,
+/// 64 at z18, then all.
+pub fn poi_max_rank(zoom: f32) -> u16 {
+    let n = libm::exp2f(1.5 * (zoom - 14.0)).max(1.0);
+    if n >= f32::from(u16::MAX) || !n.is_finite() {
+        u16::MAX
+    } else {
+        n as u16
+    }
+}
+
 /// Browsing shows parkings without a name from this zoom on.
 pub const UNNAMED_PARKING_BROWSE_MIN_ZOOM: f32 = 17.0;
 

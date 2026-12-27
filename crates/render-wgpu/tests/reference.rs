@@ -796,6 +796,27 @@ impl LayerBuilder {
             geometry: encode_geometry(&g),
         });
     }
+
+    /// Tags the last feature added with an integer `rank`.
+    fn rank_last(&mut self, rank: u64) {
+        let ki = match self.0.keys.iter().position(|x| x == "rank") {
+            Some(i) => i,
+            None => {
+                self.0.keys.push("rank".into());
+                self.0.keys.len() - 1
+            }
+        };
+        let val = Value::Uint(rank);
+        let vi = match self.0.values.iter().position(|x| *x == val) {
+            Some(i) => i,
+            None => {
+                self.0.values.push(val);
+                self.0.values.len() - 1
+            }
+        };
+        let f = self.0.features.last_mut().expect("a feature");
+        f.tags.extend([ki as u32, vi as u32]);
+    }
 }
 
 /// The label scene is laid out in design units, squeezed by this about
@@ -947,6 +968,8 @@ impl LabelScene {
                 pt(x, y),
                 &[("class", class), ("subclass", subclass), ("name", name)],
             );
+            // Each the best of its cell, as OpenMapTiles ranks POIs.
+            poi.rank_last(1);
         }
         let mut numbers = LayerBuilder::new("housenumber");
         // Along Rue Gonod near the pin, both sides; and a few far from it.

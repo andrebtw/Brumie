@@ -594,6 +594,48 @@ fn house_numbers_near_destination_only() {
 }
 
 #[test]
+fn pois_appear_by_rank_as_the_zoom_grows() {
+    let mut cam = camera();
+    let poi = |rank: u16, x: f32, y: f32, id: u64| {
+        let kind = LabelKind::Poi(PoiClass::Restaurant);
+        LabelCandidate {
+            rank,
+            feature_id: Some(id),
+            key: label_key(kind, "Chez", Some(id)),
+            ..point(kind, 4, "Chez", at(&cam, [x, y]))
+        }
+    };
+    let (r1, r3, r10) = (
+        poi(1, 300.0, 700.0, 1),
+        poi(3, 300.0, 1200.0, 2),
+        poi(10, 300.0, 1700.0, 3),
+    );
+    let tiles: [&[LabelCandidate]; 1] = [&[r1.clone(), r3.clone(), r10.clone()]];
+    let o = Opts::new();
+    let shown = |p: &Placer| [r1.key, r3.key, r10.key].map(|k| placed(p, k));
+    let mut p = Placer::new();
+    // Same world points, so only the zoom filter decides (the screen is
+    // big enough for all three at every zoom tried).
+    for (zoom, want) in [
+        // Below z14 only the best of each cell (z12-13 tiles carry just
+        // those, copied by the packer).
+        (13.5, [true, false, false]),
+        (14.0, [true, false, false]),
+        (15.0, [true, false, false]),
+        (15.5, [true, true, false]),
+        (16.5, [true, true, true]),
+    ] {
+        cam.zoom = zoom;
+        frame(&mut p, &cam, &tiles, &o);
+        assert_eq!(shown(&p), want, "zoom {zoom}");
+    }
+    assert_eq!(poi_max_rank(12.0), 1);
+    assert_eq!(poi_max_rank(14.0), 1);
+    assert_eq!(poi_max_rank(16.0), 8);
+    assert!(poi_max_rank(30.0) == u16::MAX);
+}
+
+#[test]
 fn unnamed_parkings_wait_for_z17_while_browsing() {
     let mut cam = camera();
     let poi = |kind: LabelKind, text: &str, s: [f32; 2], id: u64| LabelCandidate {
