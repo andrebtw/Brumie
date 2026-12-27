@@ -206,8 +206,16 @@ fn no_two_placed_labels_overlap() {
     frame(&mut p, &cam, &[&cands], &Opts::new());
     let shown: Vec<_> = p.labels.iter().filter(|l| l.placed).collect();
     assert!(shown.len() > 20, "only {} shown", shown.len());
+    // Only a place name and an icon may overlap (the name is drawn on
+    // top).
+    let layer = |key: u64| Layer::of(cands.iter().find(|c| c.key == key).unwrap().kind);
     for (i, a) in shown.iter().enumerate() {
         for b in &shown[i + 1..] {
+            let mut pair = [layer(a.key), layer(b.key)];
+            pair.sort_by_key(|l| *l as u8);
+            if pair == [Layer::Names, Layer::Icons] {
+                continue;
+            }
             for ba in &p.boxes[a.boxes.0 as usize..a.boxes.1 as usize] {
                 for bb in &p.boxes[b.boxes.0 as usize..b.boxes.1 as usize] {
                     assert!(!overlap(*ba, *bb), "two labels overlap");
@@ -379,17 +387,17 @@ fn caps_respected() {
 fn higher_priority_wins() {
     let cam = camera();
     let w = at(&cam, [540.0, 1000.0]);
-    let city = point(LabelKind::City, 0, "Clermont", w);
+    let pharmacy = point(LabelKind::Poi(PoiClass::Pharmacy), 4, "Pharmacie", w);
     let other = point(LabelKind::Poi(PoiClass::Other), 6, "Musee", w);
     let mut p = Placer::new();
     // Order in the tile does not matter.
     frame(
         &mut p,
         &cam,
-        &[&[other.clone(), city.clone()]],
+        &[&[other.clone(), pharmacy.clone()]],
         &Opts::new(),
     );
-    assert!(placed(&p, city.key));
+    assert!(placed(&p, pharmacy.key));
     assert!(!placed(&p, other.key));
 }
 
@@ -743,6 +751,120 @@ fn a_label_at_the_edge_stays_while_panning_out() {
         frame(&mut p, &cam, &[core::slice::from_ref(&c)], &o);
     }
     assert_eq!(opacity(&p, c.key), Some(1.0), "still shown at the edge");
+}
+
+#[test]
+fn place_names_hide_nothing_below() {
+    // A pharmacy shown, then a neighbourhood name lands on it (as when a
+    // zoom level brings it in): both show, the name drawn on top.
+    let cam = camera();
+    let kind = LabelKind::Poi(PoiClass::Pharmacy);
+    let poi = LabelCandidate {
+        rank: 1,
+        feature_id: Some(9),
+        key: label_key(kind, "Pharmacie Psaltis", Some(9)),
+        ..point(kind, 4, "Pharmacie Psaltis", at(&cam, [540.0, 1000.0]))
+    };
+    let hood = point(
+        LabelKind::Neighbourhood,
+        2,
+        "JAUDE",
+        at(&cam, [560.0, 1010.0]),
+    );
+    let o = Opts::new();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[core::slice::from_ref(&poi)], &o);
+    let s = frame(&mut p, &cam, &[&[hood.clone(), poi.clone()]], &o);
+    assert!(placed(&p, poi.key) && placed(&p, hood.key));
+    let hood_color = o.palette.neighbourhood.color;
+    let first_hood = s.iter().position(|s| s.fill == hood_color).unwrap();
+    let last_poi = s.iter().rposition(|s| s.fill != hood_color).unwrap();
+    assert!(last_poi < first_hood, "the name is drawn over the icon");
+    // Place names still keep clear of each other.
+    let town = point(LabelKind::Town, 0, "Riom", at(&cam, [550.0, 1005.0]));
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&[town.clone(), hood.clone()]], &o);
+    assert!(placed(&p, town.key) && !placed(&p, hood.key));
+}
+
+#[test]
+fn a_shown_poi_stays_while_its_name_is_on_screen() {
+    // A POI with a long name slides out to the left: the icon leaves first,
+    // the label stays while its name is still on screen.
+    let mut cam = camera();
+    let kind = LabelKind::Poi(PoiClass::Restaurant);
+    let text = "Restaurant Le Grand Bouillon de la Place de Jaude et du Marche";
+    let c = LabelCandidate {
+        rank: 1,
+        feature_id: Some(3),
+        key: label_key(kind, text, Some(3)),
+        ..point(kind, 4, text, at(&cam, [120.0, 1000.0]))
+    };
+    let mut o = Opts::new();
+    o.fade_s = FADE;
+    let mut p = Placer::new();
+    for _ in 0..30 {
+        frame(&mut p, &cam, &[core::slice::from_ref(&c)], &o);
+    }
+    assert_eq!(opacity(&p, c.key), Some(1.0));
+    // Pan left 10 px a frame until the icon is 450 px past the edge (the
+    // name is longer than that).
+    let ppx = 1.0 / (256.0 * libm::exp2(cam.zoom) * cam.pixel_ratio);
+    for _ in 0..57 {
+        cam.center.x += 10.0 * ppx;
+        frame(&mut p, &cam, &[core::slice::from_ref(&c)], &o);
+    }
+    let a = cam.world_to_screen(c.anchor().unwrap()).unwrap();
+    assert!(a[0] < -420.0, "{a:?}");
+    assert!(
+        p.shown_boxes().iter().any(|b| b[2] > 0.0),
+        "part of it on screen"
+    );
+    assert_eq!(opacity(&p, c.key), Some(1.0), "name still on screen");
+}
+
+#[test]
+fn the_frame_cap_keeps_shown_labels() {
+    // A shown POI in a far tile, then a near tile full of new candidates:
+    // the cap must not drop the shown one.
+    let cam = camera();
+    let kind = LabelKind::Poi(PoiClass::Pharmacy);
+    let shown = LabelCandidate {
+        rank: 1,
+        feature_id: Some(1),
+        key: label_key(kind, "Pharmacie", Some(1)),
+        ..point(kind, 4, "Pharmacie", at(&cam, [540.0, 1170.0]))
+    };
+    let o = Opts::new();
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[core::slice::from_ref(&shown)], &o);
+    assert!(placed(&p, shown.key));
+    let other = LabelKind::Poi(PoiClass::Other);
+    let near: Vec<LabelCandidate> = (0..MAX_FRAME_CANDIDATES as u64 + 50)
+        .map(|i| {
+            let (x, y) = ((i % 40) as f32 * 27.0, (i / 40) as f32 * 40.0);
+            LabelCandidate {
+                rank: 1,
+                feature_id: Some(100 + i),
+                key: label_key(other, "x", Some(100 + i)),
+                ..point(other, 6, "x", at(&cam, [x, y]))
+            }
+        })
+        .collect();
+    frame(&mut p, &cam, &[&near, core::slice::from_ref(&shown)], &o);
+    assert!(placed(&p, shown.key));
+}
+
+#[test]
+fn equal_house_numbers_are_not_repeats() {
+    // Two streets' number 12, 150 px apart: both show.
+    let mut cam = camera();
+    cam.zoom = 17.0;
+    let a = point(LabelKind::HouseNumber, 7, "12", at(&cam, [400.0, 1000.0]));
+    let b = point(LabelKind::HouseNumber, 7, "12", at(&cam, [550.0, 1000.0]));
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&[a, b]], &Opts::new());
+    assert_eq!(p.labels.iter().filter(|l| l.placed).count(), 2);
 }
 
 #[test]

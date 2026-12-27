@@ -43,9 +43,12 @@ const LABEL_BOXES_CAP: usize = 2 * MAX_LABEL_CHARS;
 const LINE_SIDE_POINTS: usize = MAX_LINE_POINTS / 2;
 /// Earth's equator length, m (Web Mercator sphere).
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
-/// A label already shown stays while its anchor is at most this far off
-/// screen (logical px): it slides out with the map instead of fading.
-const EDGE_KEEP_PX: f32 = 128.0;
+/// Sprites of place names per frame at most (drawn on top).
+const MAX_TOP_SPRITES: usize = 2048;
+/// A label already shown is still laid out while its anchor is at most
+/// this far off screen (logical px, longer than a long label): it stays
+/// while any part of it is on screen.
+const EDGE_KEEP_PX: f32 = 512.0;
 /// An opacity this close to 0 or 1 snaps there (float steps).
 const OPACITY_EPS: f32 = 1e-3;
 const NO_PREV: u32 = u32::MAX;
@@ -169,7 +172,13 @@ struct Label {
 
 /// Places labels frame after frame, remembering what it showed.
 pub struct Placer {
-    grid: Grid,
+    /// Collisions per [`Layer`]: place names, street names (with the
+    /// route, markers and UI boxes), icons. See [`Layer::checks`].
+    grids: [Grid; 3],
+    /// Sprites of the place names placed this frame: drawn last, on top.
+    top: Vec<Sprite>,
+    /// Indices in `cands` of candidates not shown last frame (for the cap).
+    unshown: Vec<u32>,
     cands: Vec<Cand>,
     /// Fixed length [`MAX_PLACED_SPRITES`]: placed labels' sprites fill it
     /// from the front, fading labels' from the back; `place` then moves the
@@ -203,7 +212,9 @@ impl Default for Placer {
 impl Placer {
     pub fn new() -> Placer {
         Placer {
-            grid: Grid::new(),
+            grids: [Grid::new(), Grid::new(), Grid::new()],
+            top: Vec::with_capacity(MAX_TOP_SPRITES),
+            unshown: Vec::with_capacity(MAX_FRAME_CANDIDATES),
             cands: Vec::with_capacity(MAX_FRAME_CANDIDATES),
             sprites: vec![BLANK; MAX_PLACED_SPRITES],
             front: 0,
@@ -237,18 +248,24 @@ impl Placer {
         self.placed_keys.clear();
         self.used.clear();
         self.used.resize(self.labels.len(), false);
-        self.grid.reset(cam.width, cam.height);
+        self.top.clear();
+        for g in &mut self.grids {
+            g.reset(cam.width, cam.height);
+        }
         if cam.width > 0 && cam.height > 0 {
             let ratio = cam.effective_pixel_ratio() as f32;
-            self.mark_route(cam, input.route, ratio);
+            // Every layer checks the street grid: the route and the boxes
+            // go there once.
+            let grid = &mut self.grids[Layer::Streets as usize];
+            mark_route(grid, cam, input.route, ratio);
             let finite = |m: &&[f32; 4]| m.iter().all(|v| v.is_finite());
             let markers = input.markers.iter().take(MAX_MARKERS);
             let covered = input.covered.iter().take(MAX_MARKERS - markers.len());
             for m in markers.filter(finite) {
-                self.grid.insert_marker(*m);
+                grid.insert_marker(*m);
             }
             for m in covered.filter(finite) {
-                self.grid.insert_covered(*m);
+                grid.insert_covered(*m);
             }
             self.gather(input, ratio);
             let tiles = input.tiles;
@@ -279,77 +296,24 @@ impl Placer {
                 self.try_place(input, i, ratio);
             }
         }
-        // Fading sprites first, then the placed ones, contiguous.
+        // Fading sprites first, then the placed ones, then the place names,
+        // contiguous.
         let fading = MAX_PLACED_SPRITES - self.back;
         self.sprites.copy_within(self.back.., self.front);
-        self.drawn = self.front + fading;
-        self.sprites[..self.drawn].rotate_right(fading);
+        let below = self.front + fading;
+        self.sprites[..below].rotate_right(fading);
+        self.drawn = below + self.top.len();
+        self.sprites[below..self.drawn].copy_from_slice(&self.top);
         core::mem::swap(&mut self.labels, &mut self.next);
         self.labels.sort_unstable_by_key(|l| (l.key, l.seq));
         &self.sprites[..self.drawn]
     }
 
-    /// Marks the route keep-outs: screen segments (points at least
-    /// [`ROUTE_SIMPLIFY_PX`] apart) grown by the half width plus
-    /// [`ROUTE_CLEARANCE_PX`]. At most [`MAX_ROUTE_SEGMENTS`] segments that
-    /// reach the screen are marked; segments wholly off screen cost nothing
-    /// but the projection.
-    fn mark_route(&mut self, cam: &Camera, route: &[Keepout], ratio: f32) {
-        let min_step = ROUTE_SIMPLIFY_PX * ratio;
-        let mut left = MAX_ROUTE_SEGMENTS;
-        for k in route {
-            let half = if k.half_width_px.is_finite() {
-                k.half_width_px.max(0.0)
-            } else {
-                0.0
-            };
-            let r = half + ROUTE_CLEARANCE_PX * ratio;
-            // Last emitted screen point, and a dropped point to end on.
-            let mut last: Option<[f32; 2]> = None;
-            let mut pending: Option<[f32; 2]> = None;
-            for w in k.points.windows(2) {
-                if left == 0 {
-                    return;
-                }
-                let Some((a, b, a_cut, b_cut)) = clip_depth(cam, w[0], w[1]) else {
-                    flush(&mut self.grid, &mut last, &mut pending, r, &mut left);
-                    last = None;
-                    continue;
-                };
-                let (Some(sa), Some(sb)) = (cam.world_to_screen(a), cam.world_to_screen(b)) else {
-                    flush(&mut self.grid, &mut last, &mut pending, r, &mut left);
-                    last = None;
-                    continue;
-                };
-                if a_cut || last.is_none() {
-                    flush(&mut self.grid, &mut last, &mut pending, r, &mut left);
-                    last = Some(sa);
-                }
-                let from = last.unwrap_or(sa);
-                if b_cut || dist(from, sb) >= min_step {
-                    if left == 0 {
-                        return;
-                    }
-                    if self.grid.insert_capsule(from, sb, r) {
-                        left -= 1;
-                    }
-                    last = Some(sb);
-                    pending = None;
-                } else {
-                    pending = Some(sb);
-                }
-                if b_cut {
-                    last = None;
-                }
-            }
-            flush(&mut self.grid, &mut last, &mut pending, r, &mut left);
-        }
-    }
-
     /// Keeps the candidates that pass the detail filter and have an anchor
     /// on screen (or, for a label already shown, within [`EDGE_KEEP_PX`]
-    /// of it), in tile order, and matches each with the
-    /// previous frame.
+    /// of it), in tile order, and matches each with the previous frame. At
+    /// most [`MAX_FRAME_CANDIDATES`]: past that, a label already shown
+    /// takes the place of a new one kept earlier.
     fn gather(&mut self, input: &PlaceInput, ratio: f32) {
         let cam = input.camera;
         let zoom = cam.pose().zoom as f32;
@@ -360,9 +324,11 @@ impl Placer {
         let (w, h) = (cam.width as f32, cam.height as f32);
         let match_px = LABEL_MATCH_PX * ratio;
         let edge = EDGE_KEEP_PX * ratio;
+        self.unshown.clear();
         for (ti, tile) in input.tiles.iter().enumerate() {
             for (ci, c) in tile.iter().enumerate() {
-                if self.cands.len() >= MAX_FRAME_CANDIDATES {
+                let full = self.cands.len() >= MAX_FRAME_CANDIDATES;
+                if full && self.unshown.is_empty() {
                     return;
                 }
                 if !wanted(c, input.detail, zoom, dest) {
@@ -386,7 +352,7 @@ impl Placer {
                 if !on_screen && !shown {
                     continue;
                 }
-                self.cands.push(Cand {
+                let cand = Cand {
                     tile: ti as u32,
                     idx: ci as u32,
                     anchor: a,
@@ -395,7 +361,19 @@ impl Placer {
                     prev,
                     prev_dist,
                     shown,
-                });
+                };
+                if !full {
+                    if !shown {
+                        self.unshown.push(self.cands.len() as u32);
+                    }
+                    self.cands.push(cand);
+                } else if shown {
+                    // The cap never drops a label on screen: it takes the
+                    // slot of the last new candidate kept.
+                    if let Some(i) = self.unshown.pop() {
+                        self.cands[i as usize] = cand;
+                    }
+                }
             }
         }
     }
@@ -483,8 +461,11 @@ impl Placer {
         };
         // Returning here leaves the previous label untaken: if it was
         // shown it disappears at once (nothing to draw a fade from).
-        let room = self.back - self.front;
-        if !laid || self.label_sprites.len() > room {
+        let layer = Layer::of(c.kind);
+        let room = self.back - self.front - self.top.len();
+        let top_full =
+            layer == Layer::Names && self.top.len() + self.label_sprites.len() > MAX_TOP_SPRITES;
+        if !laid || self.label_sprites.len() > room || top_full {
             return;
         }
 
@@ -495,32 +476,50 @@ impl Placer {
         } else {
             0.0
         };
-        // A label already shown may run past the screen edge: it slides out
-        // with the map instead of fading. A new one shows once it fits on
-        // screen, so a cut label never takes the place of a whole one.
+        // A label already shown stays while any part of it is on screen: it
+        // slides out with the map instead of fading. A new one shows once it
+        // fits on screen, so a cut label never takes the place of a whole
+        // one.
         let was_shown = prev.is_some_and(|p| p.placed);
         let (w, h) = (cam.width as f32, cam.height as f32);
-        let inside = was_shown
-            || self
-                .label_boxes
-                .iter()
-                .all(|b| b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= w && b[3] <= h);
-        let free = !(!c.text.is_empty()
-            && self.repeats(c.key, cand.anchor, LABEL_REPEAT_PX * ratio))
+        let on_screen = |b: &[f32; 4]| b[2] > 0.0 && b[3] > 0.0 && b[0] < w && b[1] < h;
+        let fits = |b: &[f32; 4]| b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= w && b[3] <= h;
+        let inside = if was_shown {
+            self.label_boxes.iter().any(on_screen)
+        } else {
+            self.label_boxes.iter().all(fits)
+        };
+        // House numbers repeat by nature (each street has its 12).
+        let repeats = !c.text.is_empty()
+            && c.kind != LabelKind::HouseNumber
+            && self.repeats(c.key, cand.anchor, LABEL_REPEAT_PX * ratio);
+        let checked = layer.checks();
+        let grids = &self.grids;
+        let hit_by = |covered: bool| {
+            self.label_boxes.iter().any(|b| {
+                checked.iter().any(|l| {
+                    let g = &grids[*l as usize];
+                    if covered {
+                        g.hits(*b, shrink)
+                    } else {
+                        g.hits_besides_covered(*b, shrink)
+                    }
+                })
+            })
+        };
+        let own = &self.grids[layer as usize];
+        let free = !repeats
             && self.boxes.len() + self.label_boxes.len() <= MAX_COLLISION_BOXES
-            && self.grid.fits(&self.label_boxes)
-            && !self
-                .label_boxes
-                .iter()
-                .any(|b| self.grid.hits_besides_covered(*b, shrink));
-        let place = free && inside && !self.label_boxes.iter().any(|b| self.grid.hits(*b, shrink));
+            && own.fits(&self.label_boxes)
+            && !hit_by(false);
+        let place = free && inside && !hit_by(true);
         if free && inside && !place && matches!(c.geom, Geom::Point(_)) {
             // A place or POI hidden only by the UI over the map keeps its
             // spot, so a lesser neighbour does not take it meanwhile and it
             // shows again once uncovered. Street names slide along their
             // road and hold nothing.
             for b in &self.label_boxes {
-                self.grid.insert_rect(*b);
+                self.grids[layer as usize].insert_rect(*b);
             }
         }
 
@@ -535,7 +534,7 @@ impl Placer {
         let start = self.boxes.len() as u32;
         if place {
             for b in &self.label_boxes {
-                self.grid.insert_rect(*b);
+                self.grids[layer as usize].insert_rect(*b);
             }
             self.boxes.extend_from_slice(&self.label_boxes);
             if !c.text.is_empty() {
@@ -547,7 +546,9 @@ impl Placer {
             s.opacity = opacity;
         }
         let n = self.label_sprites.len();
-        if place {
+        if place && layer == Layer::Names {
+            self.top.extend_from_slice(&self.label_sprites);
+        } else if place {
             self.sprites[self.front..self.front + n].copy_from_slice(&self.label_sprites);
             self.front += n;
         } else {
@@ -661,6 +662,95 @@ fn clip_depth(
         Some((a, lerp(cut(da, db)), false, true))
     } else {
         Some((a, b, false, false))
+    }
+}
+
+/// Marks the route keep-outs: screen segments (points at least
+/// [`ROUTE_SIMPLIFY_PX`] apart) grown by the half width plus
+/// [`ROUTE_CLEARANCE_PX`]. At most [`MAX_ROUTE_SEGMENTS`] segments that
+/// reach the screen are marked; segments wholly off screen cost nothing
+/// but the projection.
+fn mark_route(grid: &mut Grid, cam: &Camera, route: &[Keepout], ratio: f32) {
+    let min_step = ROUTE_SIMPLIFY_PX * ratio;
+    let mut left = MAX_ROUTE_SEGMENTS;
+    for k in route {
+        let half = if k.half_width_px.is_finite() {
+            k.half_width_px.max(0.0)
+        } else {
+            0.0
+        };
+        let r = half + ROUTE_CLEARANCE_PX * ratio;
+        // Last emitted screen point, and a dropped point to end on.
+        let mut last: Option<[f32; 2]> = None;
+        let mut pending: Option<[f32; 2]> = None;
+        for w in k.points.windows(2) {
+            if left == 0 {
+                return;
+            }
+            let Some((a, b, a_cut, b_cut)) = clip_depth(cam, w[0], w[1]) else {
+                flush(grid, &mut last, &mut pending, r, &mut left);
+                last = None;
+                continue;
+            };
+            let (Some(sa), Some(sb)) = (cam.world_to_screen(a), cam.world_to_screen(b)) else {
+                flush(grid, &mut last, &mut pending, r, &mut left);
+                last = None;
+                continue;
+            };
+            if a_cut || last.is_none() {
+                flush(grid, &mut last, &mut pending, r, &mut left);
+                last = Some(sa);
+            }
+            let from = last.unwrap_or(sa);
+            if b_cut || dist(from, sb) >= min_step {
+                if left == 0 {
+                    return;
+                }
+                if grid.insert_capsule(from, sb, r) {
+                    left -= 1;
+                }
+                last = Some(sb);
+                pending = None;
+            } else {
+                pending = Some(sb);
+            }
+            if b_cut {
+                last = None;
+            }
+        }
+        flush(grid, &mut last, &mut pending, r, &mut left);
+    }
+}
+
+/// Collision layers. Place names are drawn on top and hide no icon; street
+/// names keep clear of everything; icons (POIs, house numbers) sit under
+/// place names but keep clear of street names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    Names = 0,
+    Streets = 1,
+    Icons = 2,
+}
+
+impl Layer {
+    fn of(k: LabelKind) -> Layer {
+        match k {
+            LabelKind::City | LabelKind::Town | LabelKind::Village | LabelKind::Neighbourhood => {
+                Layer::Names
+            }
+            LabelKind::Street | LabelKind::RoadRef => Layer::Streets,
+            LabelKind::Poi(_) | LabelKind::HouseNumber => Layer::Icons,
+        }
+    }
+
+    /// The grids a label of this layer must keep clear of. The street grid
+    /// holds the route, markers and UI boxes, so every layer checks it.
+    fn checks(self) -> &'static [Layer] {
+        match self {
+            Layer::Names => &[Layer::Names, Layer::Streets],
+            Layer::Streets => &[Layer::Names, Layer::Streets, Layer::Icons],
+            Layer::Icons => &[Layer::Streets, Layer::Icons],
+        }
     }
 }
 
