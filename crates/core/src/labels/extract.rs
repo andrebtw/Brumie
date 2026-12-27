@@ -176,10 +176,20 @@ fn kind_byte(kind: LabelKind) -> u8 {
     }
 }
 
-/// FNV-1a 64 over the kind byte and the text bytes.
-pub(super) fn label_key(kind: LabelKind, text: &str) -> u64 {
+/// FNV-1a 64 over the kind byte and the text bytes, plus the feature id's
+/// bytes for POIs: POIs are told apart by feature (unnamed parkings all
+/// share kind and text), while streets and places keep matching by name
+/// across tiles.
+pub(super) fn label_key(kind: LabelKind, text: &str, feature_id: Option<u64>) -> u64 {
+    let id = match (kind, feature_id) {
+        (LabelKind::Poi(_), Some(id)) => Some(id.to_le_bytes()),
+        _ => None,
+    };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in core::iter::once(kind_byte(kind)).chain(text.bytes()) {
+    for b in core::iter::once(kind_byte(kind))
+        .chain(text.bytes())
+        .chain(id.into_iter().flatten())
+    {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -197,7 +207,7 @@ fn candidate(
     LabelCandidate {
         kind,
         priority,
-        key: label_key(kind, &text),
+        key: label_key(kind, &text, feature_id),
         text,
         geom,
         rank,
@@ -849,8 +859,33 @@ mod tests {
         assert_eq!(a[0].key, b[0].key);
         // The kind is part of the identity.
         assert_ne!(
-            label_key(LabelKind::Street, "Rue Haute"),
-            label_key(LabelKind::City, "Rue Haute")
+            label_key(LabelKind::Street, "Rue Haute", None),
+            label_key(LabelKind::City, "Rue Haute", None)
+        );
+    }
+
+    #[test]
+    fn pois_are_keyed_by_feature() {
+        // Unnamed parkings share kind and text: the feature id tells them
+        // apart, and the same feature keeps its key in another tile.
+        let with_id = |id: u64| {
+            let mut f = poi_feat("parking", "parking", "");
+            f.id = Some(id);
+            f
+        };
+        let out = run(vec![layer("poi", vec![with_id(1), with_id(2)])]);
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0].key, out[1].key);
+        let other = {
+            let l = layer("poi", vec![with_id(1)]);
+            let tile = decode(&encode(&Tile { layers: vec![l] })).unwrap();
+            extract(&tile, TileId { z: 15, x: 1, y: 1 })
+        };
+        assert_eq!(other[0].key, out[0].key);
+        // Streets stay keyed by name, so their anchors match across tiles.
+        assert_eq!(
+            label_key(LabelKind::Street, "Rue Haute", Some(1)),
+            label_key(LabelKind::Street, "Rue Haute", Some(2))
         );
     }
 

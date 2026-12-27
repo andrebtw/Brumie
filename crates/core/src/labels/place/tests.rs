@@ -39,7 +39,7 @@ fn point(kind: LabelKind, priority: u8, text: &str, p: WorldPoint) -> LabelCandi
         geom: Geom::Point(p),
         rank: 0,
         feature_id: None,
-        key: label_key(kind, text),
+        key: label_key(kind, text, None),
     }
 }
 
@@ -63,7 +63,7 @@ fn street(text: &str, pts: &[WorldPoint], anchor_w: f64, z: u8) -> LabelCandidat
         },
         rank: 0,
         feature_id: None,
-        key: label_key(LabelKind::Street, text),
+        key: label_key(LabelKind::Street, text, None),
     }
 }
 
@@ -650,6 +650,36 @@ fn nearest_candidate_keeps_the_shown_label() {
         .map(|l| l.opacity)
         .collect();
     assert_eq!(shown, vec![1.0, 1.0]);
+    assert!(!p.animating());
+}
+
+#[test]
+fn nearby_unnamed_pois_settle() {
+    // Two unnamed parkings 100 px apart (within LABEL_MATCH_PX); the
+    // better-ranked one is blocked by a town. With a still camera the other
+    // must reach opacity 1 and the fades must end (with one key for both it
+    // stayed at 5 % and flickered).
+    let cam = camera();
+    let parking = |s: [f32; 2], rank: u16, id: u64| {
+        let kind = LabelKind::Poi(PoiClass::Parking);
+        LabelCandidate {
+            rank,
+            feature_id: Some(id),
+            key: label_key(kind, "", Some(id)),
+            ..point(kind, 4, "", at(&cam, s))
+        }
+    };
+    let blocked = parking([540.0, 1000.0], 1, 10);
+    let shown = parking([540.0, 1100.0], 5, 11);
+    let town = point(LabelKind::Town, 0, "Riom", at(&cam, [540.0, 1000.0]));
+    let mut o = Opts::new();
+    o.fade_s = FADE;
+    let mut p = Placer::new();
+    let tiles = [town, blocked, shown.clone()];
+    for _ in 0..60 {
+        frame(&mut p, &cam, &[&tiles], &o);
+    }
+    assert_eq!(opacity(&p, shown.key), Some(1.0));
     assert!(!p.animating());
 }
 
