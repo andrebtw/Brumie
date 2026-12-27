@@ -10,7 +10,9 @@ use alloc::sync::Arc;
 use core::fmt;
 
 mod extract;
+mod layout;
 pub use extract::extract;
+pub use layout::{Shaped, Sprite, layout_line, layout_point, shape};
 
 pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_LINE_POINTS: usize = 256;
