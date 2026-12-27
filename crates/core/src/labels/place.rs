@@ -12,14 +12,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::grid::{Grid, MAX_MARKERS};
+use super::grid::Grid;
 use super::layout::{Shaped, Sprite, layout_line, layout_point, shape};
 use super::{
     Detail, Geom, HOUSENUMBER_BROWSE_MIN_ZOOM, HOUSENUMBER_DEST_RADIUS_M,
     HOUSENUMBER_DRIVE_MIN_ZOOM, LABEL_MATCH_PX, LABEL_PADDING_PX, LABEL_REPEAT_PX, LABEL_SCALE_MAX,
     LABEL_SCALE_MIN, LabelCandidate, LabelKind, MAX_COLLISION_BOXES, MAX_FRAME_CANDIDATES,
-    MAX_LABEL_CHARS, MAX_LINE_POINTS, MAX_PLACED_LABELS, MAX_PLACED_SPRITES, MAX_PRICE_CHARS,
-    MAX_PRICE_TAGS, MAX_ROUTE_SEGMENTS, PoiClass, ROUTE_CLEARANCE_PX,
+    MAX_LABEL_CHARS, MAX_LINE_POINTS, MAX_MARKERS, MAX_PLACED_LABELS, MAX_PLACED_SPRITES,
+    MAX_PRICE_CHARS, MAX_PRICE_TAGS, MAX_ROUTE_SEGMENTS, PoiClass, ROUTE_CLEARANCE_PX,
     UNNAMED_PARKING_BROWSE_MIN_ZOOM,
 };
 use crate::atlas::{GlyphAtlas, Rect};
@@ -117,7 +117,8 @@ pub struct PlaceInput<'a> {
     /// pass the detail filter with an anchor on screen are kept.
     pub tiles: &'a [&'a [LabelCandidate]],
     pub route: &'a [Keepout],
-    /// Screen boxes of the puck and the pin (at most 16 are used).
+    /// Screen boxes labels keep clear of: the puck, the pin, the UI drawn
+    /// over the map. The first [`MAX_MARKERS`] are used.
     pub markers: &'a [[f32; 4]],
     pub destination: Option<WorldPoint>,
     pub prices: &'a PriceTags,

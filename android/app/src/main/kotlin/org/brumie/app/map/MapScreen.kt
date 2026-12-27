@@ -30,13 +30,15 @@ object MapDebug {
  *
  * [overlays] is drawn on top of the gesture layer, so its controls stay tappable: the map only
  * gets the touches nothing above it takes. It receives the frame stats overlay (debug builds;
- * draws nothing in release builds) to place where it fits.
+ * draws nothing in release builds) to place where it fits, and the [CoveredAreas] its other
+ * elements mark with [coversMap] so map labels keep clear of them.
  */
 @Composable
 fun MapScreen(
     handle: PackHandle,
     modifier: Modifier = Modifier,
-    overlays: @Composable (frameStats: @Composable (Modifier) -> Unit) -> Unit = {},
+    overlays: @Composable (frameStats: @Composable (Modifier) -> Unit, covered: CoveredAreas) -> Unit =
+        { _, _ -> },
 ) {
     key(handle) {
         val context = LocalContext.current
@@ -45,6 +47,7 @@ fun MapScreen(
         val renderThread = remember {
             RenderThread(map, (context as? Activity)?.let { RefreshRateVote(it) })
         }
+        val covered = remember { CoveredAreas(renderThread::setCovered) }
         val doubleTapSlop = remember { ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat() }
         DisposableEffect(Unit) {
             if (BuildConfig.DEBUG) MapDebug.current = map
@@ -54,7 +57,7 @@ fun MapScreen(
             }
         }
         LaunchedEffect(dark) { renderThread.setDark(dark) }
-        Box(modifier) {
+        Box(modifier.mapOriginFor(covered)) {
             // The surface fills the box (no fixed size), so its px are the gesture layer's px.
             AndroidView(
                 factory = { ctx -> SurfaceView(ctx).apply { holder.addCallback(renderThread) } },
@@ -62,7 +65,7 @@ fun MapScreen(
                 onRelease = { view -> view.holder.removeCallback(renderThread) },
             )
             Box(Modifier.matchParentSize().mapGestures(map, renderThread, doubleTapSlop))
-            overlays { m -> FrameStatsOverlay(map, renderThread, m) }
+            overlays({ m -> FrameStatsOverlay(map, renderThread, m.coversMap(covered)) }, covered)
         }
     }
 }

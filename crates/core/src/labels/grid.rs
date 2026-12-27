@@ -10,14 +10,13 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{MAX_COLLISION_BOXES, MAX_ROUTE_SEGMENTS};
+use super::{MAX_COLLISION_BOXES, MAX_MARKERS, MAX_ROUTE_SEGMENTS};
 
 /// Smallest cell edge, screen px (a little over two glyph heights).
 const MIN_CELL_PX: f32 = 64.0;
 /// Most cells along either axis; bigger screens get bigger cells.
 const MAX_CELLS_PER_AXIS: u32 = 128;
 /// Marker boxes (puck, pin) kept at most.
-pub(crate) const MAX_MARKERS: usize = 16;
 const MAX_ITEMS: usize = MAX_COLLISION_BOXES + MAX_ROUTE_SEGMENTS + MAX_MARKERS;
 /// Cell entries in the pool at most.
 const MAX_ENTRIES: usize = 8 * MAX_ITEMS;

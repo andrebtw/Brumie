@@ -6,6 +6,7 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Choreographer
 import android.view.SurfaceHolder
+import androidx.compose.ui.geometry.Rect
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -13,6 +14,7 @@ import java.util.concurrent.atomic.AtomicLong
 import org.brumie.ffi.InternalException
 import org.brumie.ffi.MapException
 import org.brumie.ffi.MapView
+import org.brumie.ffi.ScreenRect
 
 /**
  * The thread every GPU call of [map] runs on, and the surface callbacks that feed it.
@@ -111,6 +113,13 @@ class RenderThread(
 
     fun setDark(dark: Boolean) {
         handler.post { if (!closed) guarded("setDark") { map.setDark(dark) } }
+        requestFrame()
+    }
+
+    /** The UI over the map, in surface px: labels keep clear of it. Any thread. */
+    fun setCovered(rects: List<Rect>) {
+        val screen = rects.map { ScreenRect(it.left, it.top, it.right, it.bottom) }
+        handler.post { if (!closed) guarded("setCoveredRects") { map.setCoveredRects(screen) } }
         requestFrame()
     }
 

@@ -15,8 +15,8 @@ use brumie_core::style::{LabelPalette, NAV_BLUE, OverlayColors, Rgba, Style};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
     Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
-    render_to_rgba_on, render_to_rgba_with_labels, render_to_rgba_with_overlay,
-    render_to_rgba_with_sprites,
+    render_to_rgba_on, render_to_rgba_with_covered_labels, render_to_rgba_with_labels,
+    render_to_rgba_with_overlay, render_to_rgba_with_sprites,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1055,6 +1055,47 @@ fn labels_browsing_day() {
 #[test]
 fn labels_browsing_night() {
     labels_browsing("labels_browsing_night.png", true);
+}
+
+/// Labels keep clear of the UI drawn over the map: with the top half
+/// covered, the top half is the map without labels, the bottom half still
+/// has labels.
+#[test]
+fn labels_keep_clear_of_covered_boxes() {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 17.0,
+        width: 600,
+        height: 900,
+        pixel_ratio: 1.5,
+        bearing_deg: 0.0,
+        pitch_deg: 0.0,
+    };
+    let style = Style::day();
+    let scene = LabelScene::new();
+    let render = |covered: &[[f32; 4]]| {
+        render_to_rgba_with_covered_labels(
+            &camera,
+            &style,
+            &scene,
+            MapOverlay::default(),
+            Arc::new(fixture_atlas()),
+            Detail::Browsing,
+            fuel_price(),
+            covered,
+        )
+    };
+    let Some(bare) = render_to_rgba_with_overlay(&camera, &style, &scene, MapOverlay::default())
+    else {
+        eprintln!("no adapter, skipping");
+        return;
+    };
+    let half = 600 * 450 * 4;
+    let labelled = render(&[]).unwrap();
+    assert_ne!(labelled[..half], bare[..half], "the top half has labels");
+    let covered = render(&[[0.0, 0.0, 600.0, 450.0]]).unwrap();
+    assert_eq!(covered[..half], bare[..half], "no label under the box");
+    assert_ne!(covered[half..], bare[half..], "labels below the box");
 }
 
 /// Driving, tilted: the route (with casing) crosses Rue Gonod and ends at

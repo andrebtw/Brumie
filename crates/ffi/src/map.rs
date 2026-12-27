@@ -29,7 +29,7 @@ use brumie_core::atlas::GlyphAtlas;
 use brumie_core::labels::Detail;
 use brumie_core::style::Style;
 use brumie_core::view::{Camera, Motion};
-use brumie_render_wgpu::{MapRenderer, TileFeed, TilePrep};
+use brumie_render_wgpu::{MAX_COVERED_BOXES, MapRenderer, TileFeed, TilePrep};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -225,6 +225,15 @@ impl PendingInput {
     }
 }
 
+/// A screen rectangle in surface px: the bounds of UI drawn over the map.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct ScreenRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 struct Inner {
     camera: Camera,
     motion: Motion,
@@ -247,6 +256,8 @@ struct Inner {
     labels_animating: bool,
     /// Prepares tiles off the render thread; spawned on the first attach.
     prep: Option<TilePrep>,
+    /// UI over the map that labels keep clear of, `[x0, y0, x1, y1]` px.
+    covered: Vec<[f32; 4]>,
     /// Errors the device reports on its own; shared with every device made.
     gpu_errors: Arc<GpuErrors>,
     // Field order is drop order: the surface goes before the device.
@@ -353,6 +364,7 @@ impl MapView {
                 last_drawn: None,
                 labels_animating: false,
                 prep: None,
+                covered: Vec::new(),
                 gpu_errors: GpuErrors::new(),
                 surface: None,
                 gpu: None,
@@ -396,6 +408,24 @@ impl MapView {
 
     pub fn set_dark(&self, dark: bool) {
         self.lock().dark = dark;
+    }
+
+    /// The UI drawn over the map (status bar, buttons, attribution), in
+    /// surface px: labels keep clear of it from the next frame on. Replaces
+    /// the previous set; rects that are not finite or empty are dropped, and
+    /// at most `MAX_COVERED_BOXES` (14) are used.
+    pub fn set_covered_rects(&self, rects: Vec<ScreenRect>) {
+        let mut inner = self.lock();
+        inner.covered.clear();
+        inner.covered.extend(
+            rects
+                .iter()
+                .map(|r| [r.left, r.top, r.right, r.bottom])
+                .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1])
+                .take(MAX_COVERED_BOXES),
+        );
+        // The screen may show labels now covered: draw the next frame.
+        inner.last_drawn = None;
     }
 
     /// Applies the gestures queued since the last frame, steps the motion to
@@ -711,6 +741,7 @@ impl Inner {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let style = if self.dark { &self.night } else { &self.day };
+        renderer.set_covered_boxes(&self.covered);
         let outcome = renderer.render(
             &gpu.device,
             &gpu.queue,
@@ -953,6 +984,34 @@ mod tests {
             !skip(drawn, (cam, false), false, true),
             "tile to upload or label fading"
         );
+    }
+
+    #[test]
+    fn covered_rects_are_checked_and_force_a_frame() {
+        let m = map();
+        let r = |left, top, right, bottom| ScreenRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        {
+            let mut inner = m.lock();
+            inner.last_drawn = Some((inner.camera, false));
+        }
+        let mut rects = vec![
+            r(0.0, 0.0, 1080.0, 120.0),
+            r(10.0, 10.0, 10.0, 50.0),
+            r(f32::NAN, 0.0, 5.0, 5.0),
+            r(50.0, 60.0, 40.0, 70.0),
+        ];
+        rects.extend((0..20).map(|i| r(0.0, i as f32, 100.0, 200.0)));
+        m.set_covered_rects(rects);
+        let inner = m.lock();
+        assert_eq!(inner.covered.len(), MAX_COVERED_BOXES);
+        assert_eq!(inner.covered[0], [0.0, 0.0, 1080.0, 120.0]);
+        assert_eq!(inner.covered[1], [0.0, 0.0, 100.0, 200.0]);
+        assert!(inner.last_drawn.is_none(), "the next frame is drawn");
     }
 
     #[test]

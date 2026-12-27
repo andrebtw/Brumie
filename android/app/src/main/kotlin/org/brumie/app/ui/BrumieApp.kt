@@ -14,7 +14,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
@@ -38,7 +41,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.brumie.app.R
+import org.brumie.app.map.CoveredAreas
 import org.brumie.app.map.MapScreen
+import org.brumie.app.map.coversMap
 import org.brumie.app.pack.PackStore
 import org.brumie.app.pack.messageRes
 import org.brumie.ffi.PackHandle
@@ -113,7 +118,8 @@ fun BrumieApp() {
 
 /**
  * The map, full screen, under the status chip (top-left), the frame stats (debug builds,
- * top-right under the chip) and the attribution (bottom-right).
+ * top-right under the chip) and the attribution (bottom-right). Labels keep clear of all of
+ * them and of the status bar.
  */
 @Composable
 private fun MapWithOverlays(
@@ -123,8 +129,8 @@ private fun MapWithOverlays(
     onChange: () -> Unit,
 ) {
     val info = remember(handle) { handle.info() }
-    MapScreen(handle, Modifier.fillMaxSize()) { frameStats ->
-        MapOverlays(info, error, onDismissError, onChange, frameStats)
+    MapScreen(handle, Modifier.fillMaxSize()) { frameStats, covered ->
+        MapOverlays(info, error, onDismissError, onChange, frameStats, covered)
     }
 }
 
@@ -135,19 +141,25 @@ private fun MapOverlays(
     onDismissError: () -> Unit,
     onChange: () -> Unit,
     frameStats: @Composable (Modifier) -> Unit,
+    covered: CoveredAreas,
 ) {
+    Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).coversMap(covered))
     Box(Modifier.fillMaxSize().safeDrawingPadding()) {
         Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)) {
-            PackStatusChip(info)
+            PackStatusChip(info, Modifier.coversMap(covered))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onChange) { Text(stringResource(R.string.pack_change)) }
+                TextButton(onClick = onChange, modifier = Modifier.coversMap(covered)) {
+                    Text(stringResource(R.string.pack_change))
+                }
                 Spacer(Modifier.weight(1f))
                 frameStats(Modifier)
             }
         }
         if (error != null) {
             Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp, start = 16.dp, end = 16.dp),
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = 64.dp, start = 16.dp, end = 16.dp)
+                    .coversMap(covered),
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.errorContainer,
                 contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -158,6 +170,6 @@ private fun MapOverlays(
                 }
             }
         }
-        Attribution(info.attribution, Modifier.align(Alignment.BottomEnd))
+        Attribution(info.attribution, Modifier.align(Alignment.BottomEnd).coversMap(covered))
     }
 }

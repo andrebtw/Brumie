@@ -24,6 +24,8 @@ pub const MAX_FRAME_CANDIDATES: usize = 2048;
 pub const MAX_PLACED_LABELS: usize = 384;
 pub const MAX_PLACED_SPRITES: usize = 8192;
 pub const MAX_COLLISION_BOXES: usize = 4096;
+/// Screen boxes labels keep clear of (puck, pin, UI over the map).
+pub const MAX_MARKERS: usize = 16;
 pub const MAX_ROUTE_SEGMENTS: usize = 2048;
 pub const MAX_PRICE_TAGS: usize = 4096;
 pub const MAX_PRICE_CHARS: usize = 24;

@@ -19,8 +19,8 @@ pub use tessellate::{
 use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, tile_origin, tile_size};
 use brumie_core::labels::{
-    Detail, FADE_MS, Keepout, LabelCandidate, LabelKind, PlaceInput, Placer, PoiClass, PriceTags,
-    Sprite,
+    Detail, FADE_MS, Keepout, LabelCandidate, LabelKind, MAX_MARKERS, PlaceInput, Placer, PoiClass,
+    PriceTags, Sprite,
 };
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::{LabelPalette, Rgba, Style};
@@ -345,7 +345,17 @@ pub struct MapRenderer {
     last_frame: Option<Instant>,
     /// Fixed label time step for tests (see `set_label_frame_time`).
     fixed_label_dt: Option<Duration>,
+    /// Screen boxes of the UI over the map (see `set_covered_boxes`).
+    covered: Vec<[f32; 4]>,
+    /// This frame's marker boxes for the label placement, reused.
+    marker_boxes: Vec<[f32; 4]>,
 }
+
+/// Overlay markers (puck, pin) drawn by the renderer itself; the UI's boxes
+/// take the rest of [`MAX_MARKERS`].
+const DRAWN_MARKERS: usize = 2;
+/// UI boxes over the map that labels keep clear of, at most.
+pub const MAX_COVERED_BOXES: usize = MAX_MARKERS - DRAWN_MARKERS;
 
 /// Where the labels of one visible tile come from: the cached tile whose
 /// mesh is drawn there, and the requested tile (an ancestor standing in
@@ -379,7 +389,7 @@ struct OverlayDraws {
     /// Index count of the whole screen mesh.
     screen: u32,
     /// Screen boxes of the drawn pin and puck, for the label placement.
-    markers: [[f32; 4]; 2],
+    markers: [[f32; 4]; DRAWN_MARKERS],
     marker_count: usize,
 }
 
@@ -530,7 +540,23 @@ impl MapRenderer {
             keepout_half_logical: Vec::new(),
             last_frame: None,
             fixed_label_dt: None,
+            covered: Vec::with_capacity(MAX_COVERED_BOXES),
+            marker_boxes: Vec::with_capacity(MAX_MARKERS),
         }
+    }
+
+    /// Screen boxes `[x0, y0, x1, y1]` (px) of the UI drawn over the map
+    /// (status bar, buttons, attribution): labels keep clear of them. Boxes
+    /// that are not finite or have no area are dropped; the first
+    /// [`MAX_COVERED_BOXES`] are kept. Replaces the previous set.
+    pub fn set_covered_boxes(&mut self, boxes: &[[f32; 4]]) {
+        self.covered.clear();
+        self.covered.extend(
+            boxes
+                .iter()
+                .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1])
+                .take(MAX_COVERED_BOXES),
+        );
     }
 
     /// Which labels show: [`Detail::Browsing`] (the default) or the
@@ -670,7 +696,7 @@ impl MapRenderer {
         }
         let mut mesh = screen_mesh(camera, background);
         let haze = mesh.indices.len() as u32;
-        let mut markers = [[0.0; 4]; 2];
+        let mut markers = [[0.0; 4]; DRAWN_MARKERS];
         let mut marker_count = 0;
         let pin = self.overlay.pin.map(|p| overlay::pin_mesh(camera, p));
         let puck = self.overlay.puck.map(|p| overlay::puck_mesh(camera, p));
@@ -1010,6 +1036,10 @@ impl MapRenderer {
                         }
                     })
                     .collect();
+                self.marker_boxes.clear();
+                self.marker_boxes
+                    .extend_from_slice(&overlays.markers[..overlays.marker_count]);
+                self.marker_boxes.extend_from_slice(&self.covered);
                 let input = PlaceInput {
                     camera,
                     atlas: &atlas,
@@ -1017,7 +1047,7 @@ impl MapRenderer {
                     detail: self.label_detail,
                     tiles: &tiles,
                     route: &self.keepouts,
-                    markers: &overlays.markers[..overlays.marker_count],
+                    markers: &self.marker_boxes,
                     destination: self.overlay.pin,
                     prices: &self.prices,
                     dt_s,
@@ -1315,6 +1345,7 @@ pub fn render_to_rgba_with_sprites(
         sprites,
         detail: Detail::Browsing,
         prices: PriceTags::default(),
+        covered: Vec::new(),
     });
     render_headless_with(
         HeadlessBackend::Vulkan,
@@ -1337,11 +1368,28 @@ pub fn render_to_rgba_with_labels(
     detail: Detail,
     prices: PriceTags,
 ) -> Option<Vec<u8>> {
+    render_to_rgba_with_covered_labels(camera, style, source, overlay, atlas, detail, prices, &[])
+}
+
+/// [`render_to_rgba_with_labels`] with `covered` given to
+/// [`MapRenderer::set_covered_boxes`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_to_rgba_with_covered_labels(
+    camera: &Camera,
+    style: &Style,
+    source: &dyn TileSource,
+    overlay: MapOverlay,
+    atlas: Arc<GlyphAtlas>,
+    detail: Detail,
+    prices: PriceTags,
+    covered: &[[f32; 4]],
+) -> Option<Vec<u8>> {
     let labels = Some(HeadlessLabels {
         atlas,
         sprites: Vec::new(),
         detail,
         prices,
+        covered: covered.to_vec(),
     });
     render_headless_with(
         HeadlessBackend::Vulkan,
@@ -1360,6 +1408,8 @@ struct HeadlessLabels {
     sprites: Vec<Sprite>,
     detail: Detail,
     prices: PriceTags,
+    /// Given to [`MapRenderer::set_covered_boxes`].
+    covered: Vec<[f32; 4]>,
 }
 
 fn render_headless(
@@ -1391,6 +1441,7 @@ fn render_headless_with(
             renderer.set_label_detail(l.detail);
             renderer.set_price_tags(l.prices);
             renderer.set_label_fade(Duration::ZERO);
+            renderer.set_covered_boxes(&l.covered);
         }
         renderer.render(
             device,
