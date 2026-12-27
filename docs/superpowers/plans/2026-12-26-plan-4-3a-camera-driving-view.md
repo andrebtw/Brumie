@@ -378,6 +378,6 @@
 - [ ] **Step 1: Write the failing tests** (pure functions in `app.rs` / `drive_ui.rs`): `camera_keys_map` (`c q e r f x` map to their actions, and are text while the search box is open), `drag_leaves_follow_mode`, `drive_pose_uses_sim_clock` (at time speed 4, `pose(now)` advances 4× faster than at 1).
 - [ ] **Step 2: Run** `cargo test -p brumie-viewer` — Expected: FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** all end-of-task checks, then `cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack`: start a simulated drive (`d`), check follow mode, the puck gliding with no jumps at 1 Hz fixes, the trail turning grey behind it, rotate/tilt keys, Shift-drag, `c` to come back to follow, night mode (`n`), a missed turn (`w`).
+- [ ] **Step 4: Run** all end-of-task checks, then `cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack --key keys/dev.pub --key-id 0`: start a simulated drive (`d`), check follow mode, the puck gliding with no jumps at 1 Hz fixes, the trail turning grey behind it, rotate/tilt keys, Shift-drag, `c` to come back to follow, night mode (`n`), a missed turn (`w`).
 - [ ] **Step 5: Owner check.** Ask the owner to try the same in the viewer and the phone build from Task 8 (rotate, tilt, colors, no stutter). Record their verdict and any tuning asks in `plan-4-deferred.md` under "Plan 4.3a". Tuning the zoom curve, widths or constants is a follow-up commit, not a re-plan.
 - [ ] **Step 6: Commit** — `feat(viewer): follow mode, smooth puck and trail in simulated drives`.

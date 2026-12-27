@@ -352,7 +352,7 @@ Owner check, all **pending owner check** (nothing below has been tried by
 the owner yet; no result is recorded). The viewer was built in release but
 not run by the implementer (no way to see the window).
 
-Viewer (`cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack`,
+Viewer (`cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack --key keys/dev.pub --key-id 0`,
 simulated drive with `d`):
 - Follow mode on at drive start: puck low on the screen, heading up, tilted
   to 50°; the camera glides in rather than snapping. Pending owner check.

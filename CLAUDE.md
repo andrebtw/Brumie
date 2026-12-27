@@ -143,6 +143,7 @@ cargo test -p brumie-ffi --features dev-key
 cargo build -p brumie-core --target riscv32imafc-unknown-none-elf
 cargo clippy --workspace -- -D warnings
 cargo fmt --check
+cargo run --release -p brumie-viewer -- data/puy-de-dome.brumiepack --key keys/dev.pub --key-id 0
 cd crates/core && cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=60
 ```
 
