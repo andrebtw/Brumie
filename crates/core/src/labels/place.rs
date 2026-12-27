@@ -43,10 +43,9 @@ const LABEL_BOXES_CAP: usize = 2 * MAX_LABEL_CHARS;
 const LINE_SIDE_POINTS: usize = MAX_LINE_POINTS / 2;
 /// Earth's equator length, m (Web Mercator sphere).
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
-/// Labels whose anchor is this far off screen (logical px) are laid out
-/// only to hold their spot: one coming into view is not beaten by a lesser
-/// label that showed first.
-const EDGE_RESERVE_PX: f32 = 128.0;
+/// A label already shown stays while its anchor is at most this far off
+/// screen (logical px): it slides out with the map instead of fading.
+const EDGE_KEEP_PX: f32 = 128.0;
 /// An opacity this close to 0 or 1 snaps there (float steps).
 const OPACITY_EPS: f32 = 1e-3;
 const NO_PREV: u32 = u32::MAX;
@@ -348,8 +347,8 @@ impl Placer {
     }
 
     /// Keeps the candidates that pass the detail filter and have an anchor
-    /// on screen or within [`EDGE_RESERVE_PX`] of it (those only hold their
-    /// spot, see `try_place`), in tile order, and matches each with the
+    /// on screen (or, for a label already shown, within [`EDGE_KEEP_PX`]
+    /// of it), in tile order, and matches each with the
     /// previous frame.
     fn gather(&mut self, input: &PlaceInput, ratio: f32) {
         let cam = input.camera;
@@ -360,7 +359,7 @@ impl Placer {
         });
         let (w, h) = (cam.width as f32, cam.height as f32);
         let match_px = LABEL_MATCH_PX * ratio;
-        let edge = EDGE_RESERVE_PX * ratio;
+        let edge = EDGE_KEEP_PX * ratio;
         for (ti, tile) in input.tiles.iter().enumerate() {
             for (ci, c) in tile.iter().enumerate() {
                 if self.cands.len() >= MAX_FRAME_CANDIDATES {
@@ -375,11 +374,18 @@ impl Placer {
                 let Some(a) = cam.world_to_screen(world) else {
                     continue;
                 };
-                if !(a[0] >= -edge && a[1] >= -edge && a[0] <= w + edge && a[1] <= h + edge) {
+                let on_screen = a[0] >= 0.0 && a[1] >= 0.0 && a[0] <= w && a[1] <= h;
+                if !on_screen
+                    && !(a[0] >= -edge && a[1] >= -edge && a[0] <= w + edge && a[1] <= h + edge)
+                {
                     continue;
                 }
                 let (prev, prev_dist) = self.find_prev(c.key, a, match_px);
                 let shown = prev != NO_PREV && self.labels[prev as usize].placed;
+                // Past the edge, only a label already shown goes on.
+                if !on_screen && !shown {
+                    continue;
+                }
                 self.cands.push(Cand {
                     tile: ti as u32,
                     idx: ci as u32,
@@ -482,7 +488,6 @@ impl Placer {
             return;
         }
 
-        let (w, h) = (cam.width as f32, cam.height as f32);
         // Collision hysteresis: a label shown last frame keeps its place
         // while only its padding touches another label.
         let shrink = if prev.is_some_and(|p| p.placed) {
@@ -490,11 +495,16 @@ impl Placer {
         } else {
             0.0
         };
-        let inside = self
-            .label_boxes
-            .iter()
-            .all(|b| b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= w && b[3] <= h);
-        // Free but for the UI over the map and the screen edge.
+        // A label already shown may run past the screen edge: it slides out
+        // with the map instead of fading. A new one shows once it fits on
+        // screen, so a cut label never takes the place of a whole one.
+        let was_shown = prev.is_some_and(|p| p.placed);
+        let (w, h) = (cam.width as f32, cam.height as f32);
+        let inside = was_shown
+            || self
+                .label_boxes
+                .iter()
+                .all(|b| b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= w && b[3] <= h);
         let free = !(!c.text.is_empty()
             && self.repeats(c.key, cand.anchor, LABEL_REPEAT_PX * ratio))
             && self.boxes.len() + self.label_boxes.len() <= MAX_COLLISION_BOXES
@@ -504,11 +514,11 @@ impl Placer {
                 .iter()
                 .any(|b| self.grid.hits_besides_covered(*b, shrink));
         let place = free && inside && !self.label_boxes.iter().any(|b| self.grid.hits(*b, shrink));
-        if free && !place && matches!(c.geom, Geom::Point(_)) {
-            // A place or POI hidden only by the UI or the screen edge keeps
-            // its spot, so a lesser neighbour does not take it meanwhile
-            // and it shows again once uncovered. Street names slide along
-            // their road and hold nothing.
+        if free && inside && !place && matches!(c.geom, Geom::Point(_)) {
+            // A place or POI hidden only by the UI over the map keeps its
+            // spot, so a lesser neighbour does not take it meanwhile and it
+            // shows again once uncovered. Street names slide along their
+            // road and hold nothing.
             for b in &self.label_boxes {
                 self.grid.insert_rect(*b);
             }

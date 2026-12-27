@@ -215,8 +215,12 @@ fn no_two_placed_labels_overlap() {
             }
         }
     }
-    for b in p.shown_boxes() {
-        assert!(b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= 1080.0 && b[3] <= 2340.0);
+    // Labels may run past the edge, but every one reaches the screen or
+    // anchors within the edge margin.
+    let m = EDGE_KEEP_PX * RATIO;
+    for l in &shown {
+        let a = l.anchor;
+        assert!(a[0] >= -m && a[1] >= -m && a[0] <= 1080.0 + m && a[1] <= 2340.0 + m);
     }
 }
 
@@ -662,40 +666,41 @@ fn a_label_under_the_ui_keeps_its_spot_not_under_the_pin() {
 }
 
 #[test]
-fn a_label_entering_from_the_edge_keeps_its_spot() {
-    // The city's anchor is just left of the screen: its box is cut by the
-    // edge, so it does not show, but the town overlapping it must wait.
+fn a_new_label_cut_by_the_edge_waits() {
+    // Its anchor is on screen but its text runs past the left edge: a new
+    // label waits until it fits, so another anchor of the same street (or
+    // a neighbour) shows whole instead.
     let cam = camera();
-    let city = LabelCandidate {
-        rank: 1,
-        ..point(
-            LabelKind::City,
-            0,
-            "Clermont-Ferrand",
-            at(&cam, [-20.0, 1000.0]),
-        )
-    };
-    let town = LabelCandidate {
-        rank: 5,
-        ..point(LabelKind::Town, 0, "Cournon", at(&cam, [60.0, 1040.0]))
-    };
-    let tiles: [&[LabelCandidate]; 1] = [&[city.clone(), town.clone()]];
+    let cut = point(
+        LabelKind::Town,
+        0,
+        "Clermont-Ferrand",
+        at(&cam, [10.0, 1000.0]),
+    );
     let mut p = Placer::new();
-    frame(&mut p, &cam, &tiles, &Opts::new());
-    assert!(!placed(&p, city.key) && !placed(&p, town.key));
-    // Far beyond the edge, the city no longer holds anything.
-    let far = LabelCandidate {
-        rank: 1,
-        ..point(
-            LabelKind::City,
-            0,
-            "Clermont-Ferrand",
-            at(&cam, [-2000.0, 1000.0]),
-        )
-    };
+    frame(&mut p, &cam, &[core::slice::from_ref(&cut)], &Opts::new());
+    assert!(!placed(&p, cut.key));
+}
+
+#[test]
+fn a_label_at_the_edge_stays_while_panning_out() {
+    // A street name sliding past the right edge stays shown (no fade).
+    let mut cam = camera();
+    let c = street_px(&cam, "Rue Blatin", [700.0, 1000.0], [1060.0, 1000.0]);
+    let mut o = Opts::new();
+    o.fade_s = FADE;
     let mut p = Placer::new();
-    frame(&mut p, &cam, &[&[far, town.clone()]], &Opts::new());
-    assert!(placed(&p, town.key));
+    for _ in 0..30 {
+        frame(&mut p, &cam, &[core::slice::from_ref(&c)], &o);
+    }
+    assert_eq!(opacity(&p, c.key), Some(1.0));
+    // Pan 10 px a frame until the text runs 150 px past the edge.
+    let ppx = 1.0 / (256.0 * libm::exp2(cam.zoom) * cam.pixel_ratio);
+    for _ in 0..15 {
+        cam.center.x -= 10.0 * ppx;
+        frame(&mut p, &cam, &[core::slice::from_ref(&c)], &o);
+    }
+    assert_eq!(opacity(&p, c.key), Some(1.0), "still shown at the edge");
 }
 
 #[test]
