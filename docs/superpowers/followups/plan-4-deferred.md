@@ -473,5 +473,44 @@ Seen on the phone, for the owner's tuning pass:
 - The Clermont-Ferrand city label is absent at z12-13 over the city.
 - Parking disc `#3D63C9` is close to police blue (plan writer's call).
 
+Final whole-branch review (2026-12-27): ready to merge, no Critical or
+Important findings. It could not reproduce the missing Clermont-Ferrand label
+in core (placed at z11.5-14 in a probe); likely under the chrome or stats
+overlay: re-check with the overlay hidden.
+
+Carry-overs (not blocking):
+- Before France-wide pack builds: a glyph outside the atlas record limits
+  fails the whole pack build (`crates/packer/src/atlas.rs`); skip it and list
+  it in the stats instead.
+- Before phone driving (4.4): `set_overlay` clones every avoided route line
+  each call and `Placer::mark_route` projects every route point each frame;
+  clip routes to the view first.
+- The frame cap (`MAX_FRAME_CANDIDATES`) fills nearest tile first, not by
+  priority: at z14 over Clermont 2 474 candidates had anchors on screen, so
+  the farthest tiles can lose labels at the edges. Merge tiles by priority.
+- A hostile tile could still keep about 2 MB of line points (signed packs
+  only); a per-tile point budget would close it.
+- Halo wider than the SDF spread fills the quad (`render-wgpu/src/text.rs`);
+  unreachable with the current palette, guard it when themes arrive.
+- Smaller deferred items from the task reviews: the viewer overwrites the
+  drawn pose with `None` before the first fix; the day/night label palette is
+  picked by comparing backgrounds (`style.rs`); rank sorts before the
+  distance to a shown label; stand-in candidates are cloned per frame;
+  vanished candidates pop out without a fade; the zoom-crossing and tilted
+  reference tests are loose; the `reference.rs` doc names Rue Gonod for
+  Boulevard Lafayette.
+
+Rulings made during execution (owner can revert any):
+- Root `Cargo.toml` gets dev `opt-level = 3` for brumie-packer, rustybuzz
+  and ttf-parser (debug atlas builds took 11 s; workspace tests 2 min → 1 min).
+- Label line geometry is shared per piece (`Arc<[WorldPoint]>`) instead of
+  copied per anchor, and `Geom::Line` carries its tile zoom `z`.
+- Extraction also drops zero-width and format characters (U+200B etc.).
+- All label px constants are logical px times the pixel ratio.
+- The Placer keeps a shown label against grazing neighbours (collision
+  hysteresis: its boxes are shrunk by the padding), not in the plan.
+- Empty-text keys (unnamed fuel/parking) are exempt from the repeat rule.
+- Line labels' off-screen check lives in the Placer, not `layout_line`.
+
 Owner check (viewer drive with driving detail and `p` prices, phone by
 hand): pending.
