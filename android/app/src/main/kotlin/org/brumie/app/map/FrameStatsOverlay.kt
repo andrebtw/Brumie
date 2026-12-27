@@ -29,7 +29,8 @@ private const val REFRESH_MS = 250L
 
 /**
  * Debug builds only: frame rate, 95th percentile frame interval and 95th percentile time spent
- * in `renderFrame`, over the last 120 frames. Timings only, nothing about what is on the map.
+ * in `renderFrame` and in label placement, over the last 120 frames. Timings only, nothing about
+ * what is on the map.
  *
  * It checks 4 times a second while the activity is resumed and reads the stats (without
  * waiting for the render thread) only if a frame ran since the last read. It never asks for a
@@ -66,4 +67,11 @@ fun FrameStatsOverlay(map: MapView, frames: RenderThread, modifier: Modifier = M
 }
 
 private fun format(s: FrameStats): String =
-    String.format(Locale.ROOT, "%.0f fps · p95 %.1f ms · cpu %.1f ms", s.fps, s.p95IntervalMs, s.p95RenderMs)
+    String.format(
+        Locale.ROOT,
+        "%.0f fps · p95 %.1f ms · cpu %.1f ms · labels %.1f ms",
+        s.fps,
+        s.p95IntervalMs,
+        s.p95RenderMs,
+        s.p95LabelMs,
+    )

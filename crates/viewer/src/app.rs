@@ -7,7 +7,9 @@ use crate::drive_ui::{Drive, DriveKey};
 use crate::overlay::{Overlay, attribution_text, status_line};
 use crate::routing_ui::{CardView, ChoicesRequest, RouteUi, UiKey};
 use crate::search_ui::{SearchKey, SearchOutcome, SearchUi};
+use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{project, unproject};
+use brumie_core::labels::{Detail, PriceTags};
 use brumie_core::style::Style;
 use brumie_core::view::{Camera, CameraPose, EASE_S, FollowCamera, Motion};
 use brumie_host::{Job, JobResult, LoadedPack, RoutingWorkers};
@@ -103,6 +105,38 @@ fn drag_camera(camera: &mut Camera, follow: &mut Follow, dx: f64, dy: f64, shift
     }
 }
 
+/// Label detail: the everyday subset while a drive runs, all of it otherwise.
+fn label_detail(driving: bool) -> Detail {
+    if driving {
+        Detail::Driving
+    } else {
+        Detail::Browsing
+    }
+}
+
+/// Sample fuel prices for the `p` key (made-up text, to look at the price
+/// pills): alternate stations get a fresh price, the others an old one. No
+/// prices while `on` is false.
+fn sample_prices(fuel_ids: &[u64], on: bool) -> PriceTags {
+    if !on {
+        return PriceTags::default();
+    }
+    PriceTags::new(
+        fuel_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let text = if i % 2 == 0 {
+                    "1,79 €"
+                } else {
+                    "1,85 € · 3 j"
+                };
+                (id, text.to_string())
+            })
+            .collect(),
+    )
+}
+
 /// What wakes the event loop besides the window.
 #[derive(Debug)]
 pub enum UserEvent {
@@ -124,6 +158,12 @@ struct Gfx {
 
 pub struct App {
     pack: Arc<LoadedPack>,
+    /// Parsed once at startup; `None` when the pack has none (no labels).
+    atlas: Option<Arc<GlyphAtlas>>,
+    /// `p`: sample fuel prices shown.
+    sample_prices: bool,
+    /// The fuel ids the current price tags were made for.
+    priced_ids: Vec<u64>,
     workers: RoutingWorkers,
     tiles: TilePrep,
     status: String,
@@ -167,6 +207,9 @@ impl App {
                 bearing_deg: 0.0,
                 pitch_deg: 0.0,
             },
+            atlas: pack.atlas().map(Arc::new),
+            sample_prices: false,
+            priced_ids: Vec::new(),
             pack,
             workers,
             tiles,
@@ -263,7 +306,10 @@ impl App {
             config.height,
             window.scale_factor()
         );
-        let map = MapRenderer::new(&device, config.format);
+        let mut map = MapRenderer::new(&device, config.format);
+        if let Some(atlas) = &self.atlas {
+            map.set_atlas(&device, &queue, atlas.clone());
+        }
         let overlay = Overlay::new(&device, config.format);
         Ok(Gfx {
             window,
@@ -351,8 +397,16 @@ impl App {
         } else {
             &self.day
         };
+        g.map.set_label_detail(label_detail(self.drive.is_some()));
+        if self.sample_prices {
+            let ids = g.map.fuel_feature_ids();
+            if ids != self.priced_ids {
+                g.map.set_price_tags(sample_prices(&ids, true));
+                self.priced_ids = ids;
+            }
+        }
         // Tiles are prepared on the worker; the loop wakes when one is done.
-        g.map.render(
+        let outcome = g.map.render(
             &g.device,
             &g.queue,
             &view,
@@ -381,6 +435,7 @@ impl App {
             || follow_busy
             || motion_active
             || g.map.has_ready_tiles(&self.tiles)
+            || outcome.labels_animating
         {
             g.window.request_redraw();
         } else {
@@ -579,6 +634,16 @@ impl App {
                 // The route casing has a color for each.
                 self.routes_changed();
             }
+            KeyAction::TogglePrices => {
+                self.sample_prices = !self.sample_prices;
+                if let Some(g) = self.gfx.as_mut()
+                    && !self.sample_prices
+                {
+                    g.map.set_price_tags(PriceTags::default());
+                    self.priced_ids.clear();
+                }
+                self.request_redraw();
+            }
             KeyAction::Camera(key) => self.camera_key(key),
             KeyAction::Drive(DriveKey::StartStop) => self.start_stop(),
             KeyAction::Drive(key) => self.drive_key(key),
@@ -659,6 +724,8 @@ enum KeyAction<'a> {
     /// A named key for the open box.
     Search(SearchKey),
     ToggleNight,
+    /// `p`: sample fuel prices on or off.
+    TogglePrices,
     Route(UiKey),
     Drive(DriveKey),
     Camera(CameraKey),
@@ -690,6 +757,8 @@ fn route_key<'a>(
         KeyAction::Open
     } else if c.eq_ignore_ascii_case("n") {
         KeyAction::ToggleNight
+    } else if c.eq_ignore_ascii_case("p") {
+        KeyAction::TogglePrices
     } else if let Some(k) = drive_key(c) {
         KeyAction::Drive(k)
     } else if let Some(k) = camera_key(c) {
@@ -845,6 +914,32 @@ impl ApplicationHandler<UserEvent> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_key_toggles_samples() {
+        assert_eq!(route_key(false, None, Some("p")), KeyAction::TogglePrices);
+        assert_eq!(route_key(false, None, Some("P")), KeyAction::TogglePrices);
+        // Typed into the search box it is text.
+        assert_eq!(route_key(true, None, Some("p")), KeyAction::SearchText("p"));
+        // Still works during a drive.
+        assert_eq!(
+            while_driving(KeyAction::TogglePrices),
+            KeyAction::TogglePrices
+        );
+        let off = sample_prices(&[10, 11, 12], false);
+        assert_eq!(off.get(10), None);
+        let on = sample_prices(&[10, 11, 12], true);
+        assert_eq!(on.get(10), Some("1,79 €"));
+        assert_eq!(on.get(11), Some("1,85 € · 3 j"));
+        assert_eq!(on.get(12), Some("1,79 €"));
+        assert_eq!(on.get(99), None);
+    }
+
+    #[test]
+    fn drive_sets_driving_detail() {
+        assert_eq!(label_detail(true), Detail::Driving);
+        assert_eq!(label_detail(false), Detail::Browsing);
+    }
 
     #[test]
     fn route_screen_keys() {

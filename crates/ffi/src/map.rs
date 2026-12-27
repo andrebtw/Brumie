@@ -25,6 +25,8 @@
 use crate::gpu_errors::{self, GpuErrorKind, GpuErrors};
 use crate::pack::PackHandle;
 use crate::stats::{FrameStats, FrameTimer};
+use brumie_core::atlas::GlyphAtlas;
+use brumie_core::labels::Detail;
 use brumie_core::style::Style;
 use brumie_core::view::{Camera, Motion};
 use brumie_render_wgpu::{MapRenderer, TileFeed, TilePrep};
@@ -227,6 +229,8 @@ struct Inner {
     camera: Camera,
     motion: Motion,
     dark: bool,
+    /// The pack's glyph atlas, parsed once; `None` draws no labels.
+    atlas: Option<Arc<GlyphAtlas>>,
     day: Style,
     night: Style,
     /// Time of the previous frame while something animates; `None` after
@@ -238,6 +242,9 @@ struct Inner {
     /// screen; `None` when the screen content is unknown (after an attach, a
     /// resize or a device recovery).
     last_drawn: Option<(Camera, bool)>,
+    /// The last frame left a label fading: draw again even if nothing else
+    /// changed.
+    labels_animating: bool,
     /// Prepares tiles off the render thread; spawned on the first attach.
     prep: Option<TilePrep>,
     /// Errors the device reports on its own; shared with every device made.
@@ -284,7 +291,12 @@ impl AttachedSurface {
 /// What drawing one frame gave.
 enum Drawn {
     /// A frame was presented; `pending` tiles still wait for a later frame.
-    Frame { pending: usize },
+    Frame {
+        pending: usize,
+        /// A label is fading: the next frame must be drawn.
+        animating: bool,
+        label_ms: f32,
+    },
     /// Nothing changed since the last frame: it was not drawn.
     Skipped,
     /// No texture this time, but the next frame should get one.
@@ -326,17 +338,20 @@ impl MapView {
             bearing_deg: 0.0,
             pitch_deg: 0.0,
         };
+        let atlas = pack.loaded().atlas().map(Arc::new);
         Arc::new(MapView {
             pack,
             inner: Mutex::new(Inner {
                 camera,
                 motion: Motion::idle(),
                 dark,
+                atlas,
                 day: Style::day(),
                 night: Style::night(),
                 previous_frame_nanos: None,
                 failed_acquires: 0,
                 last_drawn: None,
+                labels_animating: false,
                 prep: None,
                 gpu_errors: GpuErrors::new(),
                 surface: None,
@@ -386,7 +401,7 @@ impl MapView {
     /// Applies the gestures queued since the last frame, steps the motion to
     /// `frame_time_nanos` (Choreographer frame time) and draws a frame if a
     /// surface is attached. Returns true while another frame is needed: a
-    /// motion is running or tiles are still pending. Without a surface
+    /// motion is running, tiles are still pending or a label is fading. Without a surface
     /// nothing is drawn and no tile can be pending.
     ///
     /// A drawn frame is recorded in the frame stats: the interval since the
@@ -409,9 +424,11 @@ impl MapView {
             let drawn = inner.draw(input != PendingInput::NONE);
             let tiles_in_flight = inner.prep.as_ref().is_some_and(|p| p.in_flight() > 0);
             let more = match drawn {
-                Drawn::Frame { pending } => {
+                Drawn::Frame {
+                    pending, animating, ..
+                } => {
                     inner.failed_acquires = 0;
-                    pending > 0 || tiles_in_flight
+                    frame_needs_more(pending, tiles_in_flight, animating)
                 }
                 Drawn::Skipped => tiles_in_flight,
                 Drawn::Retry => {
@@ -420,12 +437,19 @@ impl MapView {
                 }
                 Drawn::Nothing => false,
             } || inner.motion.is_active();
+            inner.labels_animating = matches!(
+                drawn,
+                Drawn::Frame {
+                    animating: true,
+                    ..
+                }
+            );
             inner.previous_frame_nanos = more.then_some(frame_time_nanos);
             (drawn, more)
         };
-        if let Drawn::Frame { .. } = drawn {
+        if let Drawn::Frame { label_ms, .. } = drawn {
             let render_ms = started.elapsed().as_secs_f32() * 1000.0;
-            self.timer().record(frame_time_nanos, render_ms);
+            self.timer().record(frame_time_nanos, render_ms, label_ms);
         }
         more
     }
@@ -587,7 +611,12 @@ impl Inner {
             .as_ref()
             .is_none_or(|r| r.format() != config.format)
         {
-            gpu.renderer = Some(MapRenderer::new(&gpu.device, config.format));
+            gpu.renderer = Some(new_renderer(
+                &gpu.device,
+                &gpu.queue,
+                config.format,
+                self.atlas.as_ref(),
+            ));
         }
         let mut attached = AttachedSurface {
             surface,
@@ -622,7 +651,12 @@ impl Inner {
         gpu.device = device;
         gpu.queue = queue;
         if let Some(s) = self.surface.as_mut() {
-            gpu.renderer = Some(MapRenderer::new(&gpu.device, s.config.format));
+            gpu.renderer = Some(new_renderer(
+                &gpu.device,
+                &gpu.queue,
+                s.config.format,
+                self.atlas.as_ref(),
+            ));
             s.configure(&gpu.device);
         }
     }
@@ -663,7 +697,7 @@ impl Inner {
             self.last_drawn,
             (self.camera, self.dark),
             input_applied || self.motion.is_active(),
-            renderer.has_ready_tiles(prep),
+            renderer.has_ready_tiles(prep) || self.labels_animating,
         ) {
             return Drawn::Skipped;
         }
@@ -703,8 +737,32 @@ impl Inner {
         self.last_drawn = Some((self.camera, self.dark));
         Drawn::Frame {
             pending: outcome.pending_tiles,
+            animating: outcome.labels_animating,
+            label_ms: outcome.label_micros as f32 / 1000.0,
         }
     }
+}
+
+/// A renderer for `format`, browsing detail, with the pack's atlas (if it has
+/// one) uploaded.
+fn new_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    atlas: Option<&Arc<GlyphAtlas>>,
+) -> MapRenderer {
+    let mut renderer = MapRenderer::new(device, format);
+    if let Some(atlas) = atlas {
+        renderer.set_atlas(device, queue, atlas.clone());
+    }
+    renderer.set_label_detail(Detail::Browsing);
+    renderer
+}
+
+/// Whether the frame loop must go on after a drawn frame: tiles wait, or a
+/// label is still fading.
+fn frame_needs_more(pending: usize, tiles_in_flight: bool, labels_animating: bool) -> bool {
+    pending > 0 || tiles_in_flight || labels_animating
 }
 
 /// A device and queue from `adapter`, reporting uncaptured errors to
@@ -884,6 +942,23 @@ mod tests {
         assert!(!skip(drawn, (cam, true), false, false), "style changed");
         assert!(!skip(drawn, (cam, false), true, false), "input or motion");
         assert!(!skip(drawn, (cam, false), false, true), "tile to upload");
+    }
+
+    #[test]
+    fn fixture_map_view_has_labels() {
+        assert!(map().lock().atlas.is_some());
+    }
+
+    #[test]
+    fn animating_labels_keep_frames_coming() {
+        // A still map with a fading label asks for another frame, and the
+        // frame is not skipped as unchanged; once the fade ends it stops.
+        assert!(frame_needs_more(0, false, true));
+        assert!(!frame_needs_more(0, false, false));
+        let cam = camera(&sized_map());
+        let drawn = Some((cam, false));
+        assert!(!Inner::can_skip(drawn, (cam, false), false, true));
+        assert!(Inner::can_skip(drawn, (cam, false), false, false));
     }
 
     /// A map whose camera has a size (no surface sets one on the desktop).

@@ -23,6 +23,9 @@ pub struct FrameStats {
     pub p95_interval_ms: f32,
     /// 95th percentile of the time spent in `render_frame`, in ms.
     pub p95_render_ms: f32,
+    /// 95th percentile of the time spent placing labels, in ms (part of
+    /// `p95_render_ms`).
+    pub p95_label_ms: f32,
     /// Frames drawn since the map was created (never reset).
     pub frames: u64,
 }
@@ -32,6 +35,7 @@ pub struct FrameStats {
 pub(crate) struct FrameTimer {
     intervals_ms: [f32; STATS_WINDOW],
     render_ms: [f32; STATS_WINDOW],
+    label_ms: [f32; STATS_WINDOW],
     /// Samples held (at most [`STATS_WINDOW`]).
     len: usize,
     /// Where the next sample goes.
@@ -46,6 +50,7 @@ impl FrameTimer {
         FrameTimer {
             intervals_ms: [0.0; STATS_WINDOW],
             render_ms: [0.0; STATS_WINDOW],
+            label_ms: [0.0; STATS_WINDOW],
             len: 0,
             next: 0,
             previous_frame_nanos: None,
@@ -54,13 +59,13 @@ impl FrameTimer {
     }
 
     /// Records a drawn frame: its Choreographer time and the wall time spent
-    /// drawing it.
+    /// drawing it (`label_ms` of it placing labels).
     ///
     /// The interval to the previous frame goes into the window with this
     /// frame's render time. The first frame has no interval; an interval
     /// over [`STATS_GAP_RESET_MS`] (or not positive) empties the window
     /// instead. The frame counter counts every frame.
-    pub(crate) fn record(&mut self, frame_time_nanos: i64, render_ms: f32) {
+    pub(crate) fn record(&mut self, frame_time_nanos: i64, render_ms: f32, label_ms: f32) {
         self.frames += 1;
         let previous = self.previous_frame_nanos.replace(frame_time_nanos);
         let Some(previous) = previous else {
@@ -74,6 +79,7 @@ impl FrameTimer {
         }
         self.intervals_ms[self.next] = interval_ms;
         self.render_ms[self.next] = render_ms;
+        self.label_ms[self.next] = label_ms;
         self.next = (self.next + 1) % STATS_WINDOW;
         self.len = (self.len + 1).min(STATS_WINDOW);
     }
@@ -85,20 +91,26 @@ impl FrameTimer {
 
     pub(crate) fn stats(&self) -> FrameStats {
         let n = self.len;
-        let (fps, p95_interval_ms, p95_render_ms) = if n == 0 {
-            (0.0, 0.0, 0.0)
+        let (fps, p95_interval_ms, p95_render_ms, p95_label_ms) = if n == 0 {
+            (0.0, 0.0, 0.0, 0.0)
         } else {
             // The samples sit in slots 0..n whether or not the ring wrapped
             // (it only wraps when full).
             let intervals = &self.intervals_ms[..n];
             let sum: f64 = intervals.iter().map(|&ms| f64::from(ms)).sum();
             let fps = (1000.0 * n as f64 / sum) as f32;
-            (fps, p95(intervals), p95(&self.render_ms[..n]))
+            (
+                fps,
+                p95(intervals),
+                p95(&self.render_ms[..n]),
+                p95(&self.label_ms[..n]),
+            )
         };
         FrameStats {
             fps,
             p95_interval_ms,
             p95_render_ms,
+            p95_label_ms,
             frames: self.frames,
         }
     }
@@ -127,7 +139,7 @@ mod tests {
     fn feed(timer: &mut FrameTimer, mut t: i64, n: usize, interval: i64) -> i64 {
         for _ in 0..n {
             t += interval;
-            timer.record(t, 2.0);
+            timer.record(t, 2.0, 0.5);
         }
         t
     }
@@ -135,7 +147,7 @@ mod tests {
     #[test]
     fn steady_120hz() {
         let mut timer = FrameTimer::new();
-        timer.record(0, 2.0);
+        timer.record(0, 2.0, 0.5);
         feed(&mut timer, 0, 200, FRAME_120HZ_NANOS);
         let s = timer.stats();
         assert!((119.5..=120.5).contains(&s.fps), "fps {}", s.fps);
@@ -145,13 +157,14 @@ mod tests {
             s.p95_interval_ms
         );
         assert_eq!(s.p95_render_ms, 2.0);
+        assert_eq!(s.p95_label_ms, 0.5);
         assert_eq!(s.frames, 201);
     }
 
     #[test]
     fn one_slow_frame_in_window() {
         let mut timer = FrameTimer::new();
-        timer.record(0, 2.0);
+        timer.record(0, 2.0, 0.5);
         let t = feed(&mut timer, 0, 60, FRAME_120HZ_NANOS);
         let t = feed(&mut timer, t, 1, 30_000_000);
         feed(&mut timer, t, 59, FRAME_120HZ_NANOS);
@@ -168,7 +181,7 @@ mod tests {
     #[test]
     fn stats_reset_after_gap() {
         let mut timer = FrameTimer::new();
-        timer.record(0, 2.0);
+        timer.record(0, 2.0, 0.5);
         let t = feed(&mut timer, 0, 120, FRAME_120HZ_NANOS);
         assert!(timer.stats().fps > 119.0);
         feed(&mut timer, t, 1, 2_000_000_000);
@@ -176,6 +189,7 @@ mod tests {
         assert_eq!(s.fps, 0.0);
         assert_eq!(s.p95_interval_ms, 0.0);
         assert_eq!(s.p95_render_ms, 0.0);
+        assert_eq!(s.p95_label_ms, 0.0);
         assert_eq!(s.frames, 122);
         assert_eq!(timer.frames(), 122);
     }
@@ -183,7 +197,7 @@ mod tests {
     #[test]
     fn window_refills_after_gap() {
         let mut timer = FrameTimer::new();
-        timer.record(0, 2.0);
+        timer.record(0, 2.0, 0.5);
         let t = feed(&mut timer, 0, 10, 16_666_667);
         let t = feed(&mut timer, t, 1, 500_000_000);
         feed(&mut timer, t, 3, FRAME_120HZ_NANOS);
@@ -195,7 +209,7 @@ mod tests {
     fn empty_and_single_frame() {
         let mut timer = FrameTimer::new();
         assert_eq!(timer.stats().fps, 0.0);
-        timer.record(5, 3.0);
+        timer.record(5, 3.0, 1.0);
         // One frame has no interval yet.
         let s = timer.stats();
         assert_eq!(s.fps, 0.0);

@@ -19,7 +19,8 @@ pub use tessellate::{
 use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, tile_origin, tile_size};
 use brumie_core::labels::{
-    Detail, FADE_MS, Keepout, LabelCandidate, PlaceInput, Placer, PriceTags, Sprite,
+    Detail, FADE_MS, Keepout, LabelCandidate, LabelKind, PlaceInput, Placer, PoiClass, PriceTags,
+    Sprite,
 };
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::style::{LabelPalette, Rgba, Style};
@@ -45,6 +46,9 @@ pub struct RenderOutcome {
     pub uploaded_tiles: usize,
     /// Some label is fading in or out: draw another frame while true.
     pub labels_animating: bool,
+    /// Time spent placing labels this frame, in microseconds (0 without an
+    /// atlas).
+    pub label_micros: u32,
 }
 
 /// Longest time step a label fade advances by in one frame (s), so a frame
@@ -576,6 +580,26 @@ impl MapRenderer {
         self.text.set_atlas(device, queue, atlas);
     }
 
+    /// Feature ids of the fuel stations among the cached tiles of the shown
+    /// style (sorted, unique, no positions). The viewer's sample prices use
+    /// them; ids of tiles no longer visible may linger until evicted.
+    pub fn fuel_feature_ids(&self) -> Vec<u64> {
+        let Some(shown) = self.shown else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u64> = self
+            .cache
+            .iter()
+            .filter(|(k, _)| k.generation == shown.generation)
+            .flat_map(|(_, t)| t.labels.iter())
+            .filter(|c| matches!(c.kind, LabelKind::Poi(PoiClass::Fuel)))
+            .filter_map(|c| c.feature_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Sprites drawn after the placed labels, for reference images.
     #[doc(hidden)]
     pub fn set_test_sprites(&mut self, sprites: Vec<Sprite>) {
@@ -956,6 +980,7 @@ impl MapRenderer {
         let dt_s = self.label_dt();
         let fade_s = self.label_fade.as_secs_f32();
         let mut labels_animating = false;
+        let mut label_micros = 0u32;
         let placed: &[Sprite] = match self.text.atlas().cloned() {
             None => &[],
             Some(atlas) => {
@@ -998,7 +1023,9 @@ impl MapRenderer {
                     dt_s,
                     fade_s,
                 };
+                let placing = Instant::now();
                 let sprites = self.placer.place(&input);
+                label_micros = u32::try_from(placing.elapsed().as_micros()).unwrap_or(u32::MAX);
                 // Every drawn label has sprites carrying its opacity, so this
                 // is `Placer::animating`, plus labels just placed at opacity
                 // 0 (no time passed yet), which also need another frame.
@@ -1072,6 +1099,7 @@ impl MapRenderer {
             pending_tiles,
             uploaded_tiles,
             labels_animating,
+            label_micros,
         }
     }
 }
