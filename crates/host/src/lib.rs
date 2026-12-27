@@ -2,6 +2,7 @@
 //! Opens a signed pack from disk and serves its map tiles. Shared by the
 //! desktop viewer and the Android FFI crate.
 
+use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, WorldPoint, project};
 use brumie_core::keys::TRUSTED_KEYS;
 use brumie_core::pack::{Manifest, Pack, PackError, PublicKey, SectionKind};
@@ -30,6 +31,7 @@ pub struct LoadedPack {
     tiles: Range<usize>,
     routing: Option<Range<usize>>,
     search: Option<Range<usize>>,
+    atlas: Option<Range<usize>>,
     manifest: Manifest,
     official: bool,
     center: WorldPoint,
@@ -115,6 +117,14 @@ impl LoadedPack {
         SearchIndex::open(self.mmap.get(range)?).ok()
     }
 
+    /// The glyph atlas, parsed on each call (callers keep the result).
+    /// `None` when the pack has no Atlas section or it fails to parse: the
+    /// map then draws without labels.
+    pub fn atlas(&self) -> Option<GlyphAtlas> {
+        let range = self.atlas.clone()?;
+        GlyphAtlas::parse(self.mmap.get(range)?).ok()
+    }
+
     /// Id of the key that signed this pack (0 = development key).
     pub fn key_id(&self) -> u8 {
         self.key_id
@@ -164,7 +174,7 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
     let mmap =
         unsafe { Mmap::map(&file) }.map_err(|e| LoadError::Io(format!("cannot map pack: {e}")))?;
 
-    let (manifest, official, key_id, tiles, routing, search, header) = {
+    let (manifest, official, key_id, tiles, routing, search, atlas, header) = {
         let (pack, official) = match Pack::open(&mmap, TRUSTED_KEYS) {
             Ok(p) => (p, true),
             Err(first) if try_extra_keys(&first, extra_keys) => {
@@ -179,14 +189,15 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
         let base = mmap.as_ptr() as usize;
         let start = (section.as_ptr() as usize).saturating_sub(base);
         let tiles = start..start + section.len();
-        let routing = pack.section(SectionKind::Routing).map(|r| {
-            let start = (r.as_ptr() as usize).saturating_sub(base);
-            start..start + r.len()
-        });
-        let search = pack.section(SectionKind::Search).map(|r| {
-            let start = (r.as_ptr() as usize).saturating_sub(base);
-            start..start + r.len()
-        });
+        let range_of = |kind| {
+            pack.section(kind).map(|r: &[u8]| {
+                let start = (r.as_ptr() as usize).saturating_sub(base);
+                start..start + r.len()
+            })
+        };
+        let routing = range_of(SectionKind::Routing);
+        let search = range_of(SectionKind::Search);
+        let atlas = range_of(SectionKind::Atlas);
         let pm = PmTiles::open(section).map_err(|e| LoadError::BadMapSection(e.to_string()))?;
         let h = pm.header();
         (
@@ -197,6 +208,7 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
             tiles,
             routing,
             search,
+            atlas,
             (h.center, h.center_zoom, h.min_zoom, h.max_zoom),
         )
     };
@@ -205,6 +217,7 @@ pub fn load_pack(path: &Path, extra_keys: &[(u8, PublicKey)]) -> Result<LoadedPa
         tiles,
         routing,
         search,
+        atlas,
         manifest,
         official,
         center: project(header.0),
@@ -335,6 +348,24 @@ mod tests {
     fn fixture_attribution_is_the_manifest_one() {
         let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
         assert_eq!(p.attribution(), p.manifest().attribution);
+    }
+
+    #[test]
+    fn pack_without_atlas_loads() {
+        let p = load_with_attribution("© OSM x");
+        assert!(p.atlas().is_none());
+        assert!(p.routing().is_none() && p.search().is_none());
+    }
+
+    #[test]
+    fn fixture_has_atlas() {
+        let p = load_pack(&testdata("clermont.brumiepack"), &[dev_key()]).expect("loads");
+        let atlas = p.atlas().expect("fixture has an atlas");
+        assert!(
+            atlas
+                .glyph(brumie_core::atlas::FontWeight::SemiBold, 'é')
+                .is_some()
+        );
     }
 
     #[test]

@@ -9,7 +9,12 @@ fuzz_target!(|data: &[u8]| {
     let key = PublicKey(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
     let Ok(p) = Pack::open(data, &[(0, key)]) else { return };
     let _ = p.verify_sections();
-    for k in [SectionKind::MapTiles, SectionKind::Routing, SectionKind::Search] {
+    for k in [
+        SectionKind::MapTiles,
+        SectionKind::Routing,
+        SectionKind::Search,
+        SectionKind::Atlas,
+    ] {
         let _ = p.section(k);
     }
 });

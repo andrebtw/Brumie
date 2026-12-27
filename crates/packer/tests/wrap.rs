@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use brumie_core::atlas::{FontWeight, GlyphAtlas};
 use brumie_core::geo::TileId;
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::{Compression, write_pmtiles};
@@ -80,6 +81,9 @@ fn keygen_then_wrap_roundtrip() {
     let pack = Pack::open(&bytes, &[(3, PublicKey(pubkey))]).expect("open");
     pack.verify_sections().expect("verify");
     assert_eq!(pack.section(SectionKind::MapTiles).unwrap(), &pm[..]);
+    // Always an atlas, with at least the fixed glyph set.
+    let atlas = GlyphAtlas::parse(pack.section(SectionKind::Atlas).expect("atlas")).unwrap();
+    assert!(atlas.glyph(FontWeight::Bold, '€').is_some());
     assert_eq!(pack.manifest().pack_id, "test");
     assert_eq!(pack.manifest().osm_date, 20261201);
     assert_eq!(pack.manifest().ban_date, 0);
@@ -430,7 +434,12 @@ fn add_search_keeps_other_sections() {
     let after = std::fs::read(&out_path).unwrap();
     let after = Pack::open(&after, &trusted).expect("open output");
     after.verify_sections().expect("verify");
-    for k in [SectionKind::MapTiles, SectionKind::Routing] {
+    for k in [
+        SectionKind::MapTiles,
+        SectionKind::Routing,
+        SectionKind::Atlas,
+    ] {
+        assert!(before.section(k).is_some(), "{k} in the input");
         assert_eq!(after.section(k), before.section(k), "{k} unchanged");
     }
     assert_eq!(
@@ -455,7 +464,8 @@ fn add_search_keeps_other_sections() {
     );
     let bytes = std::fs::read(&again).unwrap();
     let p = Pack::open(&bytes, &trusted).expect("open again");
-    assert_eq!(p.manifest().sections.len(), 3);
+    // MapTiles, Routing, Atlas (wrap always adds one) and Search.
+    assert_eq!(p.manifest().sections.len(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

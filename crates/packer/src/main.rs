@@ -3,6 +3,7 @@
 
 mod planetiler;
 
+use brumie_packer::atlas::{build_atlas, label_chars};
 use brumie_packer::osm::{self, Bounds};
 use brumie_packer::{ban, search::build_search};
 
@@ -78,6 +79,20 @@ enum Cmd {
         /// BAN extract date, yyyymmdd.
         #[arg(long)]
         ban_date: String,
+        /// Secret key file (32 raw bytes).
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        key_id: u8,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Add or replace the Atlas section of a signed pack, built from its map
+    /// tiles, and re-sign it. The input pack must verify with the public key
+    /// of --key.
+    AddAtlas {
+        #[arg(long)]
+        pack: PathBuf,
         /// Secret key file (32 raw bytes).
         #[arg(long)]
         key: PathBuf,
@@ -191,6 +206,12 @@ fn run(cli: Cli) -> Result<(), String> {
             key_id,
             out,
         } => add_search(&pack, &search, &ban_date, &key, key_id, &out),
+        Cmd::AddAtlas {
+            pack,
+            key,
+            key_id,
+            out,
+        } => add_atlas(&pack, &key, key_id, &out),
         Cmd::Build {
             pbf,
             bounds,
@@ -425,6 +446,7 @@ fn wrap(
     }
 
     let key = read_secret(&c.key)?;
+    let atlas = atlas_section(&pm)?;
 
     let info = PackInfo {
         pack_id: c.pack_id.clone(),
@@ -445,7 +467,40 @@ fn wrap(
     if let Some((s, _)) = search {
         sections.push((SectionKind::Search, s));
     }
+    sections.push((SectionKind::Atlas, &atlas));
     sign_and_check(&info, &sections, c.key_id, &key, &c.out)
+}
+
+/// Builds the Atlas section from the label text of `pm`'s tiles. Prints
+/// counts, the atlas size and the codepoints of missing characters, never
+/// label text.
+fn atlas_section(pm: &PmTiles) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
+    let chars = label_chars(pm);
+    let (section, stats) = build_atlas(&chars)?;
+    println!(
+        "atlas: {} label chars, {} glyphs, {} kerning pairs, {}×{} px, {} bytes in {:.1} s",
+        chars.len(),
+        stats.glyphs,
+        stats.kern_pairs,
+        stats.width,
+        stats.height,
+        section.len(),
+        started.elapsed().as_secs_f64()
+    );
+    if !stats.missing.is_empty() {
+        let cps: Vec<String> = stats
+            .missing
+            .iter()
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .collect();
+        println!(
+            "atlas: {} chars without a Figtree glyph (drawn as a box): {}",
+            cps.len(),
+            cps.join(" ")
+        );
+    }
+    Ok(section)
 }
 
 /// Writes the signed pack to `out`, re-reads it and verifies it with the
@@ -489,10 +544,7 @@ fn add_search(
     }
     let key = read_secret(key)?;
     let bytes = fs::read(pack).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
-    let trusted = [(key_id, PublicKey(key.verifying_key().to_bytes()))];
-    let input = Pack::open(&bytes, &trusted)
-        .and_then(|p| p.verify_sections().map(|()| p))
-        .map_err(|e| format!("input pack does not verify with --key and --key-id: {e}"))?;
+    let input = open_verified(&bytes, &key, key_id)?;
     let section = fs::read(search).map_err(|e| format!("cannot read {}: {e}", search.display()))?;
     check_search(&section)?;
 
@@ -510,6 +562,48 @@ fn add_search(
         osm_date: m.osm_date,
         ban_date,
         attribution: ATTRIBUTION_BAN.to_string(),
+    };
+    sign_and_check(&info, &sections, key_id, &key, out)
+}
+
+/// Opens an input pack and checks that it verifies with `key`.
+fn open_verified<'a>(bytes: &'a [u8], key: &SigningKey, key_id: u8) -> Result<Pack<'a>, String> {
+    let trusted = [(key_id, PublicKey(key.verifying_key().to_bytes()))];
+    Pack::open(bytes, &trusted)
+        .and_then(|p| p.verify_sections().map(|()| p))
+        .map_err(|e| format!("input pack does not verify with --key and --key-id: {e}"))
+}
+
+/// Copies every section of a verified pack but Atlas byte for byte, adds an
+/// Atlas section built from its map tiles and re-signs. The manifest is kept
+/// except for the build date.
+fn add_atlas(pack: &Path, key: &Path, key_id: u8, out: &Path) -> Result<(), String> {
+    if out.exists() && fs::canonicalize(out).ok() == fs::canonicalize(pack).ok() {
+        return Err("--out must differ from --pack".into());
+    }
+    let key = read_secret(key)?;
+    let bytes = fs::read(pack).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
+    let input = open_verified(&bytes, &key, key_id)?;
+    let tiles = input
+        .section(SectionKind::MapTiles)
+        .ok_or("input pack has no map section")?;
+    let pm = PmTiles::open(tiles).map_err(|e| format!("map section is invalid ({e})"))?;
+    let atlas = atlas_section(&pm)?;
+
+    let m = input.manifest();
+    let mut sections: Vec<(SectionKind, &[u8])> = m
+        .sections
+        .iter()
+        .filter(|s| s.kind != SectionKind::Atlas)
+        .filter_map(|s| input.section(s.kind).map(|d| (s.kind, d)))
+        .collect();
+    sections.push((SectionKind::Atlas, &atlas));
+    let info = PackInfo {
+        pack_id: m.pack_id.clone(),
+        build_date: today_yyyymmdd()?,
+        osm_date: m.osm_date,
+        ban_date: m.ban_date,
+        attribution: m.attribution.clone(),
     };
     sign_and_check(&info, &sections, key_id, &key, out)
 }
