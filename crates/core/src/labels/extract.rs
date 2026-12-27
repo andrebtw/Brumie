@@ -17,6 +17,8 @@ const COMPACT_AT: usize = 4 * MAX_TILE_CANDIDATES;
 /// Anchors per line piece; a piece has at most `MAX_LINE_POINTS` points.
 const MAX_ANCHORS_PER_PIECE: usize = 32;
 
+/// Road numbers shown on one road label at most.
+const MAX_ROAD_REFS: usize = 2;
 const PRIO_PLACE_BIG: u8 = 0;
 const PRIO_ROAD_MAJOR: u8 = 1;
 const PRIO_PLACE_SMALL: u8 = 2;
@@ -163,6 +165,27 @@ fn clean_nonempty(raw: Option<&str>) -> Option<String> {
     clean(raw?).filter(|s| !s.is_empty())
 }
 
+/// Road numbers as one label: OSM's `;` list, cleaned, duplicates dropped,
+/// at most [`MAX_ROAD_REFS`] joined with " / " ("A 71 / A 89"). The first
+/// alone when the joined text is too long.
+fn road_refs(raw: &str) -> Option<String> {
+    let mut refs: Vec<String> = Vec::new();
+    for r in raw.split(';').filter_map(|r| clean_nonempty(Some(r))) {
+        if refs.len() == MAX_ROAD_REFS {
+            break;
+        }
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+    let joined = refs.join(" / ");
+    if joined.chars().count() <= MAX_LABEL_CHARS {
+        Some(joined).filter(|j| !j.is_empty())
+    } else {
+        refs.into_iter().next()
+    }
+}
+
 fn kind_byte(kind: LabelKind) -> u8 {
     match kind {
         LabelKind::Street => 0,
@@ -254,7 +277,7 @@ fn transportation_name(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
         };
         let name = clean_nonempty(str_tag(layer, f, "name"));
         let road_ref = if prio == PRIO_ROAD_MAJOR {
-            clean_nonempty(str_tag(layer, f, "ref"))
+            str_tag(layer, f, "ref").and_then(road_refs)
         } else {
             None
         };
@@ -601,6 +624,41 @@ mod tests {
             let want = 512.0 * (i + 1) as f32 / 4096.0;
             assert!((a - want).abs() < 1e-6, "{a} vs {want}");
         }
+    }
+
+    #[test]
+    fn several_refs_read_as_one_label() {
+        let refs_of = |raw: &str| -> Vec<String> {
+            let mut tags = named("motorway", "");
+            tags.retain(|t| t.0 != "name");
+            tags.push(("ref", s(raw)));
+            let l = layer(
+                "transportation_name",
+                vec![line(tags, vec![[0, 10], [4096, 10]])],
+            );
+            let mut texts: Vec<String> = run(vec![l])
+                .into_iter()
+                .filter(|c| c.kind == LabelKind::RoadRef)
+                .map(|c| c.text)
+                .collect();
+            texts.dedup();
+            texts
+        };
+        assert_eq!(refs_of("A 71;A 89"), ["A 71 / A 89"]);
+        assert_eq!(
+            refs_of(" A 71 ; ;A 89;N 89"),
+            ["A 71 / A 89"],
+            "two at most"
+        );
+        assert_eq!(refs_of("A 71;A 71"), ["A 71"], "duplicates once");
+        assert_eq!(refs_of("A 71;"), ["A 71"]);
+        assert!(refs_of(";;").is_empty());
+        let long = "N".repeat(40);
+        assert_eq!(
+            refs_of(&alloc::format!("{long};{long}")),
+            [long],
+            "too long joined: the first only"
+        );
     }
 
     #[test]
