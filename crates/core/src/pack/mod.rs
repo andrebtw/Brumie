@@ -24,6 +24,7 @@ pub enum SectionKind {
     MapTiles = 1,
     Routing = 2,
     Search = 3,
+    Atlas = 4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,7 @@ impl fmt::Display for SectionKind {
             SectionKind::MapTiles => "map tiles",
             SectionKind::Routing => "routing",
             SectionKind::Search => "search",
+            SectionKind::Atlas => "glyph atlas",
         })
     }
 }
@@ -126,6 +128,7 @@ fn kind_from(b: u8) -> Result<SectionKind, PackError> {
         1 => Ok(SectionKind::MapTiles),
         2 => Ok(SectionKind::Routing),
         3 => Ok(SectionKind::Search),
+        4 => Ok(SectionKind::Atlas),
         _ => Err(PackError::BadManifest),
     }
 }
