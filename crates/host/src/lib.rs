@@ -16,11 +16,13 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
+mod drive;
 mod nav;
 mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
 
+pub use drive::{DriveView, ROUTE_CASING_PX, ROUTE_WIDTH_PX, TRAIL_WIDTH_PX, clip_runs};
 pub use nav::{NavDriver, RerouteTiming};
 pub use routing::{
     BACKGROUND_MAX_LABELS, Job, JobResult, RoutingWorkers, SCRATCH_KEEP_LABELS, WorkerOptions,

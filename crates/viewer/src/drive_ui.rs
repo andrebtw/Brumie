@@ -8,20 +8,14 @@
 
 use std::time::Instant;
 
-use brumie_core::geo::{LonLat, project};
-use brumie_core::nav::{Fix, Glide, NavState, NavStatus, PuckPose, Trip, split_route};
+use brumie_core::nav::{NavState, NavStatus, Trip};
 use brumie_core::routing::{Graph, ManeuverKind, Route, RoutingSource};
-use brumie_core::style::OverlayColors;
-use brumie_core::view::FollowInput;
-use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
-use brumie_render_wgpu::{Casing, MapOverlay, OverlayLine, Puck};
+use brumie_core::view::{Camera, FollowInput};
+use brumie_host::{DriveView, JobResult, RerouteTiming, RoutingWorkers};
+use brumie_render_wgpu::MapOverlay;
 
 use brumie_host::sim::{GpsQuality, SimCar, SimTurn, TIME_SPEEDS};
 
-/// Route fill and casing widths, and the driven trail's, from the mockup.
-const ROUTE_WIDTH_PX: f32 = 12.0;
-const ROUTE_CASING_PX: f32 = 17.0;
-const TRAIL_WIDTH_PX: f32 = 14.0;
 /// Simulated seconds a finished path still delivers fixes, for arrival.
 const FINISH_GRACE_S: u64 = 5;
 /// Real seconds the clock runs on after the car stops (the puck's blend
@@ -156,21 +150,11 @@ pub fn format_distance(m: f64) -> String {
 
 /// A simulated drive along the selected route.
 pub struct Drive {
-    driver: NavDriver,
+    view: DriveView,
     car: SimCar,
-    state: NavState,
     /// Index in [`TIME_SPEEDS`].
     speed: usize,
     last_tick: Instant,
-    /// The latest fix (its Debug hides the position): the puck's smoothing
-    /// restarts from it on a new route. Only the latest: no trace is kept.
-    last_fix: Option<Fix>,
-    /// Smooths the puck along the current route.
-    glide: Glide,
-    /// The pose last drawn and its time, for the next route's glide.
-    shown: Option<(PuckPose, u64)>,
-    /// The generation whose route `glide` was built for.
-    glide_generation: u32,
     /// The simulator's clock when its path ended.
     finished_at_ms: Option<u64>,
     /// Real seconds left to keep the clock running after the car stopped,
@@ -188,35 +172,30 @@ impl Drive {
         seed: u64,
         now: Instant,
     ) -> Drive {
-        let driver = NavDriver::start(route.clone(), trip, workers);
-        let state = driver.state();
-        let glide = Glide::new(driver.route());
+        // A new trip starts at generation 0; the car is built from the route
+        // before the view takes it.
+        let car = SimCar::start(&mut Graph::new(src), &route, 0, seed);
         Drive {
-            glide,
-            shown: None,
-            glide_generation: state.generation,
-            driver,
-            car: SimCar::start(&mut Graph::new(src), &route, state.generation, seed),
+            view: DriveView::start(route, trip, workers),
+            car,
             finished_at_ms: None,
             settle_left_s: 0.0,
-            state,
             speed: 0,
             last_tick: now,
-            last_fix: None,
         }
     }
 
     /// Ends the drive: its queued routing jobs never start (see
-    /// [`NavDriver::stop`]).
+    /// [`NavDriver::stop`](brumie_host::NavDriver::stop)).
     pub fn stop(self, workers: &RoutingWorkers) {
-        self.driver.stop(workers);
+        self.view.stop(workers);
     }
 
     /// False once arrived, or once the simulated path ended and its last
     /// fixes had [`FINISH_GRACE_S`] simulated seconds to arrive (a dead end
     /// after a missed turn never arrives): the car stops moving.
     pub fn moving(&self) -> bool {
-        self.state.status != NavStatus::Arrived
+        self.view.state().status != NavStatus::Arrived
             && self
                 .finished_at_ms
                 .is_none_or(|t| self.car.now_ms() < t + FINISH_GRACE_S * 1000)
@@ -251,13 +230,10 @@ impl Drive {
         let Some(fix) = fix else {
             return false;
         };
-        self.last_fix = Some(fix);
-        let before = self.state.generation;
-        self.state = self.driver.update(&fix, workers);
-        self.sync_glide();
-        self.glide.on_fix(&self.state, &fix);
-        if self.state.generation != before
-            && self.driver.last_reroute() == Some(RerouteTiming::Ready)
+        let before = self.view.state().generation;
+        self.view.on_fix(&fix, workers);
+        if self.view.state().generation != before
+            && self.view.last_reroute() == Some(RerouteTiming::Ready)
         {
             eprintln!("reroute: ready (0 ms)");
         }
@@ -267,40 +243,20 @@ impl Drive {
     /// Hands a navigation result to the driver. Call [`Self::follow`]
     /// after the last one.
     pub fn accept(&mut self, result: JobResult, workers: &RoutingWorkers) {
-        let before = self.driver.state().generation;
+        let before = self.view.state().generation;
         // Only a `Choices` result comes back, and the caller keeps those.
-        let _ = self.driver.accept(result, workers);
-        if self.driver.state().generation != before
-            && let Some(RerouteTiming::Urgent { ms }) = self.driver.last_reroute()
+        let _ = self.view.accept(result, workers);
+        if self.view.state().generation != before
+            && let Some(RerouteTiming::Urgent { ms }) = self.view.last_reroute()
         {
             eprintln!("reroute: {ms} ms");
-        }
-        self.state = self.driver.state();
-        self.sync_glide();
-    }
-
-    /// Builds a new [`Glide`] when the route changed (a new generation),
-    /// fed with the latest fix so the puck does not vanish until the next.
-    fn sync_glide(&mut self) {
-        if self.glide_generation == self.state.generation {
-            return;
-        }
-        // Continue from where the puck was drawn, so it blends into the
-        // new route instead of snapping.
-        self.glide = match self.shown {
-            Some((pose, now_ms)) => Glide::continue_from(self.driver.route(), &pose, now_ms),
-            None => Glide::new(self.driver.route()),
-        };
-        self.glide_generation = self.state.generation;
-        if let Some(fix) = self.last_fix {
-            self.glide.on_fix(&self.state, &fix);
         }
     }
 
     /// True when the route changed and the simulator still drives the
     /// old one: call [`Self::follow`].
     pub fn needs_follow(&self) -> bool {
-        self.car.needs_follow(&self.state)
+        self.car.needs_follow(&self.view.state())
     }
 
     /// The car continues on the current route from where it is: near the
@@ -308,7 +264,7 @@ impl Drive {
     /// along a route that starts behind it).
     pub fn follow(&mut self, src: &dyn RoutingSource) {
         self.car
-            .follow(&mut Graph::new(src), self.driver.route(), &self.state);
+            .follow(&mut Graph::new(src), self.view.route(), &self.view.state());
         // A new path: the car moves again, whatever the old one's end was.
         self.finished_at_ms = None;
         self.settle_left_s = 0.0;
@@ -351,14 +307,16 @@ impl Drive {
                 } else {
                     SimTurn::SideExit
                 };
-                self.car
-                    .turn(&mut Graph::new(src), self.driver.route(), &self.state, kind);
+                self.car.turn(
+                    &mut Graph::new(src),
+                    self.view.route(),
+                    &self.view.state(),
+                    kind,
+                );
                 false
             }
             DriveKey::Tolls => {
-                let switched = self.driver.toggle_tolls(workers);
-                self.state = self.driver.state();
-                self.sync_glide();
+                let switched = self.view.toggle_tolls(workers);
                 eprintln!(
                     "toll toggle: {}",
                     if switched {
@@ -374,102 +332,42 @@ impl Drive {
 
     pub fn panel(&self) -> Vec<String> {
         panel_lines(
-            &self.state,
-            self.driver.route(),
-            self.driver.last_reroute(),
+            &self.view.state(),
+            self.view.route(),
+            self.view.last_reroute(),
             TIME_SPEEDS[self.speed],
             self.car.quality(),
         )
     }
 
     /// The simulator's clock: what [`Self::pose`] takes.
+    #[cfg(test)]
     pub fn now_ms(&self) -> u64 {
         self.car.now_ms()
     }
 
     /// Where the puck is drawn at `now_ms` on the simulator's clock (the
     /// clock of the fixes); `None` before the first fix.
-    pub fn pose(&mut self, now_ms: u64) -> Option<PuckPose> {
-        let pose = self.glide.at(now_ms);
-        self.shown = pose.map(|p| (p, now_ms));
-        pose
+    #[cfg(test)]
+    pub fn pose(&mut self, now_ms: u64) -> Option<brumie_core::nav::PuckPose> {
+        self.view.pose(now_ms)
     }
 
-    /// What the map shows at the simulator's clock: the driven part of the
-    /// route in the trail color, the rest in navigation violet with its
-    /// casing, the pin at the destination and the puck, plus the follow
-    /// camera's input (none before the first fix).
-    pub fn frame(&mut self, night: bool) -> (MapOverlay, Option<FollowInput>) {
-        let pose = self.pose(self.now_ms());
-        let overlay = self.overlay(night, pose.as_ref());
-        let input = pose.map(|p| FollowInput {
-            puck: project(p.pos),
-            heading_deg: p.heading_deg,
-            speed_mps: if self.moving() {
-                self.last_fix.map_or(0.0, |f| f.speed_mps)
-            } else {
-                0.0
-            },
-            distance_to_maneuver_m: if self.state.maneuver.is_some() {
-                self.state.distance_to_maneuver_m
-            } else {
-                f64::INFINITY
-            },
-        });
-        (overlay, input)
-    }
-
-    /// [`Self::frame`]'s overlay for a pose (see there).
-    pub fn overlay(&self, night: bool, pose: Option<&PuckPose>) -> MapOverlay {
-        let colors = if night {
-            OverlayColors::NIGHT
-        } else {
-            OverlayColors::DAY
-        };
-        let shape = &self.driver.route().shape;
-        let line = |points: &[LonLat], color, casing| OverlayLine {
-            points: points.iter().map(|&p| project(p)).collect(),
-            color,
-            width_px: if casing {
-                ROUTE_WIDTH_PX
-            } else {
-                TRAIL_WIDTH_PX
-            },
-            casing: casing.then_some(Casing {
-                color: colors.route_casing,
-                width_px: ROUTE_CASING_PX,
-            }),
-            // The route ahead keeps labels clear; the driven trail does not.
-            avoid_labels: casing,
-        };
-        let puck = pose.map(|p| Puck {
-            pos: project(p.pos),
-            heading_deg: p.heading_deg,
-        });
-        let lines = match pose.filter(|p| p.on_route) {
-            Some(p) => {
-                let (driven, ahead) = split_route(shape, p);
-                vec![
-                    line(&driven, colors.trail, false),
-                    line(&ahead, colors.route, true),
-                ]
-            }
-            None => vec![line(shape, colors.route, true)],
-        };
-        MapOverlay {
-            lines,
-            puck,
-            pin: shape.last().map(|&p| project(p)),
-            nav_color: colors.route,
-        }
+    /// What the map shows at the simulator's clock, for the camera's view
+    /// (see [`DriveView::frame`]).
+    pub fn frame(&mut self, camera: &Camera, night: bool) -> (MapOverlay, Option<FollowInput>) {
+        let moving = self.moving();
+        self.view.frame(self.car.now_ms(), camera, night, moving)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brumie_core::geo::{LonLat, WorldPoint, project};
     use brumie_core::nav::NavStatus;
     use brumie_core::routing::{Maneuver, ManeuverKind, RouteType};
+    use brumie_core::style::OverlayColors;
 
     fn maneuver(kind: ManeuverKind, street: &str, road_ref: &str, toward: &str) -> Maneuver {
         Maneuver {
@@ -514,6 +412,19 @@ mod tests {
             remaining_s: 13.0 * 60.0 + 5.0,
             generation: 0,
             ready_routes: 1,
+        }
+    }
+
+    /// A 400 x 600 camera at zoom 16 on `center`.
+    fn camera_on(center: WorldPoint) -> Camera {
+        Camera {
+            center,
+            zoom: 16.0,
+            width: 400,
+            height: 600,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
         }
     }
 
@@ -719,11 +630,13 @@ mod tests {
             d.key(DriveKey::Faster, &src, &workers);
         }
         let mut ticks = 0;
-        while d.state.matched.is_none_or(|m| m.along_m < toggle_at) {
+        while d.view.state().matched.is_none_or(|m| m.along_m < toggle_at) {
             ticks += 1;
             assert!(ticks < 3000, "never got {toggle_at:.0} m along");
             now += Duration::from_millis(100);
             d.tick(now, &workers);
+            // Every frame asks for the pose, as the viewer does.
+            d.pose(d.now_ms());
             while let Some(r) = workers.try_recv() {
                 d.accept(r, &workers);
             }
@@ -731,11 +644,11 @@ mod tests {
                 d.follow(&src);
             }
         }
-        let before = d.last_fix.expect("a fix").pos;
-        let g = d.state.generation;
+        let before = d.pose(d.now_ms()).expect("a pose").pos;
+        let g = d.view.state().generation;
         d.key(DriveKey::Tolls, &src, &workers);
-        assert_eq!(d.state.generation, g + 1, "switched at once");
-        assert_eq!(d.state.status, NavStatus::OnRoute);
+        assert_eq!(d.view.state().generation, g + 1, "switched at once");
+        assert_eq!(d.view.state().status, NavStatus::OnRoute);
         assert!(d.needs_follow());
         d.follow(&src);
         // The next fix, one simulated second on.
@@ -795,7 +708,7 @@ mod tests {
                 d.follow(&src);
                 switches += 1;
             }
-            if !missed && d.state.maneuver.is_some_and(|m| m >= MISS_AT) {
+            if !missed && d.view.state().maneuver.is_some_and(|m| m >= MISS_AT) {
                 d.key(DriveKey::MissTurn, &src, &workers);
                 assert!(!d.car.on_route_path(), "the route has a turn to miss");
                 missed = true;
@@ -807,7 +720,7 @@ mod tests {
         }
         assert!(missed);
         assert!(switches >= 1, "the missed turn gave a new route");
-        assert!(d.driver.last_reroute().is_some());
+        assert!(d.view.last_reroute().is_some());
         assert_eq!(d.panel()[0], "Arrived");
         // The puck settles at the end of the route (2 s of idle run-on).
         for _ in 0..25 {
@@ -816,7 +729,7 @@ mod tests {
             d.pose(d.now_ms());
         }
         let pose = d.pose(d.now_ms()).expect("a pose");
-        let route = d.driver.route();
+        let route = d.view.route();
         let line_m = route.shape.windows(2).fold(0.0, |m, w| {
             let k = ((w[0].lat + w[1].lat) / 2.0).to_radians().cos();
             m + ((w[0].lon - w[1].lon) * k).hypot(w[0].lat - w[1].lat) * 111_194.93
@@ -827,7 +740,9 @@ mod tests {
             pose.along_m
         );
         // Arrived: the whole route is driven, the rest is a point at the end.
-        let (o, _) = d.frame(false);
+        let end = project(*route.shape.last().expect("a shape"));
+        let camera = camera_on(end);
+        let (o, _) = d.frame(&camera, false);
         assert_eq!(o.lines.len(), 2);
         assert!(o.lines[0].color == OverlayColors::DAY.trail && o.lines[0].casing.is_none());
         assert_eq!(o.lines[0].width_px, 14.0);
@@ -840,7 +755,7 @@ mod tests {
         assert!(rest.avoid_labels, "labels keep clear of the route ahead");
         assert_eq!(rest.casing.map(|c| c.width_px), Some(17.0));
         assert!(o.puck.is_some() && o.pin.is_some());
-        let (night, _) = d.frame(true);
+        let (night, _) = d.frame(&camera, true);
         assert_eq!(
             night.lines[1].casing.map(|c| c.color),
             Some(OverlayColors::NIGHT.route_casing)
@@ -893,7 +808,7 @@ mod tests {
             now += Duration::from_millis(100);
             d.tick(now, &workers);
         }
-        assert_ne!(d.state.status, NavStatus::Arrived);
+        assert_ne!(d.view.state().status, NavStatus::Arrived);
         assert!(d.car.sim().finished());
         // The clock runs on briefly, then the viewer may idle.
         for _ in 0..30 {

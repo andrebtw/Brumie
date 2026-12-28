@@ -133,6 +133,11 @@ impl NavDriver {
         self.session.state()
     }
 
+    /// The trip with its current options (the toll toggle included).
+    pub fn trip(&self) -> Trip {
+        *self.session.trip()
+    }
+
     /// Ends the drive: makes a generation above every one this driver used
     /// current, so its queued jobs never start and the results of its
     /// running ones are not sent. Dropping a driver cannot do this (it does

@@ -380,7 +380,7 @@ impl App {
         // are rebuilt every frame; the follow camera uses the same pose.
         let mut follow_busy = false;
         if let Some(d) = self.drive.as_mut() {
-            let (overlay, input) = d.frame(self.is_night);
+            let (overlay, input) = d.frame(&self.camera, self.is_night);
             g.map.set_overlay(overlay);
             if self.follow.on
                 && let Some(input) = input
@@ -448,7 +448,7 @@ impl App {
     fn routes_changed(&mut self) {
         if let Some(g) = self.gfx.as_mut() {
             let overlay = match self.drive.as_mut() {
-                Some(d) => d.frame(self.is_night).0,
+                Some(d) => d.frame(&self.camera, self.is_night).0,
                 None => self.route_ui.overlay(),
             };
             g.map.set_overlay(overlay);

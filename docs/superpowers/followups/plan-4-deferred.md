@@ -482,9 +482,11 @@ Carry-overs (not blocking):
 - Before France-wide pack builds: a glyph outside the atlas record limits
   fails the whole pack build (`crates/packer/src/atlas.rs`); skip it and list
   it in the stats instead.
-- Before phone driving (4.4): `set_overlay` clones every avoided route line
+- ~~Before phone driving (4.4): `set_overlay` clones every avoided route line
   each call and `Placer::mark_route` projects every route point each frame;
-  clip routes to the view first.
+  clip routes to the view first.~~ Fixed in Plan 4.4a Task 4: `DriveView`
+  projects the route once per generation and its overlay holds only the runs
+  near the view (`clip_runs`).
 - The frame cap (`MAX_FRAME_CANDIDATES`) fills nearest tile first, not by
   priority: at z14 over Clermont 2 474 candidates had anchors on screen, so
   the farthest tiles can lose labels at the edges. Merge tiles by priority.
