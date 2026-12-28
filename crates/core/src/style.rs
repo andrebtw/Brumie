@@ -78,7 +78,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
 }
 
 /// Reserved colors: must not appear in base-map rules.
-pub const NAV_BLUE: Rgba = rgb(0x2F, 0x6B, 0xFF);
+pub const NAV_VIOLET: Rgba = rgb(0x7C, 0x3A, 0xED);
+pub const NAV_VIOLET_NIGHT: Rgba = rgb(0x9B, 0x6B, 0xFF);
 pub const HAZARD_ORANGE: Rgba = rgb(0xFF, 0x7A, 0x2F);
 pub const CLOSURE_RED: Rgba = rgb(0xE5, 0x33, 0x2A);
 
@@ -210,7 +211,9 @@ impl LabelPalette {
 /// Colors of the navigation overlay that depend on day or night.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayColors {
-    /// Outline of the driven route, under its navigation-blue fill.
+    /// Fill of the route ahead (also the puck and the destination pin).
+    pub route: Rgba,
+    /// Outline of the route, under its fill.
     pub route_casing: Rgba,
     /// The part of the route already driven.
     pub trail: Rgba,
@@ -218,11 +221,13 @@ pub struct OverlayColors {
 
 impl OverlayColors {
     pub const DAY: Self = Self {
-        route_casing: rgb(0x1E, 0x48, 0xB8),
+        route: NAV_VIOLET,
+        route_casing: rgb(0x4C, 0x1D, 0x95),
         trail: rgb(0xA9, 0xB0, 0xBB),
     };
     pub const NIGHT: Self = Self {
-        route_casing: rgb(0x0B, 0x1F, 0x5C),
+        route: NAV_VIOLET_NIGHT,
+        route_casing: rgb(0x2E, 0x10, 0x65),
         trail: rgb(0x4B, 0x51, 0x5B),
     };
 }
@@ -487,11 +492,13 @@ fn filter_matches(filter: &Filter, layer: &Layer, f: &Feature) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn overlay_colors_match_the_design_note() {
-        assert_eq!(OverlayColors::DAY.route_casing.0, [0x1E, 0x48, 0xB8, 0xFF]);
+    fn overlay_colors_are_violet() {
+        assert_eq!(OverlayColors::DAY.route.0, [0x7C, 0x3A, 0xED, 0xFF]);
+        assert_eq!(OverlayColors::DAY.route_casing.0, [0x4C, 0x1D, 0x95, 0xFF]);
+        assert_eq!(OverlayColors::NIGHT.route.0, [0x9B, 0x6B, 0xFF, 0xFF]);
         assert_eq!(
             OverlayColors::NIGHT.route_casing.0,
-            [0x0B, 0x1F, 0x5C, 0xFF]
+            [0x2E, 0x10, 0x65, 0xFF]
         );
         assert_eq!(OverlayColors::DAY.trail.0, [0xA9, 0xB0, 0xBB, 0xFF]);
         assert_eq!(OverlayColors::NIGHT.trail.0, [0x4B, 0x51, 0x5B, 0xFF]);
@@ -517,7 +524,13 @@ mod tests {
         for (t, hex) in want {
             let c = route_color(t);
             assert_eq!(c, rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8));
-            for reserved in [NAV_BLUE, HAZARD_ORANGE, CLOSURE_RED, police] {
+            for reserved in [
+                NAV_VIOLET,
+                NAV_VIOLET_NIGHT,
+                HAZARD_ORANGE,
+                CLOSURE_RED,
+                police,
+            ] {
                 assert_ne!(c, reserved);
             }
         }
@@ -665,6 +678,25 @@ mod tests {
     }
 
     #[test]
+    fn navigation_violets_are_reserved() {
+        assert_eq!(NAV_VIOLET.0, [0x7C, 0x3A, 0xED, 0xFF]);
+        assert_eq!(NAV_VIOLET_NIGHT.0, [0x9B, 0x6B, 0xFF, 0xFF]);
+        for s in [Style::day(), Style::night()] {
+            let mut all = vec![s.background];
+            for r in &s.rules {
+                match r.paint {
+                    Paint::Fill(c) | Paint::Line { color: c, .. } => all.push(c),
+                }
+            }
+            all.extend(s.labels.colors());
+            assert!(
+                all.iter()
+                    .all(|&c| c != NAV_VIOLET && c != NAV_VIOLET_NIGHT)
+            );
+        }
+    }
+
+    #[test]
     fn reserved_colors_not_in_base_map() {
         for s in [Style::day(), Style::night()] {
             let mut all = vec![s.background];
@@ -676,7 +708,11 @@ mod tests {
             all.extend(s.labels.colors());
             for c in all {
                 assert!(
-                    c != NAV_BLUE && c != HAZARD_ORANGE && c != CLOSURE_RED && c != POLICE_BLUE
+                    c != NAV_VIOLET
+                        && c != NAV_VIOLET_NIGHT
+                        && c != HAZARD_ORANGE
+                        && c != CLOSURE_RED
+                        && c != POLICE_BLUE
                 );
             }
         }

@@ -180,8 +180,8 @@ fn place_label(anchor: Anchor, surface: (u32, u32), label: (u32, u32), scale: f3
 
 /// Most result rows drawn under the query line.
 const MAX_SEARCH_ROWS: usize = 8;
-/// Navigation blue: the selected search row.
-const NAV_BLUE: [u8; 3] = [0x2F, 0x6B, 0xFF];
+/// Navigation violet: the selected search row.
+const NAV_VIOLET: [u8; 3] = [0x7C, 0x3A, 0xED];
 
 /// Top of the search panel: under the status line, same margin as the labels.
 fn search_panel_top(surface: (u32, u32), scale: f32, status_h: f32) -> f32 {
@@ -348,7 +348,7 @@ impl Overlay {
         let (fg, plate) = if key.5 {
             (
                 [0xFF, 0xFF, 0xFF],
-                [NAV_BLUE[0], NAV_BLUE[1], NAV_BLUE[2], 0xFF],
+                [NAV_VIOLET[0], NAV_VIOLET[1], NAV_VIOLET[2], 0xFF],
             )
         } else if key.1 {
             ([0xE6, 0xE8, 0xEB], [0x11, 0x14, 0x18, alpha])

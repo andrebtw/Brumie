@@ -695,8 +695,12 @@ impl MapRenderer {
         let haze = mesh.indices.len() as u32;
         let mut markers = [[0.0; 4]; DRAWN_MARKERS];
         let mut marker_count = 0;
-        let pin = self.overlay.pin.map(|p| overlay::pin_mesh(camera, p));
-        let puck = self.overlay.puck.map(|p| overlay::puck_mesh(camera, p));
+        let nav = self.overlay.nav_color;
+        let pin = self.overlay.pin.map(|p| overlay::pin_mesh(camera, p, nav));
+        let puck = self
+            .overlay
+            .puck
+            .map(|p| overlay::puck_mesh(camera, p, nav));
         for m in [pin, puck].into_iter().flatten() {
             if let Some(b) = mesh_bounds(&m) {
                 markers[marker_count] = b;

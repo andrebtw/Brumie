@@ -13,7 +13,7 @@ use brumie_core::nav::{
     Fix, Glide, NavState, NavStatus, PuckPose, Trip, is_decision, split_route, wrong_exits,
 };
 use brumie_core::routing::{Graph, GraphId, ManeuverKind, Route, RoutingSource};
-use brumie_core::style::{NAV_BLUE, OverlayColors};
+use brumie_core::style::OverlayColors;
 use brumie_core::view::FollowInput;
 use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
 use brumie_render_wgpu::{Casing, MapOverlay, OverlayLine, Puck};
@@ -467,7 +467,7 @@ impl Drive {
     }
 
     /// What the map shows at the simulator's clock: the driven part of the
-    /// route in the trail color, the rest in navigation blue with its
+    /// route in the trail color, the rest in navigation violet with its
     /// casing, the pin at the destination and the puck, plus the follow
     /// camera's input (none before the first fix).
     pub fn frame(&mut self, night: bool) -> (MapOverlay, Option<FollowInput>) {
@@ -522,15 +522,16 @@ impl Drive {
                 let (driven, ahead) = split_route(shape, p);
                 vec![
                     line(&driven, colors.trail, false),
-                    line(&ahead, NAV_BLUE, true),
+                    line(&ahead, colors.route, true),
                 ]
             }
-            None => vec![line(shape, NAV_BLUE, true)],
+            None => vec![line(shape, colors.route, true)],
         };
         MapOverlay {
             lines,
             puck,
             pin: shape.last().map(|&p| project(p)),
+            nav_color: colors.route,
         }
     }
 }
@@ -952,7 +953,7 @@ mod tests {
             "labels may cover the driven trail"
         );
         let rest = &o.lines[1];
-        assert!(rest.color == NAV_BLUE && rest.width_px == 12.0);
+        assert!(rest.color == OverlayColors::DAY.route && rest.width_px == 12.0);
         assert!(rest.avoid_labels, "labels keep clear of the route ahead");
         assert_eq!(rest.casing.map(|c| c.width_px), Some(17.0));
         assert!(o.puck.is_some() && o.pin.is_some());

@@ -11,7 +11,7 @@ use brumie_core::mvt::{
 };
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::{LabelPalette, NAV_BLUE, OverlayColors, Rgba, Style};
+use brumie_core::style::{LabelPalette, OverlayColors, Rgba, Style};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
     Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
@@ -565,7 +565,7 @@ fn worker_feed_matches_inline_frame() {
 }
 
 /// A drive on the synthetic tile, tilted: the driven trail behind the puck,
-/// the route with a turn ahead in navigation blue with its casing, the pin
+/// the route with a turn ahead in navigation violet with its casing, the pin
 /// at the end.
 fn driving(name: &str, night: bool) {
     let o = tile_origin(SYNTH_TILE);
@@ -605,7 +605,7 @@ fn driving(name: &str, night: bool) {
             line(vec![start, puck], colors.trail, 14.0, None),
             line(
                 vec![puck, turn, at(0.62, 0.30), end],
-                NAV_BLUE,
+                colors.route,
                 12.0,
                 Some(Casing {
                     color: colors.route_casing,
@@ -618,6 +618,7 @@ fn driving(name: &str, night: bool) {
             heading_deg: 20.0,
         }),
         pin: Some(end),
+        nav_color: colors.route,
     };
     let style = if night { Style::night() } else { Style::day() };
     check_with(name, &camera, &style, &Synthetic::new(), overlay);
@@ -1157,7 +1158,7 @@ fn labels_driving(name: &str, night: bool) {
             },
             OverlayLine {
                 points: route,
-                color: NAV_BLUE,
+                color: colors.route,
                 width_px: 12.0,
                 casing: Some(Casing {
                     color: colors.route_casing,
@@ -1171,6 +1172,7 @@ fn labels_driving(name: &str, night: bool) {
             heading_deg: 10.0,
         }),
         pin: Some(tile_point(LABEL_PIN)),
+        nav_color: colors.route,
     };
     let style = if night { Style::night() } else { Style::day() };
     check_labels(name, &camera, &style, overlay, Detail::Driving);

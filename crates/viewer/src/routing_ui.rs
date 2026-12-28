@@ -369,6 +369,7 @@ impl RouteUi {
             lines: self.lines(),
             puck: None,
             pin,
+            ..MapOverlay::default()
         }
     }
 }

@@ -7,7 +7,7 @@ use std::fmt;
 
 use crate::tessellate::{OverlayLine, TileMesh, Vertex};
 use brumie_core::geo::WorldPoint;
-use brumie_core::style::{NAV_BLUE, Rgba};
+use brumie_core::style::{NAV_VIOLET, Rgba};
 use brumie_core::view::Camera;
 use lyon_tessellation::geom::point;
 use lyon_tessellation::path::Path;
@@ -35,12 +35,25 @@ impl fmt::Debug for Puck {
 
 /// Everything drawn above the map: ground lines (in order, the last on
 /// top), then the pin, then the puck.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MapOverlay {
     pub lines: Vec<OverlayLine>,
     pub puck: Option<Puck>,
     /// The destination.
     pub pin: Option<WorldPoint>,
+    /// Fill of the puck and the pin (day or night navigation violet).
+    pub nav_color: Rgba,
+}
+
+impl Default for MapOverlay {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            puck: None,
+            pin: None,
+            nav_color: NAV_VIOLET,
+        }
+    }
 }
 
 impl fmt::Debug for MapOverlay {
@@ -142,7 +155,7 @@ fn fill_only(path: &Path, color: Rgba, out: &mut TileMesh) {
 
 /// The puck of `p` in screen px, or an empty mesh when it is behind the
 /// camera or not finite. The arrow is turned by `heading - bearing`.
-pub(crate) fn puck_mesh(camera: &Camera, p: Puck) -> TileMesh {
+pub(crate) fn puck_mesh(camera: &Camera, p: Puck, fill: Rgba) -> TileMesh {
     let mut mesh = TileMesh::default();
     let Some(at) = camera.world_to_screen(p.pos) else {
         return mesh;
@@ -156,13 +169,13 @@ pub(crate) fn puck_mesh(camera: &Camera, p: Puck) -> TileMesh {
     let (s, c) = turn.sin_cos();
     let k = camera.effective_pixel_ratio() as f32;
     let pts = PUCK.map(|[x, y]| [at[0] + (x * c - y * s) * k, at[1] + (x * s + y * c) * k]);
-    bordered(&polygon(&pts), NAV_BLUE, PUCK_BORDER_PX * k, &mut mesh);
+    bordered(&polygon(&pts), fill, PUCK_BORDER_PX * k, &mut mesh);
     mesh
 }
 
 /// The pin at `p` in screen px (upright, tip at the point), or an empty mesh
 /// when it is behind the camera.
-pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint) -> TileMesh {
+pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint, fill: Rgba) -> TileMesh {
     let mut mesh = TileMesh::default();
     let Some(at) = camera.world_to_screen(p) else {
         return mesh;
@@ -182,7 +195,7 @@ pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint) -> TileMesh {
         let a = start + span * i as f32 / PIN_ARC_STEPS as f32;
         pts.push(to_screen(r * a.cos(), -d + r * a.sin()));
     }
-    bordered(&polygon(&pts), NAV_BLUE, PIN_BORDER_PX * k, &mut mesh);
+    bordered(&polygon(&pts), fill, PIN_BORDER_PX * k, &mut mesh);
     let dot: Vec<[f32; 2]> = (0..16)
         .map(|i| {
             let a = i as f32 / 16.0 * 2.0 * core::f32::consts::PI;
@@ -199,6 +212,7 @@ pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint) -> TileMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brumie_core::style::NAV_VIOLET_NIGHT;
 
     #[test]
     fn debug_hides_positions() {
@@ -209,7 +223,7 @@ mod tests {
         let o = MapOverlay {
             lines: vec![OverlayLine {
                 points: vec![p, p],
-                color: NAV_BLUE,
+                color: NAV_VIOLET,
                 width_px: 4.0,
                 casing: None,
                 avoid_labels: true,
@@ -219,6 +233,7 @@ mod tests {
                 heading_deg: 0.0,
             }),
             pin: Some(p),
+            nav_color: NAV_VIOLET,
         };
         let s = format!("{o:?}");
         assert!(s.contains("<hidden>") && !s.contains("123456") && !s.contains("654321"));
@@ -239,7 +254,7 @@ mod tests {
     fn blue_vertices(mesh: &TileMesh) -> Vec<[f32; 2]> {
         mesh.vertices
             .iter()
-            .filter(|v| v.color == NAV_BLUE.0)
+            .filter(|v| v.color == NAV_VIOLET.0)
             .map(|v| v.pos)
             .collect()
     }
@@ -259,6 +274,7 @@ mod tests {
                 pos,
                 heading_deg: 90.0,
             },
+            NAV_VIOLET,
         );
         let blue = blue_vertices(&up);
         assert!(!blue.is_empty());
@@ -282,6 +298,7 @@ mod tests {
                 pos,
                 heading_deg: 180.0,
             },
+            NAV_VIOLET,
         );
         let blue = blue_vertices(&right);
         let tip = blue
@@ -300,11 +317,12 @@ mod tests {
                 pos: cam.center,
                 heading_deg: 0.0,
             },
+            NAV_VIOLET,
         );
         let first_blue = mesh
             .vertices
             .iter()
-            .position(|v| v.color == NAV_BLUE.0)
+            .position(|v| v.color == NAV_VIOLET.0)
             .unwrap();
         let last_white = mesh
             .vertices
@@ -319,7 +337,24 @@ mod tests {
                 .map(|v| v.pos[1])
                 .fold(f32::MAX, f32::min)
         };
-        assert!((top(NAV_BLUE.0) - top(WHITE.0) - 3.5).abs() < 0.3);
+        assert!((top(NAV_VIOLET.0) - top(WHITE.0) - 3.5).abs() < 0.3);
+    }
+
+    #[test]
+    fn puck_uses_nav_color() {
+        let cam = camera(0.0, 0.0);
+        let mesh = puck_mesh(
+            &cam,
+            Puck {
+                pos: cam.center,
+                heading_deg: 0.0,
+            },
+            NAV_VIOLET_NIGHT,
+        );
+        assert!(mesh.vertices.iter().any(|v| v.color == NAV_VIOLET_NIGHT.0));
+        assert!(mesh.vertices.iter().all(|v| v.color != NAV_VIOLET.0));
+        let pin = pin_mesh(&cam, cam.center, NAV_VIOLET_NIGHT);
+        assert!(pin.vertices.iter().any(|v| v.color == NAV_VIOLET_NIGHT.0));
     }
 
     #[test]
@@ -332,9 +367,9 @@ mod tests {
             pos: behind,
             heading_deg: 0.0,
         };
-        let mesh = puck_mesh(&cam, puck);
+        let mesh = puck_mesh(&cam, puck, NAV_VIOLET);
         assert!(mesh.vertices.is_empty() && mesh.indices.is_empty());
-        assert!(pin_mesh(&cam, behind).vertices.is_empty());
+        assert!(pin_mesh(&cam, behind, NAV_VIOLET).vertices.is_empty());
         let nan = Puck {
             pos: WorldPoint {
                 x: f64::NAN,
@@ -342,7 +377,7 @@ mod tests {
             },
             heading_deg: 0.0,
         };
-        assert!(puck_mesh(&cam, nan).vertices.is_empty());
+        assert!(puck_mesh(&cam, nan, NAV_VIOLET).vertices.is_empty());
     }
 
     #[test]
@@ -350,7 +385,7 @@ mod tests {
         for bearing in [0.0, 130.0] {
             let cam = camera(bearing, 0.0);
             let at = cam.world_to_screen(cam.center).unwrap();
-            let mesh = pin_mesh(&cam, cam.center);
+            let mesh = pin_mesh(&cam, cam.center, NAV_VIOLET);
             let blue = blue_vertices(&mesh);
             let (min_x, max_x) = blue
                 .iter()
@@ -384,6 +419,7 @@ mod tests {
                 pos: cam.center,
                 heading_deg: 0.0,
             },
+            NAV_VIOLET,
         );
         let blue = blue_vertices(&mesh);
         let top = blue.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
