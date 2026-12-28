@@ -1103,7 +1103,8 @@ mod tests {
             &mut SearchScratch::new(),
         )
         .expect("choices");
-        let first = &cards[0].route;
+        // The last card is the alternative: it leaves the fastest route.
+        let first = &cards[cards.len() - 1].route;
         let mut g = Graph::new(&src);
         let mut car = SimCar::start(&mut g, first, 0, 1);
         car.sim().set_quality(GpsQuality::Clean);
@@ -1112,7 +1113,8 @@ mod tests {
             before = car.sim().advance(1.0).or(before);
         }
         let before = before.expect("a fix").pos;
-        // A reroute starts at the car: the new route's match is its start.
+        // A reroute from the car to the station, which parts from the old path
+        // somewhere ahead: a car that kept the old path would be off it.
         let second = &route_choices(
             &src,
             before,
@@ -1130,9 +1132,20 @@ mod tests {
         // A new generation: the car moves onto the new path from the match.
         car.follow_if_needed(&mut g, second, &state(1, 0, Some(0)));
         assert!(!car.needs_follow(&state(1, 0, Some(0))));
-        let next = car.sim().advance(1.0).expect("a fix").pos;
-        let (e, n) = delta_m(before, next);
-        assert!(e.hypot(n) < 30.0, "the car jumped {:.0} m", e.hypot(n));
+        let mut last = before;
+        for _ in 0..60 {
+            if let Some(fix) = car.sim().advance(1.0) {
+                let (e, n) = delta_m(last, fix.pos);
+                assert!(e.hypot(n) < 30.0, "the car jumped {:.0} m", e.hypot(n));
+                last = fix.pos;
+                assert!(
+                    off_route_m(second, last) < 15.0,
+                    "the car is not on the new route"
+                );
+            }
+        }
+        let (e, n) = delta_m(before, last);
+        assert!(e.hypot(n) > 5.0, "the car did not move");
     }
 
     #[test]
@@ -1153,19 +1166,14 @@ mod tests {
         car.sim().set_quality(GpsQuality::Clean);
         assert!(car.turn(&mut g, route, &state(0, 3, None), SimTurn::MissNext));
         let mut farthest = 0.0_f64;
-        let mut at_s = None;
-        for t in 1..=600 {
+        for _ in 0..600 {
             if let Some(fix) = car.sim().advance(1.0) {
                 farthest = farthest.max(off_route_m(route, fix.pos));
-                if farthest > 40.0 {
-                    at_s.get_or_insert(t);
-                }
             }
         }
-        assert!(
-            at_s.is_some(),
-            "only {farthest:.0} m off the route in 600 s"
-        );
+        // 600 s: the turn lies far enough along the route that 60 s of a
+        // slow first road does not reach it.
+        assert!(farthest > 40.0, "only {farthest:.0} m off the route");
     }
 
     #[test]
