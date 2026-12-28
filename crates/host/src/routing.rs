@@ -24,8 +24,8 @@
 //! per result. A job that panics is reported as `Err(RouteError::NoRoute)`,
 //! so the thread keeps running and every started job of the current
 //! generation is answered (a junction job: once per wrong exit it routed).
-//! `notify` is never called with the state lock held (it may call
-//! `try_recv`), and dropping the last `Arc<RoutingWorkers>` inside it, on a
+//! `notify` runs only on routing threads, never with the state lock held
+//! (it may call `try_recv`, and one call may find several results), and dropping the last `Arc<RoutingWorkers>` inside it, on a
 //! routing thread, does not join that thread.
 //! Nothing here logs: positions never leave the job and its result.
 use brumie_core::geo::LonLat;
@@ -128,7 +128,9 @@ pub enum Job {
     },
     /// One route of `route_type` from `from` to `to` (urgent). Shares the
     /// slot of `Choices`: a newer `Route` or `Choices` replaces a queued
-    /// one, which is answered with [`JobResult::Superseded`].
+    /// one, which is answered with [`JobResult::Superseded`]. Once the
+    /// workers are dropped, queued jobs are never answered and results may
+    /// not be delivered: the owner releases its own waiters.
     Route {
         id: u64,
         from: LonLat,
@@ -260,7 +262,9 @@ pub enum JobResult {
         search_ms: u32,
     },
     /// A queued `Route` or `Choices` job `id` was replaced before it
-    /// started: it will not be answered otherwise.
+    /// started: it will not be answered otherwise. It is queued without a
+    /// `notify` of its own; the routing thread's next `notify` follows.
+    /// After the workers are dropped nothing is answered any more.
     Superseded { id: u64 },
     Reroute {
         generation: u32,
@@ -426,8 +430,9 @@ struct Shared {
 }
 
 impl Shared {
-    /// Calls the host's callback; it must not stop the caller. Never call
-    /// it with `state` locked: it may call `try_recv`.
+    /// Calls the host's callback; it must not stop the caller. Only
+    /// routing threads call it, never with `state` locked (it may call
+    /// `try_recv`).
     fn notify_one(&self) {
         let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)()));
     }
@@ -527,14 +532,15 @@ impl RoutingWorkers {
     /// Queues `job` on its thread (see the module docs) and wakes it.
     pub fn submit(&self, job: Job) {
         let mut s = lock(&self.shared.state);
-        let mut superseded = false;
         let urgent = match job {
             Job::Choices { .. } | Job::Route { .. } => {
                 if let Some(Job::Choices { id, .. } | Job::Route { id, .. }) =
                     s.choices.replace(job)
                 {
+                    // Delivered by a routing thread's next `notify`: a slot
+                    // is only occupied while a worker is busy, woken or
+                    // gated, and it notifies for every result it sends.
                     s.results.push_back(JobResult::Superseded { id });
-                    superseded = true;
                 }
                 true
             }
@@ -561,10 +567,6 @@ impl RoutingWorkers {
             self.shared.urgent_cv.notify_one();
         } else {
             self.shared.bg_cv.notify_one();
-        }
-        // Never with the lock held: `notify` may take results.
-        if superseded {
-            self.shared.notify_one();
         }
     }
 
@@ -612,7 +614,8 @@ impl RoutingWorkers {
 
 impl Drop for RoutingWorkers {
     /// Stops both threads: a running search finishes, queued jobs are
-    /// dropped. Returns once both have exited, except the current thread
+    /// dropped without an answer (not even `Superseded`) and results may
+    /// stay undelivered: the owner must release anyone waiting. Returns once both have exited, except the current thread
     /// (the last `Arc` dropped inside `notify`): it only gets the shutdown
     /// flag and ends when it returns to its loop.
     fn drop(&mut self) {
@@ -1387,12 +1390,55 @@ pub(crate) mod tests {
                     let _ = lock(&tx).send(());
                 }
             });
-            let w = RoutingWorkers::spawn(fixture(), notify);
-            w.submit(route_job(1));
-            *lock(&slot) = Some(Arc::new(w));
+            let w = Arc::new(RoutingWorkers::spawn(fixture(), notify));
+            // The slot holds the only strong reference before the job runs.
+            *lock(&slot) = Some(Arc::clone(&w));
+            let w = Arc::downgrade(&w);
+            w.upgrade().expect("alive").submit(route_job(1));
             // A panic while dropping would skip the send above.
             rx.recv_timeout(WAIT).expect("dropped inside notify");
         });
+    }
+
+    #[test]
+    fn submit_never_notifies_on_the_callers_thread() {
+        let me = thread::current().id();
+        let ids: Arc<Mutex<Vec<thread::ThreadId>>> = Arc::new(Mutex::new(Vec::new()));
+        let i2 = Arc::clone(&ids);
+        let n = Arc::new(Notified::default());
+        let n2 = Arc::clone(&n);
+        let notify = Arc::new(move || {
+            lock(&i2).push(thread::current().id());
+            *n2.count.lock().unwrap() += 1;
+            n2.cv.notify_all();
+        });
+        let gate = Gate::closed();
+        let w = RoutingWorkers::spawn_with(
+            fixture(),
+            notify,
+            WorkerOptions {
+                urgent_gate: Some(Arc::clone(&gate)),
+                ..WorkerOptions::default()
+            },
+        );
+        w.submit(route_job(1));
+        w.submit(route_job(2));
+        w.submit(choices(3));
+        assert_eq!(n.count(), 0, "submit notified");
+        gate.open();
+        let mut seen = 0;
+        while seen < 3 {
+            if !matches!(
+                next(&w, &n),
+                JobResult::Superseded { .. } | JobResult::Choices { .. }
+            ) {
+                panic!("unexpected result");
+            }
+            seen += 1;
+        }
+        let ids = lock(&ids);
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|t| *t != me), "notify ran on the caller");
     }
 
     #[test]
