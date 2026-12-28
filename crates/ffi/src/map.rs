@@ -4,16 +4,24 @@
 //! Threading: every method may be called from any thread (UniFFI). The app
 //! calls the GPU methods (`attach_surface`, `resize`, `detach_surface`,
 //! `render_frame`) from its render thread only, so all wgpu work happens
-//! there. Three mutexes, never nested:
-//! - `inner`, the render lock: camera, motion and GPU state. `render_frame`
-//!   holds it while `get_current_texture` waits for vsync.
+//! there. Four mutexes of its own, never nested with each other:
+//! - `inner`, the render lock: camera, motion, follow mode and GPU state.
+//!   `render_frame` holds it while `get_current_texture` waits for vsync.
 //! - `input`: gestures queued by the UI thread (see [`PendingInput`]).
 //! - `stats`: frame timing for the debug overlay.
+//! - `navigator`: the navigator whose trip the map shows; `render_frame`
+//!   clones it out before taking `inner`.
+//!
+//! The one nesting: `render_frame` takes the navigator's own lock once per
+//! frame (`Navigator::drive_frame`) while holding `inner`. The order is
+//! always `inner` then navigator; the navigator never takes a `MapView`
+//! lock.
 //!
 //! The gesture methods (`pan`, `zoom_by`, `animate_zoom_by`, `fling`,
-//! `stop_motion`) and `frame_stats` take only `input` or `stats`, never the
-//! render lock, and neither of those is ever held across a GPU call: the UI
-//! thread never waits for a frame.
+//! `stop_motion`, `recenter`), `is_following` and `frame_stats` take only
+//! `input` or `stats` (or an atomic), never the render lock, and neither of
+//! those is ever held across a GPU call: the UI thread never waits for a
+//! frame.
 //!
 //! The device is created on the first attach and kept; the surface is
 //! recreated on every attach and dropped on detach, before the native window
@@ -23,14 +31,17 @@
 //! leaves this module.
 
 use crate::gpu_errors::{self, GpuErrorKind, GpuErrors};
+use crate::nav::{DriveFrame, GeoPoint, Navigator};
 use crate::pack::PackHandle;
 use crate::stats::{FrameStats, FrameTimer};
 use brumie_core::atlas::GlyphAtlas;
+use brumie_core::geo::unproject;
 use brumie_core::labels::Detail;
 use brumie_core::style::Style;
-use brumie_core::view::{Camera, Motion};
-use brumie_render_wgpu::{MAX_COVERED_BOXES, MapRenderer, TileFeed, TilePrep};
+use brumie_core::view::{Camera, CameraPose, FollowCamera, Motion};
+use brumie_render_wgpu::{MAX_COVERED_BOXES, MapOverlay, MapRenderer, TileFeed, TilePrep};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -38,6 +49,13 @@ use std::time::Instant;
 /// lost surface) and still ask for another frame. Past this the view waits
 /// for the next request (a resize or a new surface) instead of spinning.
 const MAX_ACQUIRE_RETRIES: u32 = 3;
+
+/// Seconds after the last gesture at which a paused follow mode comes back
+/// on its own.
+pub(crate) const FOLLOW_RETURN_S: f64 = 8.0;
+
+/// Seconds the camera takes to turn north up and flat when a trip ends.
+const TRIP_END_EASE_S: f64 = 0.6;
 
 /// Why a surface could not be attached. No strings: the app logs the kind
 /// only.
@@ -77,6 +95,11 @@ pub struct MapView {
     inner: Mutex<Inner>,
     input: Mutex<PendingInput>,
     stats: Mutex<FrameTimer>,
+    /// The navigator whose trip is shown, if any.
+    navigator: Mutex<Option<Arc<Navigator>>>,
+    /// Follow mode as of the last frame, for `is_following` (the UI thread
+    /// never waits for the render lock).
+    following: AtomicBool,
 }
 
 /// Gestures received since the last frame, applied at the start of the next
@@ -92,6 +115,8 @@ pub struct MapView {
 ///   an animated zoom replaces the running motion (as in `Motion`), a stop
 ///   cancels it, and each replaces an earlier queued request, so a stop
 ///   cancels a fling or zoom queued before it.
+/// - Any pan, pinch, rotation, tilt or animated zoom pauses follow mode
+///   (`touched`); a `recenter` queued with them turns it on again after.
 /// - A pan, pinch, rotation or tilt after a queued fling turns it into a stop: a finger is
 ///   on the map again, so the fling (and any running motion) ends.
 ///
@@ -118,6 +143,10 @@ struct PendingInput {
     /// Sum of the pitch changes, degrees.
     tilt: f64,
     motion: Option<MotionRequest>,
+    /// A gesture moved the camera: follow mode pauses.
+    touched: bool,
+    /// Follow mode on (only while a trip runs).
+    recenter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,6 +166,8 @@ impl PendingInput {
         rotate_anchor: [0.0, 0.0],
         tilt: 0.0,
         motion: None,
+        touched: false,
+        recenter: false,
     };
 
     fn pan(&mut self, dx: f32, dy: f32, x: f32, y: f32) {
@@ -187,6 +218,7 @@ impl PendingInput {
     }
 
     fn finger_moved(&mut self) {
+        self.touched = true;
         if matches!(self.motion, Some(MotionRequest::Fling(_))) {
             self.motion = Some(MotionRequest::Stop);
         }
@@ -256,6 +288,12 @@ struct Inner {
     labels_animating: bool,
     /// Prepares tiles off the render thread; spawned on the first attach.
     prep: Option<TilePrep>,
+    /// The overlay to hand to the renderer at the next draw (the trip's,
+    /// or an empty one once it ended).
+    overlay: Option<MapOverlay>,
+    /// Label detail: driving while a trip is shown.
+    detail: Detail,
+    drive: DriveMode,
     /// UI over the map that labels keep clear of, `[x0, y0, x1, y1]` px.
     covered: Vec<[f32; 4]>,
     /// Errors the device reports on its own; shared with every device made.
@@ -264,6 +302,18 @@ struct Inner {
     surface: Option<AttachedSurface>,
     gpu: Option<Gpu>,
     instance: Option<wgpu::Instance>,
+}
+
+/// Follow mode state.
+#[derive(Default)]
+struct DriveMode {
+    /// The last frame showed a trip.
+    driving: bool,
+    /// The camera follows the puck.
+    following: bool,
+    follow: FollowCamera,
+    /// Frame time of the last gesture that paused follow mode.
+    paused_at_nanos: Option<i64>,
 }
 
 /// The device, kept from the first attach on.
@@ -331,6 +381,43 @@ impl MapView {
     fn timer(&self) -> MutexGuard<'_, FrameTimer> {
         self.stats.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The navigator slot. Never held with `inner`.
+    fn navigator_slot(&self) -> MutexGuard<'_, Option<Arc<Navigator>>> {
+        self.navigator.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `render_frame` without a surface, for tests.
+    #[cfg(test)]
+    pub(crate) fn step_for_test(&self, frame_time_nanos: i64) -> bool {
+        self.render_frame(frame_time_nanos)
+    }
+}
+
+impl DriveMode {
+    /// A gesture at `now_nanos`: follow mode pauses (while driving).
+    fn pause(&mut self, now_nanos: i64) {
+        if self.driving {
+            self.following = false;
+            self.paused_at_nanos = Some(now_nanos);
+        }
+    }
+
+    /// Follow mode on; the camera glides in from where it is.
+    fn enter(&mut self, motion: &mut Motion) {
+        self.following = true;
+        self.paused_at_nanos = None;
+        self.follow.reset();
+        motion.stop();
+    }
+
+    /// True when a paused follow mode is due back at `now_nanos`.
+    fn due_back(&self, now_nanos: i64) -> bool {
+        !self.following
+            && self
+                .paused_at_nanos
+                .is_some_and(|at| now_nanos.saturating_sub(at) as f64 >= FOLLOW_RETURN_S * 1e9)
+    }
 }
 
 #[uniffi::export]
@@ -364,6 +451,9 @@ impl MapView {
                 last_drawn: None,
                 labels_animating: false,
                 prep: None,
+                overlay: None,
+                detail: Detail::Browsing,
+                drive: DriveMode::default(),
                 covered: Vec::new(),
                 gpu_errors: GpuErrors::new(),
                 surface: None,
@@ -372,6 +462,8 @@ impl MapView {
             }),
             input: Mutex::new(PendingInput::NONE),
             stats: Mutex::new(FrameTimer::new()),
+            navigator: Mutex::new(None),
+            following: AtomicBool::new(false),
         })
     }
 
@@ -429,10 +521,15 @@ impl MapView {
     }
 
     /// Applies the gestures queued since the last frame, steps the motion to
-    /// `frame_time_nanos` (Choreographer frame time) and draws a frame if a
-    /// surface is attached. Returns true while another frame is needed: a
-    /// motion is running, tiles are still pending or a label is fading. Without a surface
-    /// nothing is drawn and no tile can be pending.
+    /// `frame_time_nanos` (Choreographer frame time), takes the trip's
+    /// overlay and steps the follow camera (see [`Self::set_navigator`]),
+    /// and draws a frame if a surface is attached. Returns true while
+    /// another frame is needed: a motion is running, tiles are still
+    /// pending, a label is fading, the puck moves or settles, or the follow
+    /// camera has not reached its pose. Once the car stands still and all
+    /// that settled it returns false; Kotlin's next request (the next fix)
+    /// draws again. Without a surface nothing is drawn and no tile can be
+    /// pending.
     ///
     /// A drawn frame is recorded in the frame stats: the interval since the
     /// previous drawn frame and the wall time spent in this call (which
@@ -442,16 +539,27 @@ impl MapView {
         // Taken and released before the render lock: the UI thread can queue
         // the next gestures while this frame draws.
         let input = core::mem::replace(&mut *self.input(), PendingInput::NONE);
+        // Cloned out before the render lock (never nested with it); dropped
+        // after it is released.
+        let navigator = self.navigator_slot().clone();
         let (drawn, more) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             input.apply(&mut inner.camera, &mut inner.motion);
+            if input.touched {
+                inner.drive.pause(frame_time_nanos);
+            }
             let dt = inner.previous_frame_nanos.map_or(0.0, |previous| {
                 frame_time_nanos.saturating_sub(previous) as f64 / 1e9
             });
             // `Motion::step` clamps dt (negative counts as 0, long gaps are cut).
             inner.motion.step(&mut inner.camera, dt);
-            let drawn = inner.draw(input != PendingInput::NONE);
+            // Lock order: `inner`, then the navigator's (once per frame).
+            let frame = navigator
+                .as_ref()
+                .and_then(|n| n.drive_frame(&inner.camera, inner.dark));
+            let drive_more = inner.drive_step(frame, input.recenter, frame_time_nanos, dt);
+            let drawn = inner.draw(input != PendingInput::NONE || drive_more);
             let tiles_in_flight = inner.prep.as_ref().is_some_and(|p| p.in_flight() > 0);
             let (more, animating) = frame_decision(
                 &drawn,
@@ -459,10 +567,14 @@ impl MapView {
                 inner.motion.is_active(),
                 &mut inner.failed_acquires,
             );
+            let more = more || drive_more;
             inner.labels_animating = animating;
             inner.previous_frame_nanos = more.then_some(frame_time_nanos);
+            self.following
+                .store(inner.drive.following, Ordering::Relaxed);
             (drawn, more)
         };
+        drop(navigator);
         if let Drawn::Frame { label_ms, .. } = drawn {
             let render_ms = started.elapsed().as_secs_f32() * 1000.0;
             self.timer().record(frame_time_nanos, render_ms, label_ms);
@@ -503,10 +615,48 @@ impl MapView {
     /// Double tap: animates a zoom by `factor` about (`x`, `y`), replacing
     /// any running motion. Queued for the next frame.
     pub fn animate_zoom_by(&self, factor: f32, x: f32, y: f32) {
-        self.input().motion = Some(MotionRequest::AnimateZoom {
+        let mut input = self.input();
+        input.motion = Some(MotionRequest::AnimateZoom {
             factor: f64::from(factor),
             anchor: [x, y],
         });
+        // The follow camera would undo the zoom: it pauses, as for a pinch.
+        input.touched = true;
+    }
+
+    /// The navigator whose trip the map shows (`None`: none). Each frame
+    /// draws its trip's route and puck with driving label detail. A trip
+    /// starting turns follow mode on: the camera glides to the puck, heading
+    /// up and tilted. A pan, pinch, rotation, tilt or double-tap zoom pauses
+    /// it; [`FOLLOW_RETURN_S`] (8 s) after the last one it comes back on its
+    /// own (at the next frame drawn). When the trip ends (or the navigator
+    /// is removed) the overlay is cleared, labels go back to browsing detail
+    /// and the camera eases to north up, flat. Never waits for the render
+    /// thread.
+    pub fn set_navigator(&self, nav: Option<Arc<Navigator>>) {
+        let old = core::mem::replace(&mut *self.navigator_slot(), nav);
+        // A last reference is dropped outside the slot's lock.
+        drop(old);
+    }
+
+    /// Follow mode on again while a trip runs (the camera glides in). Queued
+    /// for the next frame; without a trip it does nothing.
+    pub fn recenter(&self) {
+        self.input().recenter = true;
+    }
+
+    /// Whether the camera follows the trip's puck (as of the last frame).
+    /// The app shows the recenter button while a trip runs and this is
+    /// false. Never waits for the render thread.
+    pub fn is_following(&self) -> bool {
+        self.following.load(Ordering::Relaxed)
+    }
+
+    /// The camera center: the search reference without a fix, and where a
+    /// simulated trip starts. Never logged.
+    pub fn center(&self) -> GeoPoint {
+        let center = self.lock().camera.pose().center;
+        GeoPoint::from(unproject(center))
     }
 
     /// Release after a drag: the content keeps moving with the finger's
@@ -564,6 +714,50 @@ impl MapView {
 }
 
 impl Inner {
+    /// Takes this frame's trip `frame` (`None`: no trip) and moves the
+    /// follow camera by `dt_s`. Returns whether another frame is needed for
+    /// the trip: the puck moves or settles, or the follow camera has not
+    /// reached its pose.
+    fn drive_step(
+        &mut self,
+        frame: Option<DriveFrame>,
+        recenter: bool,
+        now_nanos: i64,
+        dt_s: f64,
+    ) -> bool {
+        let Some(frame) = frame else {
+            if self.drive.driving {
+                // The trip ended: back to browsing, north up and flat.
+                self.drive = DriveMode::default();
+                self.overlay = Some(MapOverlay::default());
+                self.detail = Detail::Browsing;
+                let to = CameraPose {
+                    bearing_deg: 0.0,
+                    pitch_deg: 0.0,
+                    ..self.camera.pose()
+                };
+                self.motion.ease_to(&self.camera, to, TRIP_END_EASE_S);
+            }
+            return false;
+        };
+        if !self.drive.driving {
+            self.drive.driving = true;
+            self.detail = Detail::Driving;
+            self.drive.enter(&mut self.motion);
+        } else if recenter || self.drive.due_back(now_nanos) {
+            self.drive.enter(&mut self.motion);
+        }
+        self.overlay = Some(frame.overlay);
+        let mut camera_busy = false;
+        if self.drive.following
+            && let Some(input) = frame.follow
+        {
+            self.drive.follow.step(&mut self.camera, &input, dt_s);
+            camera_busy = !self.drive.follow.settled(&self.camera, &input);
+        }
+        frame.active || camera_busy
+    }
+
     fn attach(
         &mut self,
         window: PlatformWindow,
@@ -691,8 +885,9 @@ impl Inner {
 
     /// Draws one frame into the attached surface, if any.
     ///
-    /// `input_applied` tells whether gestures changed the camera this frame.
-    fn draw(&mut self, input_applied: bool) -> Drawn {
+    /// `changed` tells whether gestures changed the camera or the trip's
+    /// overlay changed this frame.
+    fn draw(&mut self, changed: bool) -> Drawn {
         if self.gpu_errors.take_fatal() {
             self.recover_device();
         }
@@ -709,10 +904,15 @@ impl Inner {
         let (Some(renderer), Some(prep)) = (gpu.renderer.as_mut(), self.prep.as_ref()) else {
             return Drawn::Nothing;
         };
+        // Also on a skipped frame, so a later one draws the latest.
+        if let Some(overlay) = self.overlay.take() {
+            renderer.set_overlay(overlay);
+        }
+        renderer.set_label_detail(self.detail);
         if Self::can_skip(
             self.last_drawn,
             (self.camera, self.dark),
-            input_applied || self.motion.is_active(),
+            changed || self.motion.is_active(),
             renderer.has_ready_tiles(prep) || self.labels_animating,
         ) {
             return Drawn::Skipped;
@@ -1269,6 +1469,236 @@ mod tests {
             assert!(t < 1_000_000_000, "the zoom animation never ends");
         }
         assert!((m.camera_zoom() - (start + 1.0)).abs() < 1e-6);
+    }
+
+    /// Drive mode: a real trip on the fixture, fed by hand. The trip clock
+    /// is moved on with the frame clock (`frame`), so the puck's motion is
+    /// measured between frames as on the phone.
+    mod drive {
+        use super::*;
+        use crate::nav::tests::{JAUDE, STATION, along, bounded, fix_at, nav};
+        use crate::nav::{GpsFix, Navigator};
+        use brumie_core::geo::project;
+        use brumie_core::view::{FOLLOW_PITCH_DEG, follow_zoom};
+
+        const FRAME_NS: i64 = 16_000_000;
+
+        struct Drive {
+            m: Arc<MapView>,
+            n: Arc<Navigator>,
+            shape: Vec<brumie_core::geo::LonLat>,
+            t: i64,
+        }
+
+        impl Drive {
+            /// A sized map with a navigator and a real trip from the Jaude to
+            /// the station; no fix yet.
+            fn start() -> Drive {
+                let m = sized_map();
+                let n = nav();
+                let route = bounded({
+                    let n = n.clone();
+                    move || n.plan_fastest(Some(JAUDE), STATION)
+                })
+                .expect("a route");
+                n.start_trip(route.clone(), false).expect("starts");
+                m.set_navigator(Some(n.clone()));
+                Drive {
+                    m,
+                    n,
+                    shape: route.route.shape.clone(),
+                    t: 1_000_000_000,
+                }
+            }
+
+            /// A fix `d` m along the route at `speed` m/s.
+            fn fix(&self, d: f64, speed: f32) -> GpsFix {
+                let (p, bearing) = along(&self.shape, d);
+                GpsFix {
+                    speed_mps: Some(speed),
+                    ..fix_at(p, bearing)
+                }
+            }
+
+            /// One frame 16 ms after the previous; returns whether another
+            /// is asked for.
+            fn frame(&mut self) -> bool {
+                self.t += FRAME_NS;
+                self.n.advance_clock_ms((FRAME_NS / 1_000_000) as u64);
+                self.m.step_for_test(self.t)
+            }
+
+            /// Frames for `seconds` of frame time, whatever they return.
+            fn run(&mut self, seconds: f64) {
+                let n = (seconds * 1e9 / FRAME_NS as f64).ceil() as usize;
+                for _ in 0..n {
+                    self.frame();
+                }
+            }
+        }
+
+        impl Drop for Drive {
+            fn drop(&mut self) {
+                self.m.set_navigator(None);
+                self.n.close();
+            }
+        }
+
+        #[test]
+        fn trip_turns_follow_on() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(2.0);
+            assert!(d.m.is_following());
+            let pitch = d.m.camera_pitch();
+            assert!((pitch - FOLLOW_PITCH_DEG).abs() < 0.5, "pitch {pitch}");
+            assert!(matches!(d.m.lock().detail, Detail::Driving));
+        }
+
+        #[test]
+        fn gesture_pauses_follow_then_it_returns() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(1.0);
+            assert!(d.m.is_following());
+            d.m.pan(30.0, 0.0, 200.0, 150.0);
+            d.frame();
+            assert!(!d.m.is_following(), "a pan pauses follow mode");
+            // Still paused just before 8 s: the camera stays where the
+            // finger left it.
+            d.run(FOLLOW_RETURN_S - 0.1);
+            assert!(!d.m.is_following(), "back too early");
+            let held = camera(&d.m);
+            d.frame();
+            assert_eq!(camera(&d.m), held, "the paused camera does not move");
+            d.run(0.2);
+            assert!(d.m.is_following(), "back 8 s after the last gesture");
+            // Every other gesture pauses it too.
+            d.m.zoom_by(1.2, 100.0, 100.0);
+            d.frame();
+            assert!(!d.m.is_following(), "pinch");
+            d.m.recenter();
+            d.frame();
+            d.m.rotate_by(5.0, 100.0, 100.0);
+            d.frame();
+            assert!(!d.m.is_following(), "rotation");
+            d.m.recenter();
+            d.frame();
+            d.m.tilt_by(-5.0);
+            d.frame();
+            assert!(!d.m.is_following(), "tilt");
+        }
+
+        #[test]
+        fn recenter_resumes_follow() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(1.0);
+            d.m.pan(80.0, 40.0, 200.0, 150.0);
+            d.frame();
+            assert!(!d.m.is_following());
+            d.m.recenter();
+            assert!(d.frame(), "the camera glides back in");
+            assert!(d.m.is_following());
+            // It glides back: pitch back near the follow pitch after 2 s.
+            d.m.tilt_by(-40.0);
+            d.frame();
+            d.m.recenter();
+            d.run(2.0);
+            assert!(d.m.is_following());
+            assert!((d.m.camera_pitch() - FOLLOW_PITCH_DEG).abs() < 0.5);
+        }
+
+        #[test]
+        fn recenter_without_a_trip_does_nothing() {
+            let m = sized_map();
+            m.recenter();
+            assert!(!m.step_for_test(0));
+            assert!(!m.is_following());
+            assert_eq!(m.camera_pitch(), 0.0);
+        }
+
+        /// Review focus 4: a car standing still stops the frames once the
+        /// puck and the follow camera have settled, and the next fix starts
+        /// them again. The camera starts at the car, at the follow zoom
+        /// (as when it showed the car before), and glides in the pitch,
+        /// bearing and puck place.
+        #[test]
+        fn still_car_stops_frames() {
+            let mut d = Drive::start();
+            let fix = d.fix(20.0, 0.0);
+            let turn_m = {
+                d.n.on_fix(fix);
+                d.n.snapshot().expect("a trip").distance_to_turn_m
+            };
+            {
+                let mut inner = d.m.lock();
+                inner.camera.center = project(brumie_core::geo::LonLat {
+                    lon: fix.lon,
+                    lat: fix.lat,
+                });
+                inner.camera.zoom = follow_zoom(0.0, turn_m);
+            }
+            let start = d.t;
+            while d.frame() {
+                assert!(
+                    d.t - start <= 3_000_000_000,
+                    "still drawing 3 s after a still fix"
+                );
+            }
+            assert!(d.m.is_following());
+            assert!((d.m.camera_pitch() - FOLLOW_PITCH_DEG).abs() < 0.05);
+            // Idle frames (a request from Kotlin) stay idle.
+            assert!(!d.frame());
+            assert!(!d.frame());
+            // The next fix, even at the same spot, is drawn.
+            d.n.on_fix(fix);
+            assert!(d.frame(), "a new fix asks for frames again");
+        }
+
+        #[test]
+        fn trip_end_restores_browsing() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(2.0);
+            assert!(d.m.camera_pitch() > 45.0);
+            d.n.end_trip();
+            assert!(d.frame(), "the camera eases back");
+            d.run(1.0);
+            assert!(!d.m.is_following());
+            let bearing = d.m.camera_bearing();
+            assert!(bearing < 1e-6 || bearing > 360.0 - 1e-6, "{bearing}");
+            assert!(d.m.camera_pitch() < 1e-6);
+            assert!(!d.frame(), "browsing and idle: no more frames");
+            let inner = d.m.lock();
+            assert!(matches!(inner.detail, Detail::Browsing));
+            let o = inner.overlay.as_ref().expect("an empty overlay to send");
+            assert!(o.lines.is_empty() && o.puck.is_none() && o.pin.is_none());
+        }
+
+        #[test]
+        fn no_navigator_ends_drive_mode() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(1.0);
+            d.m.set_navigator(None);
+            d.run(1.0);
+            assert!(!d.m.is_following());
+            assert!(d.m.camera_pitch() < 1e-6);
+        }
+
+        #[test]
+        fn center_is_the_camera_center() {
+            let m = map();
+            let c = m.center();
+            let back = project(brumie_core::geo::LonLat {
+                lon: c.lon,
+                lat: c.lat,
+            });
+            let cam = camera(&m);
+            assert!((back.x - cam.center.x).abs() < 1e-12);
+            assert!((back.y - cam.center.y).abs() < 1e-12);
+        }
     }
 
     /// R-I: the UI thread never waits for the render lock, which

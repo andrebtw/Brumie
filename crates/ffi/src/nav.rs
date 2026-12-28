@@ -350,11 +350,11 @@ impl PlannedRoute {
 }
 
 /// What the map draws for the trip this frame (for `MapView`).
-#[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
 pub(crate) struct DriveFrame {
     pub overlay: MapOverlay,
     pub follow: Option<FollowInput>,
-    /// The next frame may differ: keep drawing.
+    /// This frame shows something new (a fix, a route switch, a moving
+    /// puck) or the next may differ: draw it and keep drawing.
     pub active: bool,
 }
 
@@ -370,7 +370,6 @@ struct Running {
     /// A fix came since the trip started.
     got_fix: bool,
     /// The route generation of the last frame drawn.
-    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     drawn_generation: Option<u32>,
     /// The simulated car and clock of a simulated trip.
     #[cfg(feature = "sim-drive")]
@@ -380,7 +379,6 @@ struct Running {
 impl Running {
     /// The trip's clock at `wall_ms` (the navigator's clock): the
     /// simulated one for a simulated trip.
-    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     fn now_ms(&self, wall_ms: u64) -> u64 {
         #[cfg(feature = "sim-drive")]
         if let Some(sim) = &self.sim {
@@ -390,7 +388,6 @@ impl Running {
     }
 
     /// The car can still move (the puck glides).
-    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     fn moving(&self) -> bool {
         #[cfg(feature = "sim-drive")]
         if let Some(sim) = &self.sim {
@@ -794,12 +791,15 @@ impl Navigator {
 
     /// What the map draws for the trip at the trip clock's now, for
     /// `camera`; `None` without a trip. Short: one overlay build.
-    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     pub(crate) fn drive_frame(&self, camera: &Camera, night: bool) -> Option<DriveFrame> {
         let mut s = self.lock();
         let t = s.trip.as_mut()?;
         let now = t.now_ms(self.now_ms());
         let moving = t.moving();
+        // Read before the frame too: drawing a new fix clears its `pending`
+        // flag, and a still fix leaves nothing else that says it is new.
+        // That frame must be drawn (never skipped as unchanged).
+        let undrawn = t.view.settling(now);
         let (overlay, follow) = t.view.frame(now, camera, night, moving);
         let generation = t.view.state().generation;
         // A route switch is always drawn, whatever `settling` says.
@@ -807,7 +807,7 @@ impl Navigator {
         Some(DriveFrame {
             overlay,
             follow,
-            active: switched || t.view.settling(now),
+            active: switched || undrawn || t.view.settling(now),
         })
     }
 }
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
     }
 
     /// The point `d` metres along `shape` and the bearing of its segment.
-    fn along(shape: &[LonLat], d: f64) -> (GeoPoint, f32) {
+    pub(crate) fn along(shape: &[LonLat], d: f64) -> (GeoPoint, f32) {
         let mut left = d;
         for w in shape.windows(2) {
             let k = w[0].lat.to_radians().cos();
@@ -1369,6 +1369,52 @@ pub(crate) mod tests {
         assert!(f.active, "a new fix is drawn");
         n.end_trip();
         assert!(n.drive_frame(&camera(p), true).is_none());
+        n.close();
+    }
+
+    /// A new fix at speed 0, at the spot already drawn, still makes the
+    /// frame that draws it active; the frame after that is not.
+    #[test]
+    fn drive_frame_marks_a_new_still_fix() {
+        use brumie_core::geo::project;
+        use brumie_core::view::Camera;
+        let n = nav();
+        let route = bounded({
+            let n = n.clone();
+            move || n.plan_fastest(Some(JAUDE), STATION)
+        })
+        .expect("a route");
+        n.start_trip(route.clone(), false).expect("starts");
+        let (p, bearing) = along(&route.route.shape, 20.0);
+        let still = GpsFix {
+            speed_mps: Some(0.0),
+            ..fix_at(p, bearing)
+        };
+        let camera = Camera {
+            center: project(p.into()),
+            zoom: 17.0,
+            width: 400,
+            height: 600,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        n.on_fix(still);
+        let mut settled = false;
+        for _ in 0..200 {
+            n.advance_clock_ms(16);
+            if !n.drive_frame(&camera, false).expect("a frame").active {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "a still car settles");
+        n.advance_clock_ms(1000);
+        n.on_fix(still);
+        n.advance_clock_ms(16);
+        assert!(n.drive_frame(&camera, false).expect("a frame").active);
+        n.advance_clock_ms(16);
+        assert!(!n.drive_frame(&camera, false).expect("a frame").active);
         n.close();
     }
 
