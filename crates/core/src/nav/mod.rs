@@ -100,7 +100,9 @@ mod jobs;
 mod junction;
 mod line;
 
-pub use glide::{GLIDE_BLEND_TAU_S, GLIDE_EXTRAPOLATE_MAX_S, Glide, PuckPose, split_route};
+pub use glide::{
+    GLIDE_BLEND_TAU_S, GLIDE_CORRECT_TAU_S, GLIDE_EXTRAPOLATE_MAX_S, Glide, PuckPose, split_route,
+};
 use jobs::Jobs;
 pub use jobs::{MAX_PENDING_JOBS, NavJob, NavJobKind};
 pub use junction::{MAX_WRONG_EXITS, exits_after, is_decision, wrong_exits};
