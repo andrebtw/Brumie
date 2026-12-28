@@ -12,9 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use brumie_core::geo::{LonLat, WorldPoint, project};
-use brumie_core::nav::{
-    Fix, GLIDE_CORRECT_TAU_S, GLIDE_EXTRAPOLATE_MAX_S, Glide, NavState, PuckPose, Trip,
-};
+use brumie_core::nav::{Fix, GLIDE_EXTRAPOLATE_MAX_S, Glide, NavState, NavStatus, PuckPose, Trip};
 use brumie_core::routing::Route;
 use brumie_core::style::OverlayColors;
 use brumie_core::view::{Camera, FollowInput};
@@ -30,18 +28,19 @@ pub const TRAIL_WIDTH_PX: f32 = 14.0;
 /// The route is kept this far (a fraction of the view's larger side) around
 /// the view, on each side.
 const CLIP_MARGIN: f64 = 0.25;
-/// After the last fix that could move the puck, the glide extrapolates for
-/// `GLIDE_EXTRAPOLATE_MAX_S`, then its along-route error decays with
-/// `GLIDE_CORRECT_TAU_S` (the slowest constant; the blend one is shorter).
-/// This many taus leave under 0.3 % of the error (5 cm of a 20 m one).
-const SETTLE_TAUS: f64 = 6.0;
-/// A fix at less than this speed (m/s) does not move the glide.
-const STILL_SPEED_MPS: f32 = 0.1;
-/// A match this much (m) from the previous one counts as movement.
-const STILL_ALONG_M: f64 = 0.1;
-/// An off-route fix this much (degrees, about 0.1 m) from the previous one
-/// counts as movement.
-const STILL_DEG: f64 = 1e-6;
+/// A fix at or below this speed (m/s) is a standstill: GPS jitter must not
+/// move the puck by metres.
+const STANDSTILL_MPS: f32 = 0.5;
+/// A standstill fix whose match (or position, off the route) is further than
+/// this (m) from the last one given to the glide is fed to it anyway (a car
+/// creeping in a queue).
+const STANDSTILL_HOLD_M: f64 = 10.0;
+/// The puck counts as moving while its drawn speed is above this (m/s;
+/// 2 cm/s is far below a pixel per frame) or it turns faster than
+/// [`TURNING_DEG_S`] degrees per second.
+const DRAWN_STILL_MPS: f64 = 0.02;
+const TURNING_DEG_S: f64 = 1.0;
+const M_PER_DEG: f64 = 111_195.0;
 
 /// Driver, puck smoothing and overlay of one trip (one per trip, any clock
 /// in ms: the one of the fixes).
@@ -59,14 +58,25 @@ pub struct DriveView {
     glide_generation: u32,
     /// The route's shape in world coordinates, projected once per generation.
     projected: Arc<[WorldPoint]>,
-    /// The clock time of the last fix that could move the puck.
-    moved_at_ms: Option<u64>,
-    /// The route changed and no frame has been drawn since: the next frame
-    /// starts a blend, so it counts as settling.
-    blend_pending: bool,
-    /// The previous fix's match (along the route) and position, to tell a
-    /// car standing still from one that moves.
-    last_input: Option<(Option<f64>, LonLat)>,
+    /// A fix or a route switch came and no frame has been drawn since: the
+    /// next frame is drawn whatever it shows.
+    pending: bool,
+    /// The last fix given to the glide: its match, position, status and (for
+    /// the extrapolation) speed and time.
+    fed: Option<Fed>,
+    /// The last frame's pose and clock, and whether the puck was still
+    /// moving between the last two frames (true until two frames are known).
+    drawn: Option<(PuckPose, u64)>,
+    drawn_moving: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Fed {
+    along: Option<f64>,
+    pos: LonLat,
+    status: NavStatus,
+    speed_mps: f32,
+    time_ms: u64,
 }
 
 impl fmt::Debug for DriveView {
@@ -95,34 +105,51 @@ impl DriveView {
             driver,
             last_fix: None,
             shown: None,
-            moved_at_ms: None,
-            blend_pending: false,
-            last_input: None,
+            pending: false,
+            fed: None,
+            drawn: None,
+            drawn_moving: false,
         }
     }
 
-    /// Matches `fix` and moves the puck's smoothing to it.
+    /// Matches `fix` (the driver gets every one) and moves the puck's
+    /// smoothing to it, except for a standstill fix close to the last one
+    /// the glide got: GPS jitter at a light leaves the puck where it is.
     pub fn on_fix(&mut self, fix: &Fix, workers: &RoutingWorkers) -> NavState {
         self.last_fix = Some(*fix);
         self.state = self.driver.update(fix, workers);
         self.sync_glide();
-        self.glide.on_fix(&self.state, fix);
         let along = self.state.matched.map(|m| m.along_m);
-        let moved = fix.speed_mps > STILL_SPEED_MPS
-            || match (self.last_input, along) {
-                (None, _) => true,
-                (Some((Some(a), _)), Some(b)) => (a - b).abs() > STILL_ALONG_M,
-                (Some((None, p)), None) => {
-                    (p.lon - fix.pos.lon).abs() > STILL_DEG
-                        || (p.lat - fix.pos.lat).abs() > STILL_DEG
-                }
-                _ => true,
-            };
-        self.last_input = Some((along, fix.pos));
-        if moved {
-            self.touch(fix.time_ms);
+        let hold = fix.speed_mps <= STANDSTILL_MPS
+            && self.fed.is_some_and(|f| {
+                f.status == self.state.status
+                    && match (f.along, along) {
+                        (Some(a), Some(b)) => (a - b).abs() <= STANDSTILL_HOLD_M,
+                        (None, None) => {
+                            let k = f.pos.lat.to_radians().cos();
+                            ((f.pos.lon - fix.pos.lon) * k).hypot(f.pos.lat - fix.pos.lat)
+                                * M_PER_DEG
+                                <= STANDSTILL_HOLD_M
+                        }
+                        _ => false,
+                    }
+            });
+        if !hold {
+            self.feed(fix);
         }
+        self.pending = true;
         self.state
+    }
+
+    fn feed(&mut self, fix: &Fix) {
+        self.glide.on_fix(&self.state, fix);
+        self.fed = Some(Fed {
+            along: self.state.matched.map(|m| m.along_m),
+            pos: fix.pos,
+            status: self.state.status,
+            speed_mps: fix.speed_mps,
+            time_ms: fix.time_ms,
+        });
     }
 
     /// Hands a routing result to the driver. A result that is not the
@@ -171,19 +198,18 @@ impl DriveView {
         self.driver.stop(workers);
     }
 
-    /// True while the glide can still move the puck at `now_ms`: within the
-    /// bound after the last fix that could move it (a car standing still
-    /// gives fixes that do not renew it), or on the first frame after a route
-    /// switch. False before the first fix. The next moving fix makes it true
-    /// again.
+    /// True while a frame can still change the puck at `now_ms`: a fix or
+    /// route switch has not been drawn yet, the glide extrapolates a moving
+    /// fix, or the last two frames showed the puck (or its heading) still
+    /// moving. A car standing still settles within a few frames; the next
+    /// fix makes it true again. False before the first fix.
     pub fn settling(&self, now_ms: u64) -> bool {
-        let bound_ms =
-            ((GLIDE_EXTRAPOLATE_MAX_S + SETTLE_TAUS * GLIDE_CORRECT_TAU_S) * 1000.0) as u64;
-        self.blend_pending || self.moved_at_ms.is_some_and(|t| now_ms < t + bound_ms)
-    }
-
-    fn touch(&mut self, ms: u64) {
-        self.moved_at_ms = Some(self.moved_at_ms.map_or(ms, |t| t.max(ms)));
+        let extrapolating = self.fed.is_some_and(|f| {
+            f.speed_mps.is_finite()
+                && f.speed_mps > 0.0
+                && now_ms < f.time_ms + (GLIDE_EXTRAPOLATE_MAX_S * 1000.0) as u64
+        });
+        self.pending || extrapolating || self.drawn_moving
     }
 
     /// Rebuilds the glide and the projected shape when the route changed (a
@@ -201,9 +227,9 @@ impl DriveView {
         };
         self.projected = project_shape(self.driver.route());
         self.glide_generation = self.state.generation;
-        self.blend_pending = true;
+        self.pending = true;
         if let Some(fix) = self.last_fix {
-            self.glide.on_fix(&self.state, &fix);
+            self.feed(&fix);
         }
     }
 
@@ -211,10 +237,28 @@ impl DriveView {
     /// before the first fix.
     pub fn pose(&mut self, now_ms: u64) -> Option<PuckPose> {
         let pose = self.glide.at(now_ms);
-        if std::mem::take(&mut self.blend_pending) {
-            self.touch(now_ms);
-        }
+        self.pending = false;
         self.shown = pose.map(|p| (p, now_ms));
+        match (pose, self.drawn) {
+            (Some(p), Some((q, t))) if now_ms > t => {
+                let dt = (now_ms - t) as f64 / 1000.0;
+                let k = p.pos.lat.to_radians().cos();
+                let m = ((p.pos.lon - q.pos.lon) * k).hypot(p.pos.lat - q.pos.lat) * M_PER_DEG;
+                let turn = {
+                    let d = (f64::from(p.heading_deg) - f64::from(q.heading_deg)).rem_euclid(360.0);
+                    d.min(360.0 - d)
+                };
+                self.drawn_moving = m / dt > DRAWN_STILL_MPS || turn / dt > TURNING_DEG_S;
+                self.drawn = Some((p, now_ms));
+            }
+            // The same clock again: nothing to learn.
+            (Some(_), Some((_, t))) if now_ms == t => {}
+            (Some(p), _) => {
+                self.drawn_moving = true;
+                self.drawn = Some((p, now_ms));
+            }
+            (None, _) => {}
+        }
         pose
     }
 
@@ -676,6 +720,22 @@ mod tests {
         view.stop(&f.workers);
     }
 
+    /// Draws frames every 16 ms from `from` until `settling` is false (at
+    /// most `max_ms`); returns the clock of that frame, or `None`.
+    fn frames_until_settled(view: &mut DriveView, from: u64, max_ms: u64) -> Option<u64> {
+        let mut t = from;
+        loop {
+            view.pose(t);
+            if !view.settling(t) {
+                return Some(t);
+            }
+            if t >= from + max_ms {
+                return None;
+            }
+            t += 16;
+        }
+    }
+
     #[test]
     fn settling_follows_the_fixes() {
         let f = fixture();
@@ -684,17 +744,18 @@ mod tests {
         assert!(view.last_speed_mps().is_none());
         view.on_fix(&fix_at(f.route.shape[0], 5000), &f.workers);
         assert!(view.settling(5000));
+        view.pose(5000);
         assert!(view.settling(6000), "extrapolating");
-        assert!(!view.settling(60_000), "settled long after the last fix");
+        assert!(frames_until_settled(&mut view, 5016, 60_000).is_some());
         assert_eq!(view.last_speed_mps(), Some(10.0));
         assert_eq!(view.route().shape.len(), f.route.shape.len());
         assert!(view.trip().options == f.trip.options);
         view.stop(&f.workers);
     }
 
-    /// Fixes of a car standing still do not keep the map drawing.
+    /// A lone fix at speed 0 settles at once; the next fix is drawn.
     #[test]
-    fn a_still_car_stops_settling_and_a_moving_fix_restarts_it() {
+    fn one_still_fix_settles_within_three_seconds() {
         let f = fixture();
         let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
         let here = f.route.shape[10];
@@ -702,18 +763,55 @@ mod tests {
             speed_mps: 0.0,
             ..fix_at(here, t)
         };
-        view.on_fix(&still(0), &f.workers);
-        // One fix per second for two minutes, never moving.
-        for t in 1..=120u64 {
-            view.on_fix(&still(t * 1000), &f.workers);
+        view.on_fix(&still(1000), &f.workers);
+        assert!(view.settling(1000), "a new fix is drawn at least once");
+        let done = frames_until_settled(&mut view, 1000, 3000).expect("settles in 3 s");
+        assert!(done < 4000);
+        // A new fix after that, even at the same spot, is drawn again.
+        view.on_fix(&still(30_000), &f.workers);
+        assert!(view.settling(30_000));
+        assert!(frames_until_settled(&mut view, 30_000, 3000).is_some());
+        view.stop(&f.workers);
+    }
+
+    /// A car at a light with a jittering GPS: the puck holds still and the
+    /// map does not keep drawing.
+    #[test]
+    fn jittering_standstill_fixes_do_not_keep_settling() {
+        let f = fixture();
+        let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
+        let here = f.route.shape[10];
+        let k = here.lat.to_radians().cos();
+        let mut seed = 12345u64;
+        let mut jitter = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64 * 2.0 - 1.0) * 3.0
+        };
+        let mut first = None;
+        let mut last = None;
+        for sec in 0..60u64 {
+            let t = 1000 + sec * 1000;
+            let pos = LonLat {
+                lon: here.lon + jitter() / (111_195.0 * k),
+                lat: here.lat + jitter() / 111_195.0,
+            };
+            let fix = Fix {
+                speed_mps: 0.0,
+                ..fix_at(pos, t)
+            };
+            view.on_fix(&fix, &f.workers);
+            assert!(view.settling(t));
+            let done = frames_until_settled(&mut view, t, 3000);
+            assert!(done.is_some(), "still drawing 3 s after the fix at {sec} s");
+            let p = view.pose(t + 3000).expect("pose").pos;
+            first.get_or_insert(p);
+            last = Some(p);
         }
-        assert!(!view.settling(120_000), "still fixes keep it settling");
-        assert!(!view.settling(130_000));
-        // It moves again.
-        let next = f.route.shape[14];
-        view.on_fix(&fix_at(next, 121_000), &f.workers);
-        assert!(view.settling(121_000));
-        assert!(view.settling(122_000));
+        let (a, b) = (first.unwrap(), last.unwrap());
+        let moved = ((a.lon - b.lon) * k).hypot(a.lat - b.lat) * 111_195.0;
+        assert!(moved < 0.5, "the puck moved {moved:.2} m while standing");
         view.stop(&f.workers);
     }
 
@@ -749,14 +847,19 @@ mod tests {
         let f = fixture();
         let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
         view.on_fix(&fix_at(f.route.shape[3], 1000), &f.workers);
-        view.pose(1000);
-        assert!(!view.settling(1_000_000));
+        assert!(frames_until_settled(&mut view, 1000, 60_000).is_some());
+        let later = 1_000_000;
+        view.pose(later);
+        view.pose(later + 16);
+        assert!(!view.settling(later + 16));
         view.state.generation += 1;
         view.sync_glide();
-        assert!(view.settling(1_000_000), "the blend has not been drawn yet");
-        view.pose(1_000_000);
-        assert!(view.settling(1_000_000));
-        assert!(!view.settling(1_100_000));
+        assert!(
+            view.settling(later + 16),
+            "the blend has not been drawn yet"
+        );
+        view.pose(later + 32);
+        assert!(frames_until_settled(&mut view, later + 48, 60_000).is_some());
         view.stop(&f.workers);
     }
 }
