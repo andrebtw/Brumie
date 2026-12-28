@@ -27,6 +27,9 @@
 //! while, and `close` runs on Kotlin's main thread (or on a routing thread,
 //! which must not join itself).
 //!
+//! A simulated trip (debug builds, feature `sim-drive`) is driven by a
+//! `brumie-sim` thread: see `crate::sim` for its clock and how it stops.
+//!
 //! Nothing here logs or stores a position (project rule 1): the `Debug` of
 //! every type holding one prints `<hidden>`, and errors carry no strings.
 
@@ -369,6 +372,46 @@ struct Running {
     /// The route generation of the last frame drawn.
     #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     drawn_generation: Option<u32>,
+    /// The simulated car and clock of a simulated trip.
+    #[cfg(feature = "sim-drive")]
+    sim: Option<crate::sim::SimTrip>,
+}
+
+impl Running {
+    /// The trip's clock at `wall_ms` (the navigator's clock): the
+    /// simulated one for a simulated trip.
+    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
+    fn now_ms(&self, wall_ms: u64) -> u64 {
+        #[cfg(feature = "sim-drive")]
+        if let Some(sim) = &self.sim {
+            return sim.now_ms(wall_ms);
+        }
+        wall_ms
+    }
+
+    /// The car can still move (the puck glides).
+    #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
+    fn moving(&self) -> bool {
+        #[cfg(feature = "sim-drive")]
+        if let Some(sim) = &self.sim {
+            return sim.moving(&self.view);
+        }
+        self.view.state().status != NavStatus::Arrived
+    }
+
+    fn simulated(&self) -> bool {
+        #[cfg(feature = "sim-drive")]
+        return self.sim.is_some();
+        #[cfg(not(feature = "sim-drive"))]
+        false
+    }
+
+    fn sim_info(&self) -> Option<SimInfo> {
+        #[cfg(feature = "sim-drive")]
+        return self.sim.as_ref().map(crate::sim::SimTrip::info);
+        #[cfg(not(feature = "sim-drive"))]
+        None
+    }
 }
 
 /// Everything behind the navigator lock.
@@ -384,6 +427,10 @@ struct State {
     next_plan: u64,
     /// Plans waiting: job id and, once it came, the answer.
     plans: Vec<(u64, Option<PlanAnswer>)>,
+    /// The thread of the simulated trip. Taken out (and signalled) under
+    /// the lock, joined after it.
+    #[cfg(feature = "sim-drive")]
+    sim_thread: Option<crate::sim::SimThread>,
 }
 
 impl State {
@@ -409,6 +456,39 @@ impl State {
 
     fn forget(&mut self, id: u64) {
         self.plans.retain(|(i, _)| *i != id);
+    }
+
+    /// Ends the trip (its queued jobs never start) and takes out the
+    /// simulator's thread, already told to stop: no tick runs after this.
+    /// Join it with [`SimStop::join`] after releasing the lock.
+    fn end_trip(&mut self) -> SimStop {
+        if let (Some(t), Some(w)) = (self.trip.take(), self.workers.as_ref()) {
+            t.view.stop(w);
+        }
+        #[cfg(feature = "sim-drive")]
+        {
+            let thread = self.sim_thread.take();
+            if let Some(t) = &thread {
+                t.signal();
+            }
+            SimStop(thread)
+        }
+        #[cfg(not(feature = "sim-drive"))]
+        SimStop()
+    }
+}
+
+/// A stopped simulator thread, to join outside the navigator lock.
+#[must_use]
+struct SimStop(#[cfg(feature = "sim-drive")] Option<crate::sim::SimThread>);
+
+impl SimStop {
+    /// Waits for the thread (never when it is the caller).
+    fn join(self) {
+        #[cfg(feature = "sim-drive")]
+        if let Some(t) = self.0 {
+            t.stop();
+        }
     }
 }
 
@@ -437,6 +517,17 @@ pub struct Navigator {
     plan_cv: Condvar,
     /// The one search scratch, reused.
     search: Mutex<SearchScratch>,
+    /// This navigator, for the simulator's thread.
+    #[cfg(feature = "sim-drive")]
+    me: Weak<Navigator>,
+    /// Test only: simulated trips start without their thread (stepped by
+    /// `sim_advance_ms`), and the trip clock moves only by
+    /// `advance_clock_ms`.
+    #[cfg(all(test, feature = "sim-drive"))]
+    sim_manual: std::sync::atomic::AtomicBool,
+    /// Test only: ticks run by simulator threads.
+    #[cfg(all(test, feature = "sim-drive"))]
+    sim_ticks: std::sync::atomic::AtomicU64,
 }
 
 /// Locks `m`, carrying on after a panic elsewhere.
@@ -476,9 +567,17 @@ impl Navigator {
                     tolls_allowed: true,
                     next_plan: 1,
                     plans: Vec::new(),
+                    #[cfg(feature = "sim-drive")]
+                    sim_thread: None,
                 }),
                 plan_cv: Condvar::new(),
                 search: Mutex::new(SearchScratch::new()),
+                #[cfg(feature = "sim-drive")]
+                me: me.clone(),
+                #[cfg(all(test, feature = "sim-drive"))]
+                sim_manual: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(all(test, feature = "sim-drive"))]
+                sim_ticks: std::sync::atomic::AtomicU64::new(0),
                 pack,
             }
         })
@@ -561,6 +660,12 @@ impl Navigator {
     /// frames see it in order.
     fn now_ms(&self) -> u64 {
         let ms = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(all(test, feature = "sim-drive"))]
+        let ms = if self.sim_manual.load(std::sync::atomic::Ordering::SeqCst) {
+            0
+        } else {
+            ms
+        };
         #[cfg(test)]
         let ms = ms.saturating_add(self.skew_ms.load(std::sync::atomic::Ordering::SeqCst));
         ms
@@ -618,14 +723,83 @@ impl Navigator {
         drop(workers);
     }
 
+    /// The running simulated trip: `Closed`, or `NotAvailable` without one.
+    #[cfg(feature = "sim-drive")]
+    fn sim_trip(s: &mut State) -> Result<(&DriveView, &mut crate::sim::SimTrip), NavError> {
+        if s.closed {
+            return Err(NavError::Closed);
+        }
+        let t = s.trip.as_mut().ok_or(NavError::NotAvailable)?;
+        let sim = t.sim.as_mut().ok_or(NavError::NotAvailable)?;
+        Ok((&t.view, sim))
+    }
+
+    /// One tick of the simulator's thread (see `crate::sim`). Nothing once
+    /// `stop` is set: it is set under this lock.
+    #[cfg(feature = "sim-drive")]
+    pub(crate) fn sim_tick(&self, stop: &std::sync::atomic::AtomicBool) {
+        let mut s = self.lock();
+        if stop.load(std::sync::atomic::Ordering::SeqCst) || s.closed {
+            return;
+        }
+        #[cfg(test)]
+        self.sim_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.step_sim(&mut s);
+    }
+
+    /// Advances the simulated trip to the simulated clock's now.
+    #[cfg(feature = "sim-drive")]
+    fn step_sim(&self, s: &mut State) {
+        let wall = self.now_ms();
+        let State { trip, workers, .. } = s;
+        if let (Some(t), Some(w)) = (trip.as_mut(), workers.as_ref())
+            && let Some(sim) = t.sim.as_mut()
+            && sim.tick(self.pack.loaded(), &mut t.view, w, wall)
+        {
+            t.got_fix = true;
+        }
+    }
+
+    /// Test only: the next simulated trip runs without its thread, and the
+    /// trip clock moves only by `advance_clock_ms` / `sim_advance_ms`.
+    #[cfg(all(test, feature = "sim-drive"))]
+    pub(crate) fn sim_manual(&self) {
+        self.sim_manual
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test only: moves the trip clock on by `ms` and runs one tick, as
+    /// the thread would.
+    #[cfg(all(test, feature = "sim-drive"))]
+    pub(crate) fn sim_advance_ms(&self, ms: u64) {
+        self.advance_clock_ms(ms);
+        let mut s = self.lock();
+        self.step_sim(&mut s);
+    }
+
+    /// Test only: the simulated clock, for a simulated trip.
+    #[cfg(all(test, feature = "sim-drive"))]
+    pub(crate) fn sim_now_ms(&self) -> Option<u64> {
+        let s = self.lock();
+        let wall = self.now_ms();
+        s.trip.as_ref()?.sim.as_ref().map(|sim| sim.now_ms(wall))
+    }
+
+    /// Test only: ticks run by simulator threads so far.
+    #[cfg(all(test, feature = "sim-drive"))]
+    pub(crate) fn sim_ticks(&self) -> u64 {
+        self.sim_ticks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// What the map draws for the trip at the trip clock's now, for
     /// `camera`; `None` without a trip. Short: one overlay build.
     #[cfg_attr(not(test), expect(dead_code, reason = "MapView draws it from Task 8"))]
     pub(crate) fn drive_frame(&self, camera: &Camera, night: bool) -> Option<DriveFrame> {
         let mut s = self.lock();
-        let now = self.now_ms();
         let t = s.trip.as_mut()?;
-        let moving = t.view.state().status != NavStatus::Arrived;
+        let now = t.now_ms(self.now_ms());
+        let moving = t.moving();
         let (overlay, follow) = t.view.frame(now, camera, night, moving);
         let generation = t.view.state().generation;
         // A route switch is always drawn, whatever `settling` says.
@@ -670,7 +844,8 @@ impl Navigator {
         };
         s.last_fix = Some(fix);
         let State { trip, workers, .. } = &mut *s;
-        if let (Some(t), Some(w)) = (trip.as_mut(), workers.as_ref()) {
+        // A simulated trip takes only the simulator's fixes.
+        if let (Some(t), Some(w)) = (trip.as_mut().filter(|t| !t.simulated()), workers.as_ref()) {
             t.view.on_fix(&fix, w);
             t.got_fix = true;
         }
@@ -764,13 +939,14 @@ impl Navigator {
     }
 
     /// Starts driving `route` (ending a running trip first). A simulated
-    /// trip is `NotAvailable` in builds without the simulator. A route
-    /// planned on another pack is `NoRoute`.
+    /// trip drives a simulated car from the route's start (debug builds;
+    /// `NotAvailable` in builds without the simulator). A route planned on
+    /// another pack is `NoRoute`.
     pub fn start_trip(&self, route: Arc<PlannedRoute>, simulated: bool) -> Result<(), NavError> {
         if self.lock().closed {
             return Err(NavError::Closed);
         }
-        if simulated {
+        if simulated && !cfg!(feature = "sim-drive") {
             return Err(NavError::NotAvailable);
         }
         if !Weak::ptr_eq(&route.pack, &Arc::downgrade(&self.pack.shared())) {
@@ -782,25 +958,53 @@ impl Navigator {
             return Err(NavError::Closed);
         }
         let workers = s.workers.clone().ok_or(NavError::NoRouting)?;
-        if let Some(old) = s.trip.take() {
-            old.view.stop(&workers);
-        }
+        let old = s.end_trip();
         s.tolls_allowed = route.trip.options.tolls_allowed;
+        let view = DriveView::start(planned, route.trip, &workers);
+        #[cfg(feature = "sim-drive")]
+        let (sim, sim_thread) = if simulated {
+            let sim = crate::sim::SimTrip::start(self.pack.loaded(), &view, self.now_ms())
+                .ok_or(NavError::NoRouting);
+            #[cfg(test)]
+            let manual = self.sim_manual.load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let manual = false;
+            let thread = match &sim {
+                Ok(_) if !manual => crate::sim::SimThread::spawn(self.me.clone()).map(Some),
+                _ => Ok(None),
+            };
+            match (sim, thread) {
+                (Ok(sim), Ok(thread)) => (Some(sim), thread),
+                (Err(e), _) | (_, Err(e)) => {
+                    view.stop(&workers);
+                    drop(s);
+                    old.join();
+                    return Err(e);
+                }
+            }
+        } else {
+            (None, None)
+        };
         s.trip = Some(Running {
-            view: DriveView::start(planned, route.trip, &workers),
+            view,
             got_fix: false,
             drawn_generation: None,
+            #[cfg(feature = "sim-drive")]
+            sim,
         });
+        #[cfg(feature = "sim-drive")]
+        {
+            s.sim_thread = sim_thread;
+        }
+        drop(s);
+        old.join();
         Ok(())
     }
 
     /// Ends the running trip, if any.
     pub fn end_trip(&self) {
-        let mut s = self.lock();
-        let State { trip, workers, .. } = &mut *s;
-        if let (Some(t), Some(w)) = (trip.take(), workers.as_ref()) {
-            t.view.stop(w);
-        }
+        let stop = self.lock().end_trip();
+        stop.join();
     }
 
     /// The running trip as the driving screen shows it; `None` without one.
@@ -842,7 +1046,7 @@ impl Navigator {
                 RerouteTiming::Ready => 0,
                 RerouteTiming::Urgent { ms } => ms,
             }),
-            sim: None,
+            sim: t.sim_info(),
         })
     }
 
@@ -872,6 +1076,49 @@ impl Navigator {
         }
     }
 
+    /// Simulated trips: the time speed nearest `speed` among 1, 2, 4, 8 and
+    /// 16. `NotAvailable` without a simulated trip (and in release builds).
+    pub fn sim_set_time_speed(&self, speed: u32) -> Result<(), NavError> {
+        #[cfg(feature = "sim-drive")]
+        {
+            let mut s = self.lock();
+            let wall = self.now_ms();
+            Self::sim_trip(&mut s)?.1.set_speed(wall, speed);
+            Ok(())
+        }
+        #[cfg(not(feature = "sim-drive"))]
+        {
+            let _ = speed;
+            Err(NavError::NotAvailable)
+        }
+    }
+
+    /// Simulated trips: the next GPS quality (Clean, Normal, Poor, Tunnel,
+    /// Clean...), returned. `NotAvailable` without a simulated trip.
+    pub fn sim_cycle_gps(&self) -> Result<SimGps, NavError> {
+        #[cfg(feature = "sim-drive")]
+        {
+            let mut s = self.lock();
+            Ok(Self::sim_trip(&mut s)?.1.cycle_gps())
+        }
+        #[cfg(not(feature = "sim-drive"))]
+        Err(NavError::NotAvailable)
+    }
+
+    /// Simulated trips: the car misses the next turn. False without a
+    /// turn to miss (or while a wrong turn is under way). `NotAvailable`
+    /// without a simulated trip.
+    pub fn sim_wrong_turn(&self) -> Result<bool, NavError> {
+        #[cfg(feature = "sim-drive")]
+        {
+            let mut s = self.lock();
+            let (view, sim) = Self::sim_trip(&mut s)?;
+            Ok(sim.wrong_turn(self.pack.loaded(), view))
+        }
+        #[cfg(not(feature = "sim-drive"))]
+        Err(NavError::NotAvailable)
+    }
+
     /// Ends the trip, forgets the fix, wakes waiting plans (`Closed`) and
     /// stops the routing threads. Later calls give `Closed` or do nothing.
     ///
@@ -879,18 +1126,17 @@ impl Navigator {
     /// `close()` (`AutoCloseable`, which only releases the handle).
     #[uniffi::method(name = "shutdown")]
     pub fn close(&self) {
-        let workers = {
+        let (workers, sim) = {
             let mut s = self.lock();
             s.closed = true;
             s.last_fix = None;
             s.plans.clear();
-            let workers = s.workers.take();
-            if let (Some(t), Some(w)) = (s.trip.take(), workers.as_ref()) {
-                t.view.stop(w);
-            }
-            workers
+            let sim = s.end_trip();
+            (s.workers.take(), sim)
         };
         self.plan_cv.notify_all();
+        // Outside the lock: the simulator's thread ticks under it.
+        sim.join();
         // Outside the lock: a routing thread may wait for it in `notify`.
         self.stop_workers(workers);
     }
@@ -902,10 +1148,11 @@ impl Navigator {
 impl Drop for Navigator {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // The simulator's thread can only be waiting to upgrade its `Weak`,
+        // which fails now; on that thread itself, it is not joined.
+        let sim = state.end_trip();
         let workers = state.workers.take();
-        if let (Some(t), Some(w)) = (state.trip.take(), workers.as_ref()) {
-            t.view.stop(w);
-        }
+        sim.join();
         // Never joins the closer here: this may run on a routing thread,
         // which the closer joins.
         self.stop_workers(workers);
@@ -913,35 +1160,35 @@ impl Drop for Navigator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pack::PackHandle;
     use brumie_host::Gate;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    const JAUDE: GeoPoint = GeoPoint {
+    pub(crate) const JAUDE: GeoPoint = GeoPoint {
         lon: 3.0822,
         lat: 45.7772,
     };
-    const STATION: GeoPoint = GeoPoint {
+    pub(crate) const STATION: GeoPoint = GeoPoint {
         lon: 3.1003,
         lat: 45.7787,
     };
     /// About 5 km east of the fixture's bounds (3.05 to 3.12 E, 45.76 to
     /// 45.80 N).
-    const OUTSIDE: GeoPoint = GeoPoint {
+    pub(crate) const OUTSIDE: GeoPoint = GeoPoint {
         lon: 3.185,
         lat: 45.78,
     };
 
-    fn nav() -> Arc<Navigator> {
+    pub(crate) fn nav() -> Arc<Navigator> {
         Navigator::new(PackHandle::test_fixture())
     }
 
     /// Runs `f` on its own thread and fails if it takes over 60 s (a
     /// deadlock would otherwise hang the test run).
-    fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    pub(crate) fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
@@ -950,7 +1197,7 @@ mod tests {
             .expect("finishes within 60 s")
     }
 
-    fn fix_at(p: GeoPoint, bearing_deg: f32) -> GpsFix {
+    pub(crate) fn fix_at(p: GeoPoint, bearing_deg: f32) -> GpsFix {
         GpsFix {
             lon: p.lon,
             lat: p.lat,
@@ -1318,10 +1565,16 @@ mod tests {
         })
         .expect("a route");
         assert_eq!(
-            n.start_trip(route, true).err(),
+            n.start_trip(route.clone(), true).err(),
             Some(NavError::NotAvailable)
         );
         assert!(n.snapshot().is_none());
+        // The simulator's calls are stubs, with or without a trip.
+        n.start_trip(route, false).expect("starts");
+        assert_eq!(n.sim_set_time_speed(4), Err(NavError::NotAvailable));
+        assert_eq!(n.sim_cycle_gps(), Err(NavError::NotAvailable));
+        assert_eq!(n.sim_wrong_turn(), Err(NavError::NotAvailable));
+        assert!(n.snapshot().expect("a trip").sim.is_none());
         n.close();
     }
 

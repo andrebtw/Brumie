@@ -20,9 +20,10 @@ required-features = ["bindgen"]
 dev-key = []
 # Builds the host-side `uniffi-bindgen` binary.
 bindgen = ["uniffi/cli"]
-# The simulated drive (debug builds only). Task 7 fills it in; until then a
-# simulated trip is `NotAvailable` in every build.
-sim-drive = []
+# The simulated drive (debug builds only, with `dev-key`). Without it a
+# simulated trip and the `sim_*` calls are `NotAvailable`, and the library
+# holds no simulator code.
+sim-drive = ["brumie-host/sim"]
 
 [dependencies]
 brumie-core = { path = "../core" }

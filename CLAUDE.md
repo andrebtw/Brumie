@@ -143,6 +143,7 @@ Open (ask before assuming):
 ```sh
 cargo test --workspace
 cargo test -p brumie-ffi --features dev-key
+cargo test -p brumie-ffi --features dev-key,sim-drive
 cargo build -p brumie-core --target riscv32imafc-unknown-none-elf
 cargo clippy --workspace -- -D warnings
 cargo fmt --check
@@ -152,7 +153,9 @@ cd crates/core && cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/see
 
 The end-of-task checks include `cargo test -p brumie-ffi --features dev-key`: it runs
 the tests that need the debug build's development key (`opens_fixture_with_dev_key`),
-which the plain workspace run skips.
+which the plain workspace run skips. They also include
+`cargo test -p brumie-ffi --features dev-key,sim-drive`: the simulated drive of debug
+builds (`crates/ffi/src/sim.rs`), which release builds leave out.
 
 Android (SDK in `~/Android/Sdk`, `android/local.properties` holds `sdk.dir`, gitignored). Keep
 `cmdline-tools` at 22.0: versions 23+ replace `sdkmanager` with "Android CLI", which collects

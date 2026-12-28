@@ -190,14 +190,15 @@ androidComponents {
     onVariants { variant ->
         val name = variant.name
         val cap = name.replaceFirstChar { it.uppercase() }
-        // Debug APKs trust the development key; release APKs never do.
+        // Debug APKs trust the development key and hold the simulated drive;
+        // release APKs never do either.
         val devKey = variant.buildType == "debug"
 
         val cargo = tasks.register<CargoNdkBuild>("cargoNdkBuild$cap") {
             group = "rust"
             description = "Builds libbrumie_ffi.so for arm64-v8a ($name)."
             rustSources.from(rustInputs())
-            features.set(if (devKey) listOf("dev-key") else emptyList())
+            features.set(if (devKey) listOf("dev-key", "sim-drive") else emptyList())
             minSdk.set(minSdkLevel)
             ndkDirectory.set(ndkDir)
             workspaceDir.set(repoRoot)

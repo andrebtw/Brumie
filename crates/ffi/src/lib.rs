@@ -8,6 +8,8 @@ mod map;
 mod nav;
 mod pack;
 mod search;
+#[cfg(feature = "sim-drive")]
+mod sim;
 mod stats;
 #[cfg(target_os = "android")]
 mod windows;
