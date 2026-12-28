@@ -20,6 +20,9 @@ required-features = ["bindgen"]
 dev-key = []
 # Builds the host-side `uniffi-bindgen` binary.
 bindgen = ["uniffi/cli"]
+# The simulated drive (debug builds only). Task 7 fills it in; until then a
+# simulated trip is `NotAvailable` in every build.
+sim-drive = []
 
 [dependencies]
 brumie-core = { path = "../core" }
@@ -28,6 +31,14 @@ brumie-render-wgpu = { path = "../render-wgpu" }
 pollster = "0.4"
 uniffi = "0.33"
 wgpu = "31"
+
+# Test only: the routing workers' gates (`test-gate`), and a signed pack
+# without a Routing section (the writer and the signing key; both already
+# in the workspace through core).
+[dev-dependencies]
+brumie-host = { path = "../host", features = ["test-gate"] }
+brumie-core = { path = "../core", features = ["write"] }
+ed25519-dalek = { version = "2", default-features = false }
 
 # The JNI entry point that turns an Android `Surface` into a native window.
 [target.'cfg(target_os = "android")'.dependencies]

@@ -24,6 +24,9 @@ pub mod sim;
 
 pub use drive::{DriveView, ROUTE_CASING_PX, ROUTE_WIDTH_PX, TRAIL_WIDTH_PX, clip_runs};
 pub use nav::{NavDriver, RerouteTiming};
+/// Test only (feature `test-gate`): holds a routing thread before its next job.
+#[cfg(feature = "test-gate")]
+pub use routing::Gate;
 pub use routing::{
     BACKGROUND_MAX_LABELS, Job, JobResult, RoutingWorkers, SCRATCH_KEEP_LABELS, WorkerOptions,
 };

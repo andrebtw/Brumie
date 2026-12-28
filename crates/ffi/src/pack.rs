@@ -23,7 +23,8 @@ const EXTRA_KEYS: &[(u8, PublicKey)] = &[];
 /// An opened, fully verified pack.
 #[derive(uniffi::Object)]
 pub struct PackHandle {
-    pack: LoadedPack,
+    /// Shared with the navigator's routing threads.
+    pack: Arc<LoadedPack>,
 }
 
 /// Who signed a pack.
@@ -98,7 +99,9 @@ impl From<LoadError> for PackOpenError {
 #[uniffi::export]
 pub fn open_pack(path: String) -> Result<Arc<PackHandle>, PackOpenError> {
     let pack = load_pack(Path::new(&path), EXTRA_KEYS)?;
-    Ok(Arc::new(PackHandle { pack }))
+    Ok(Arc::new(PackHandle {
+        pack: Arc::new(pack),
+    }))
 }
 
 impl PackHandle {
@@ -106,15 +109,20 @@ impl PackHandle {
     pub(crate) fn loaded(&self) -> &LoadedPack {
         &self.pack
     }
+
+    /// The opened pack, for threads that outlive a borrow (routing).
+    pub(crate) fn shared(&self) -> Arc<LoadedPack> {
+        Arc::clone(&self.pack)
+    }
 }
 
 /// The pack's map tiles, for the tile worker.
 impl TileSource for PackHandle {
     fn tile(&self, id: TileId) -> Option<Vec<u8>> {
-        TileSource::tile(&self.pack, id)
+        TileSource::tile(&*self.pack, id)
     }
     fn zoom_range(&self) -> (u8, u8) {
-        TileSource::zoom_range(&self.pack)
+        TileSource::zoom_range(&*self.pack)
     }
 }
 
@@ -128,8 +136,53 @@ pub(crate) const TEST_DEV_KEY: (u8, PublicKey) =
 impl PackHandle {
     /// Opens `path` trusting [`TEST_DEV_KEY`] whatever the build features.
     pub(crate) fn open_with_test_key(path: &Path) -> Result<Arc<PackHandle>, PackOpenError> {
-        let pack = load_pack(path, &[TEST_DEV_KEY])?;
-        Ok(Arc::new(PackHandle { pack }))
+        Self::open_with_keys(path, &[TEST_DEV_KEY])
+    }
+
+    fn open_with_keys(
+        path: &Path,
+        keys: &[(u8, PublicKey)],
+    ) -> Result<Arc<PackHandle>, PackOpenError> {
+        let pack = load_pack(path, keys)?;
+        Ok(Arc::new(PackHandle {
+            pack: Arc::new(pack),
+        }))
+    }
+
+    /// The fixture's map tiles alone (no Routing, Search or Atlas section),
+    /// re-signed by a test key with id 7.
+    pub(crate) fn tiles_only_fixture() -> Arc<PackHandle> {
+        use brumie_core::pack::{Pack, PackInfo, SectionKind, write_pack};
+        use ed25519_dalek::SigningKey;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let bytes = std::fs::read(dir.join("clermont.brumiepack")).expect("fixture");
+        let fixture = Pack::open(&bytes, &[TEST_DEV_KEY]).expect("fixture opens");
+        let tiles = fixture.section(SectionKind::MapTiles).expect("tiles");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let out = write_pack(
+            &PackInfo {
+                pack_id: "tiles-only".into(),
+                build_date: 20261228,
+                osm_date: 20261220,
+                ban_date: 0,
+                attribution: "© OpenStreetMap contributors".into(),
+            },
+            &[(SectionKind::MapTiles, tiles)],
+            7,
+            &key,
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "brumie-ffi-tiles-only-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("pack.brumiepack");
+        std::fs::write(&path, &out).unwrap();
+        let public = PublicKey(key.verifying_key().to_bytes());
+        let handle = Self::open_with_keys(&path, &[(7, public)]).expect("opens");
+        let _ = std::fs::remove_dir_all(&tmp);
+        handle
     }
 
     /// The development-signed fixture `testdata/clermont.brumiepack`.

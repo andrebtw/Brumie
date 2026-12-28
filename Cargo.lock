@@ -327,6 +327,7 @@ dependencies = [
  "brumie-core",
  "brumie-host",
  "brumie-render-wgpu",
+ "ed25519-dalek",
  "jni",
  "ndk",
  "pollster",
