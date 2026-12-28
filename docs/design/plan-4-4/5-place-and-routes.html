@@ -1,0 +1,79 @@
+<style>
+  .row { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
+  .scr { width:250px; height:500px; border-radius:24px; position:relative; overflow:hidden; font-family: Figtree, system-ui, sans-serif; background:#F2F0EB; color:#2B2F36; font-size:13px; }
+  svg { position:absolute; inset:0; }
+  .sheet { position:absolute; left:0; right:0; bottom:0; background:#fff; border-radius:20px 20px 0 0; padding:8px 12px 12px; box-shadow:0 -2px 8px rgba(0,0,0,.12); }
+  .grab { width:36px; height:4px; border-radius:2px; background:#D5D8DD; margin:0 auto 10px; }
+  .sub { font-size:11px; color:#6B717C; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .nm { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .txt { min-width:0; flex:1; }
+  .btns { display:flex; gap:8px; margin-top:12px; }
+  .btn { flex:1; border-radius:12px; padding:10px 4px; text-align:center; font-weight:700; font-size:13px; }
+  .pri { background:#7C3AED; color:#fff; } .sec { background:#F3F0FA; color:#7C3AED; }
+  .top { position:absolute; left:8px; right:8px; top:8px; background:#fff; border-radius:16px; padding:8px; box-shadow:0 2px 6px rgba(0,0,0,.15); }
+  .ft { border:1px solid #E3E0EF; border-radius:10px; padding:5px 9px; margin-bottom:5px; display:flex; gap:8px; align-items:center; }
+  .km { flex:none; font-size:11px; color:#6B717C; white-space:nowrap; }
+  .tg { display:flex; gap:6px; align-items:center; margin-top:4px; font-size:11px; }
+  .pill { display:flex; align-items:center; gap:5px; background:#F3F0FA; border-radius:10px; padding:4px 8px; }
+  .sw { width:22px; height:13px; border-radius:7px; position:relative; background:#7C3AED; }
+  .sw::after { content:""; position:absolute; right:2px; top:2px; width:9px; height:9px; border-radius:50%; background:#fff; }
+  .tl { position:absolute; font-size:10px; font-weight:800; color:#fff; border-radius:6px; padding:2px 5px; }
+  .cards { position:absolute; left:0; right:0; bottom:0; background:#fff; border-radius:20px 20px 0 0; padding:8px 10px 10px; box-shadow:0 -2px 8px rgba(0,0,0,.12); }
+  .card { display:flex; gap:9px; align-items:center; padding:7px 6px; border-radius:12px; }
+  .card.sel { background:#F3F0FA; }
+  .ri { width:24px; height:24px; border-radius:50%; flex:none; display:flex; align-items:center; justify-content:center; color:#fff; font-size:12px; }
+  .t { font-weight:800; font-size:14px; }
+  .start { margin-top:6px; background:#7C3AED; color:#fff; border-radius:12px; text-align:center; padding:9px; font-weight:800; }
+  .plus { position:absolute; right:14px; bottom:236px; width:40px; height:40px; border-radius:50%; background:#7C3AED; color:#fff; font-size:22px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 6px rgba(0,0,0,.25); }
+  .cap { font-size:12px; margin-top:6px; max-width:250px; }
+  .step { font-size:12px; font-weight:700; color:#7C3AED; margin-bottom:4px; }
+</style>
+
+<h2>4c. Place sheet and route selector</h2>
+<p class="subtitle">Go on the right, same size as Directions. The route selector in full: From / To on top, the routes on the map in their colors with time labels, the cards below, Start.</p>
+
+<div class="row">
+  <div>
+    <div class="step">③ Place sheet</div>
+    <div class="scr" style="height:450px">
+      <svg viewBox="0 0 250 450"><path d="M-10 200 L260 140" stroke="#E4E0D8" stroke-width="12"/><path d="M-10 200 L260 140" stroke="#fff" stroke-width="9"/><circle cx="125" cy="168" r="11" fill="#2E8B57" stroke="#F2F0EB" stroke-width="2"/></svg>
+      <div class="sheet"><div class="grab"></div>
+        <div style="font-size:16px;font-weight:800">Pharmacie Psaltis</div>
+        <div class="sub" style="color:#2E8B57;font-weight:600">Pharmacy</div>
+        <div class="sub">18 Rue Blatin, Clermont-Ferrand</div>
+        <div class="sub">350 m</div>
+        <div class="btns"><div class="btn sec">Directions</div><div class="btn pri">Go</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="step">④ Route selector</div>
+    <div class="scr">
+      <svg viewBox="0 0 250 500">
+        <path d="M30 300 C60 240 110 200 200 120" stroke="#1FA463" stroke-width="5" fill="none" opacity=".9"/>
+        <path d="M30 300 C80 290 150 230 200 120" stroke="#0FB5C9" stroke-width="5" fill="none" opacity=".9"/>
+        <path d="M30 300 C40 200 120 150 200 120" stroke="#5A3D00" stroke-width="10" fill="none"/>
+        <path d="M30 300 C40 200 120 150 200 120" stroke="#E3B505" stroke-width="7" fill="none"/>
+        <circle cx="30" cy="300" r="7" fill="#7C3AED" stroke="#fff" stroke-width="2.5"/>
+        <path d="M200 120 l-6 -14 a7 7 0 1 1 12 0 z" fill="#2B2F36"/>
+      </svg>
+      <div class="top">
+        <div class="ft"><span style="color:#7C3AED">●</span><div class="txt"><div class="sub">From</div><div class="nm">My location</div></div><span class="km">⇅</span></div>
+        <div class="ft"><span>◆</span><div class="txt"><div class="sub">To</div><div class="nm">Pharmacie Psaltis</div></div></div>
+        <div class="tg"><span class="pill"><span class="sw"></span>[toll icon]</span><span class="pill"><span class="sw"></span>[highway icon]</span><span class="pill">🚗 Car</span></div>
+      </div>
+      <span class="tl" style="left:52px;top:196px;background:#E3B505;color:#2B2F36">8 min</span>
+      <span class="tl" style="left:120px;top:236px;background:#0FB5C9">10 min</span>
+      <span class="tl" style="left:150px;top:160px;background:#1FA463">9 min</span>
+      <div class="plus">+</div>
+      <div class="cards">
+        <div class="card sel"><div class="ri" style="background:#E3B505;color:#2B2F36">⚡</div><div class="txt"><div class="nm"><span class="t">8 min</span> 3,4 km</div><div class="sub">Fastest, arrive 18:42</div></div></div>
+        <div class="card"><div class="ri" style="background:#1FA463">❦</div><div class="txt"><div class="nm"><span class="t">9 min</span> 3,1 km</div><div class="sub">Eco, 0,2 L saved</div></div></div>
+        <div class="card"><div class="ri" style="background:#0FB5C9">↔</div><div class="txt"><div class="nm"><span class="t">10 min</span> 2,9 km</div><div class="sub">Shortest</div></div></div>
+        <div class="start">Start</div>
+      </div>
+    </div>
+    <p class="cap">The + (bottom right of the map) adds a stop between From and To. Toggle icons still to design.</p>
+  </div>
+</div>

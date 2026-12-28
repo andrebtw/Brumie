@@ -1,0 +1,81 @@
+<style>
+  .row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; }
+  .scr { width:230px; height:450px; border-radius:24px; position:relative; overflow:hidden; font-family: Figtree, system-ui, sans-serif; background:#F2F0EB; color:#2B2F36; font-size:13px; }
+  svg { position:absolute; inset:0; }
+  .sheet { position:absolute; left:0; right:0; bottom:0; background:#fff; border-radius:20px 20px 0 0; padding:8px 12px 12px; box-shadow:0 -2px 8px rgba(0,0,0,.12); }
+  .grab { width:36px; height:4px; border-radius:2px; background:#D5D8DD; margin:0 auto 10px; }
+  .sb { display:flex; gap:8px; align-items:center; }
+  .bar { flex:1; min-width:0; background:#F3F0FA; border-radius:14px; padding:10px 12px; display:flex; gap:8px; align-items:center; color:#6B717C; white-space:nowrap; overflow:hidden; }
+  .bar b { color:#2B2F36; font-weight:600; }
+  .ic { color:#7C3AED; font-weight:800; }
+  .dir { width:40px; height:40px; flex:none; border-radius:14px; background:#7C3AED; color:#fff; display:flex; align-items:center; justify-content:center; font-size:18px; font-weight:800; }
+  .full { position:absolute; inset:0; background:#fff; padding:14px 12px; }
+  .res { display:flex; gap:10px; align-items:center; padding:9px 2px; border-bottom:1px solid #EEF0F2; }
+  .disc { width:26px; height:26px; border-radius:50%; flex:none; display:flex; align-items:center; justify-content:center; color:#fff; font-size:12px; }
+  .txt { min-width:0; flex:1; }
+  .nm { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sub { font-size:11px; color:#6B717C; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .km { flex:none; font-size:11px; color:#6B717C; white-space:nowrap; }
+  .btns { display:flex; gap:8px; margin-top:12px; }
+  .btn { border-radius:12px; padding:10px 4px; text-align:center; font-weight:700; font-size:13px; }
+  .pri { flex:2; background:#7C3AED; color:#fff; } .sec { flex:1; background:#F3F0FA; color:#7C3AED; }
+  .ft { border:1px solid #E3E0EF; border-radius:12px; padding:7px 10px; margin-bottom:6px; display:flex; gap:8px; align-items:center; }
+  .plus { position:absolute; right:14px; bottom:14px; width:44px; height:44px; border-radius:50%; background:#7C3AED; color:#fff; font-size:24px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 6px rgba(0,0,0,.25); }
+  .cap { font-size:12px; margin-top:6px; max-width:230px; }
+  .step { font-size:12px; font-weight:700; color:#7C3AED; margin-bottom:4px; }
+</style>
+
+<h2>4b. Search and place sheet, revised</h2>
+<p class="subtitle">Search label on one line; no "·" separators, distances never wrap; "Go" is the main button, "Directions" opens the route selector; a + on the route selector adds stops.</p>
+
+<div class="row">
+  <div>
+    <div class="step">① Browsing</div>
+    <div class="scr">
+      <svg viewBox="0 0 230 450"><path d="M-10 280 L240 190" stroke="#E4E0D8" stroke-width="12"/><path d="M-10 280 L240 190" stroke="#fff" stroke-width="9"/><path d="M80 450 L130 0" stroke="#E4E0D8" stroke-width="10"/><path d="M80 450 L130 0" stroke="#fff" stroke-width="7"/></svg>
+      <div class="sheet"><div class="grab"></div>
+        <div class="sb"><div class="bar"><span class="ic">⌕</span>Search</div><div class="dir">↱</div></div>
+      </div>
+    </div>
+    <p class="cap">"Search" (FR "Rechercher") always fits on one line.</p>
+  </div>
+
+  <div>
+    <div class="step">② Typing</div>
+    <div class="scr"><div class="full">
+      <div class="bar"><span class="ic">⌕</span><b>pharm</b></div>
+      <div class="res"><div class="disc" style="background:#2E8B57">✚</div><div class="txt"><div class="nm">Pharmacie Psaltis</div><div class="sub">Pharmacy, Rue Blatin</div></div><span class="km">350 m</span></div>
+      <div class="res"><div class="disc" style="background:#2E8B57">✚</div><div class="txt"><div class="nm">Pharmacie du Jardin</div><div class="sub">Pharmacy, Boulevard Lafayette</div></div><span class="km">1,2 km</span></div>
+      <div class="res"><div class="disc" style="background:#7D8590">⌖</div><div class="txt"><div class="nm">12 Rue de la Pharmacie</div><div class="sub">Address, Riom</div></div><span class="km">14 km</span></div>
+      <div class="res"><div class="disc" style="background:#2E8B57">✚</div><div class="txt"><div class="nm">All pharmacies nearby</div><div class="sub">Shows them on the map</div></div></div>
+    </div></div>
+    <p class="cap">Long names cut with "…", the distance always stays on its line.</p>
+  </div>
+
+  <div>
+    <div class="step">③ Place sheet</div>
+    <div class="scr">
+      <svg viewBox="0 0 230 450"><path d="M-10 200 L240 140" stroke="#E4E0D8" stroke-width="12"/><path d="M-10 200 L240 140" stroke="#fff" stroke-width="9"/><circle cx="115" cy="165" r="11" fill="#2E8B57" stroke="#F2F0EB" stroke-width="2"/></svg>
+      <div class="sheet"><div class="grab"></div>
+        <div style="font-size:16px;font-weight:800">Pharmacie Psaltis</div>
+        <div class="sub" style="color:#2E8B57;font-weight:600">Pharmacy</div>
+        <div class="sub">18 Rue Blatin, Clermont-Ferrand</div>
+        <div class="sub">350 m</div>
+        <div class="btns"><div class="btn pri">Go</div><div class="btn sec">Directions</div></div>
+      </div>
+    </div>
+    <p class="cap">Go: start driving there now (Fastest, from your position). Directions: the route selector.</p>
+  </div>
+
+  <div>
+    <div class="step">④ Route selector</div>
+    <div class="scr"><div class="full">
+      <div class="ft"><span style="color:#7C3AED">●</span><div class="txt"><div class="sub">From</div><div class="nm">My location</div></div><span class="km">⇅</span></div>
+      <div class="ft" style="border-style:dashed"><span style="color:#6B717C">○</span><div class="txt"><div class="sub">Stop</div><div class="nm">Boulangerie Jaude</div></div><span class="km">✕</span></div>
+      <div class="ft"><span>◆</span><div class="txt"><div class="sub">To</div><div class="nm">Pharmacie Psaltis</div></div></div>
+      <div style="height:150px;border-radius:12px;background:#E9E6DF;display:flex;align-items:center;justify-content:center;color:#6B717C;font-size:11px;margin-top:6px">routes on the map + cards</div>
+      <div class="plus">+</div>
+    </div></div>
+    <p class="cap">+ adds a stop between From and To (shown: one stop added). ✕ removes it.</p>
+  </div>
+</div>

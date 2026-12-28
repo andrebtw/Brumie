@@ -1,0 +1,166 @@
+<style>
+  .row { display:flex; gap:18px; flex-wrap:wrap; }
+  .phone { width:210px; border-radius:22px; padding:12px; box-sizing:border-box; font-family: Figtree, system-ui, sans-serif; }
+  .day { background:#F2F0EB; color:#2B2F36; }
+  .night { background:#111418; color:#E8EAEE; }
+  .search { border-radius:14px; padding:9px 12px; font-size:13px; display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  .day .search { background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.15); }
+  .night .search { background:#20252C; }
+  .dot { width:10px; height:10px; border-radius:50%; }
+  .map { height:86px; border-radius:12px; position:relative; overflow:hidden; margin-bottom:10px; }
+  .day .map { background:#E9E6DF; } .night .map { background:#1A1E24; }
+  .route { position:absolute; left:14px; right:14px; top:40px; height:7px; border-radius:4px; background:#2F6BFF; }
+  .route::after { content:"nav blue"; position:absolute; right:0; top:10px; font-size:9px; color:#2F6BFF; }
+  .toggles { display:flex; gap:6px; margin-bottom:10px; font-size:11px; }
+  .tog { display:flex; align-items:center; gap:5px; }
+  .sw { width:26px; height:15px; border-radius:8px; position:relative; }
+  .sw::after { content:""; position:absolute; right:2px; top:2px; width:11px; height:11px; border-radius:50%; background:#fff; }
+  .start { border-radius:12px; padding:10px; text-align:center; color:#fff; font-weight:700; font-size:14px; }
+  .icon { width:38px; height:38px; border-radius:10px; display:inline-flex; align-items:center; justify-content:center; color:#fff; font-weight:800; font-size:20px; vertical-align:middle; margin-right:8px; }
+  .hex { font-size:11px; opacity:.7; margin-top:6px; }
+  .routes { display:flex; flex-direction:column; gap:6px; font-family: Figtree, system-ui, sans-serif; font-size:12px; }
+  .rt { display:flex; align-items:center; gap:8px; }
+  .bar { width:70px; height:7px; border-radius:4px; }
+  .grp { padding:12px; border-radius:14px; }
+</style>
+
+<h2>1. Brand purple and Fastest's new color</h2>
+<p class="subtitle">Purple is for the app's chrome (search accent, toggles, Start, app icon). The route you drive stays navigation blue. Fastest is purple today, so it needs a new color. Click one in each group.</p>
+
+<h3>Brand purple</h3>
+<div class="options">
+  <div class="option" data-choice="brand-a" onclick="toggleSelect(this)">
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>Violet #7C3AED</h3>
+      <div class="row">
+        <div class="phone day">
+          <div class="search"><span class="dot" style="background:#7C3AED"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#7C3AED"></span>Tolls</span><span class="tog"><span class="sw" style="background:#7C3AED"></span>Highways</span></div>
+          <div class="start" style="background:#7C3AED">Start</div>
+        </div>
+        <div class="phone night">
+          <div class="search"><span class="dot" style="background:#9B6BFF"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#9B6BFF"></span>Tolls</span></div>
+          <div class="start" style="background:#7C3AED">Start</div>
+        </div>
+        <div><span class="icon" style="background:#7C3AED">B</span><div class="hex">Bright and saturated. Night accents lift to #9B6BFF.</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="option" data-choice="brand-b" onclick="toggleSelect(this)">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>Grape #6A2BC2</h3>
+      <div class="row">
+        <div class="phone day">
+          <div class="search"><span class="dot" style="background:#6A2BC2"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#6A2BC2"></span>Tolls</span><span class="tog"><span class="sw" style="background:#6A2BC2"></span>Highways</span></div>
+          <div class="start" style="background:#6A2BC2">Start</div>
+        </div>
+        <div class="phone night">
+          <div class="search"><span class="dot" style="background:#A57BEA"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#A57BEA"></span>Tolls</span></div>
+          <div class="start" style="background:#6A2BC2">Start</div>
+        </div>
+        <div><span class="icon" style="background:#6A2BC2">B</span><div class="hex">Deeper, calmer, further from navigation blue. Night accents #A57BEA.</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="option" data-choice="brand-c" onclick="toggleSelect(this)">
+    <div class="letter">C</div>
+    <div class="content">
+      <h3>Plum #8E3FA8</h3>
+      <div class="row">
+        <div class="phone day">
+          <div class="search"><span class="dot" style="background:#8E3FA8"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#8E3FA8"></span>Tolls</span><span class="tog"><span class="sw" style="background:#8E3FA8"></span>Highways</span></div>
+          <div class="start" style="background:#8E3FA8">Start</div>
+        </div>
+        <div class="phone night">
+          <div class="search"><span class="dot" style="background:#C07AD8"></span>Search here</div>
+          <div class="map"><div class="route"></div></div>
+          <div class="toggles"><span class="tog"><span class="sw" style="background:#C07AD8"></span>Tolls</span></div>
+          <div class="start" style="background:#8E3FA8">Start</div>
+        </div>
+        <div><span class="icon" style="background:#8E3FA8">B</span><div class="hex">Reddish purple, the furthest from blue. Night accents #C07AD8.</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<h3>Fastest's new color (with the six other route colors)</h3>
+<div class="options">
+  <div class="option" data-choice="fast-a" onclick="toggleSelect(this)">
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>Lime #84CC16</h3>
+      <div class="row">
+        <div class="grp" style="background:#F2F0EB"><div class="routes" style="color:#2B2F36">
+          <div class="rt"><span class="bar" style="background:#84CC16"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+          <div class="rt"><span class="bar" style="background:#0FB5C9"></span>Shortest</div>
+          <div class="rt"><span class="bar" style="background:#E3B505"></span>No tolls</div>
+          <div class="rt"><span class="bar" style="background:#E84393"></span>No highways</div>
+          <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+          <div class="rt"><span class="bar" style="background:#2F6BFF"></span><i>driving (nav blue)</i></div>
+        </div></div>
+        <div class="grp" style="background:#111418"><div class="routes" style="color:#E8EAEE">
+          <div class="rt"><span class="bar" style="background:#84CC16"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+          <div class="rt"><span class="bar" style="background:#E3B505"></span>No tolls</div>
+        </div></div>
+      </div>
+      <p class="hex">The only clear gap left in the hue wheel (between gold and green). Electric, reads "fast". Close-ish to Eco green on a small screen.</p>
+    </div>
+  </div>
+  <div class="option" data-choice="fast-b" onclick="toggleSelect(this)">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>Indigo #4338CA</h3>
+      <div class="row">
+        <div class="grp" style="background:#F2F0EB"><div class="routes" style="color:#2B2F36">
+          <div class="rt"><span class="bar" style="background:#4338CA"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+          <div class="rt"><span class="bar" style="background:#0FB5C9"></span>Shortest</div>
+          <div class="rt"><span class="bar" style="background:#E3B505"></span>No tolls</div>
+          <div class="rt"><span class="bar" style="background:#E84393"></span>No highways</div>
+          <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+          <div class="rt"><span class="bar" style="background:#2F6BFF"></span><i>driving (nav blue)</i></div>
+        </div></div>
+        <div class="grp" style="background:#111418"><div class="routes" style="color:#E8EAEE">
+          <div class="rt"><span class="bar" style="background:#4338CA"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#3346C9"></span><i>police blue</i></div>
+        </div></div>
+      </div>
+      <p class="hex">Dark and strong, but close to police blue and to navigation blue. Not recommended.</p>
+    </div>
+  </div>
+  <div class="option" data-choice="fast-c" onclick="toggleSelect(this)">
+    <div class="letter">C</div>
+    <div class="content">
+      <h3>Black / charcoal #2B2F36 (white in night mode)</h3>
+      <div class="row">
+        <div class="grp" style="background:#F2F0EB"><div class="routes" style="color:#2B2F36">
+          <div class="rt"><span class="bar" style="background:#2B2F36"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+          <div class="rt"><span class="bar" style="background:#0FB5C9"></span>Shortest</div>
+          <div class="rt"><span class="bar" style="background:#E3B505"></span>No tolls</div>
+          <div class="rt"><span class="bar" style="background:#E84393"></span>No highways</div>
+          <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+          <div class="rt"><span class="bar" style="background:#2F6BFF"></span><i>driving (nav blue)</i></div>
+        </div></div>
+        <div class="grp" style="background:#111418"><div class="routes" style="color:#E8EAEE">
+          <div class="rt"><span class="bar" style="background:#E8EAEE"></span>⚡ Fastest</div>
+          <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+        </div></div>
+      </div>
+      <p class="hex">The default route as a neutral "ink" line: no clash with any hue, but it flips between day and night and sits near Simplest's slate.</p>
+    </div>
+  </div>
+</div>

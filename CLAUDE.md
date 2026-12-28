@@ -68,19 +68,22 @@ Routing takes the vehicle profile as input (Valhalla-style costing). On tier
 
 ## Design
 
-- Mockups: https://claude.ai/artifact/DtYVvy42cuaRj5cAQiDwfL (driving screen,
-  route choice, route colors; day and night). Screenshots and details in
-  `docs/design/`.
-- Blue means navigation (route, turn card, position). Orange means hazards
-  only. Police reports use a darker blue. Red means closures and restrictions.
-- Route types have fixed colors, seven at most, always shown with their icon
-  and name: Fastest purple, Eco green, Shortest cyan, No tolls gold, No
-  highways pink, Simplest slate, Truck-safe brown. Exact values in
-  `docs/design/README.md`. Once driving starts, the active route turns
-  navigation blue.
-- The toll toggle is always one tap away, on the driving screen and on the
-  route choice screen. The highway toggle sits next to it on the route
-  choice screen only.
+- Mockups: `docs/design/plan-4-4/` (browsing, search, place sheet, route
+  selector, driving, arrival; chosen in the Plan 4.4 design pass). Details in
+  `docs/design/README.md`. Older mockups in `docs/design/old/` are
+  superseded.
+- Violet is the brand and means navigation (route, turn card, position):
+  `#7C3AED`, `#9B6BFF` on dark backgrounds. Orange means hazards only.
+  Police reports use blue. Red means closures and restrictions.
+- Route types have fixed colors, always shown with their icon and name:
+  Fastest gold, Eco green, Shortest cyan, Simplest slate, Truck-safe brown.
+  Exact values in `docs/design/README.md`. Once driving starts, the active
+  route turns navigation violet. There is no No tolls or No highways route
+  type: the toll switch and the route options cover them.
+- The toll switch is always one tap away: on the driving screen (top right,
+  under the turn card) and on the route selector. Avoiding highways (and
+  later dirt roads, a top speed) lives in the route selector's ⚙ route
+  options.
 - Font: Figtree. Night background: graphite #111418, not pure black.
 - Driving mode shows as little as possible. Browsing mode shows full detail.
 

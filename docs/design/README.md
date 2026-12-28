@@ -1,46 +1,67 @@
 # Design
 
-Live mockups (interactive): https://claude.ai/artifact/DtYVvy42cuaRj5cAQiDwfL
+Mockups chosen in the Plan 4.4 design pass: `plan-4-4/*.html` (open in a
+browser). Design note: `docs/superpowers/specs/2026-12-28-plan-4-4-full-app-design.md`.
+The older mockups in `old/` (blue navigation, old route types) are superseded.
 
-- `screens.png`: driving screen and route choice screen, night and day.
-- `route-colors.png`: the route color system.
-- `*.dc.html`: source of each mockup screen. These open in the design canvas
-  linked above, not as plain web pages.
+## Brand and navigation
+
+Violet is the brand (app chrome: search accents, switches, buttons, app icon)
+and the navigation color (the route being driven, the position puck, the
+turn card): `#7C3AED`, lifted to `#9B6BFF` on dark backgrounds. Route line:
+day `#7C3AED` with casing `#4C1D95`; night `#9B6BFF` with casing `#2E1065`.
+
+## Browsing screen
+
+- Full-detail map, position, recenter button, attribution, menu (top left:
+  map pack, day/night, About).
+- Bottom sheet with a one-line "Search" bar (places, addresses, categories)
+  and a violet directions button that opens the route selector.
+- Tap an icon or place name: its place sheet. Long-press: a "Point on the
+  map" pin.
+
+## Search and place sheet
+
+- Rows: icon disc, name, then "Category, street" (or "Address, town"),
+  distance at the right. No "·" separators; distances never wrap; long names
+  end with "…".
+- Place sheet: name, category, address, distance; Directions (left) and Go
+  (right, main button, same size). Go drives there now on Fastest from the
+  current position.
+
+## Route selector
+
+- From / To (editable, ⇅ swaps). Start only when From is "My location".
+- One row: ⚙ route options, toll switch (icon), Car chip.
+- Routes on the map in their type colors with time labels; cards below;
+  Start. A + adds stops (Plan 4.5).
+- ⚙ Route options: Avoid highways; later Avoid dirt roads, Top speed.
 
 ## Driving screen
 
-- Turn card at the top (distance, street, lanes, next turn).
-- Hazard alert under it, with "gone" and "still there" buttons.
-- Toll toggle always reachable on the left, above the speed. Switching it
-  re-routes at once and updates arrival time, time left and distance.
-- Speed and speed limit bottom left, report button bottom right.
-- Bottom panel: arrival, time left, distance, end button, "Offline map" and
-  "Trip not recorded" badges.
+- Turn card at the top (distance, road, lanes), the following turn under it.
+- Toll switch top right, under the turn card.
+- Speed and speed limit bottom left.
+- Bottom panel: arrival, time left, distance, End, "Offline map" and "Trip
+  not recorded" badges.
+- Recenter button after panning away; follow mode returns on its own.
+- Hazard alert and report button come with hazards (Plan 5). No mute button.
 
-## Route choice screen
+## Arrival
 
-- From/To at the top, then the toll toggle, the highway toggle and vehicle
-  type.
-- Map with every proposed route in its route type color and a time label on
-  each line. The selected route is drawn thicker.
-- One card per route: icon in the route color, name, time, distance, a short
-  note (tolls, fuel saved), arrival time.
-- Switching the toll toggle recomputes every route with or without tolls;
-  the highway toggle does the same with motorways. The highway toggle is on
-  this screen only, never on the driving screen.
+A card: "You've arrived", the place, its address, trip time and distance,
+Done.
 
 ## Route colors
 
 Each route type has one color, used everywhere: list, map line, time label.
-Seven types at most. A color always comes with its icon and name.
+A color always comes with its icon and name.
 
 | Route type | Color | Icon | Meaning |
 |---|---|---|---|
-| Fastest | `#8B5CF6` purple | lightning | Quickest arrival, tolls and highways per the toggles |
+| Fastest | `#E3B505` gold | lightning | Quickest arrival, tolls per the toll switch |
 | Eco | `#1FA463` green | leaf | Least fuel or battery used |
 | Shortest | `#0FB5C9` cyan | double arrow | Fewest kilometres |
-| No tolls | `#E3B505` gold | crossed-out coin | Best route with no toll roads |
-| No highways | `#E84393` pink | road | Stays on regular roads |
 | Simplest | `#8C97A6` slate | straight arrow | Fewest turns and junctions |
 | Truck-safe | `#A8743A` brown | truck | Fits the truck's height, weight and length (truck mode) |
 
@@ -48,12 +69,12 @@ Reserved, never used for a route type:
 
 | Color | Use |
 |---|---|
-| Navigation blue `#2F6BFF` | The route being driven, your position, turn card |
+| Navigation violet `#7C3AED` / `#9B6BFF` | The route being driven, your position, turn card, brand |
 | Hazard orange `#FF7A2F` | Hazard reports and the report button |
 | Police blue `#3346C9` | Police reports |
 | Closure red `#E5332A` | Closed roads, restrictions, end navigation |
 
-Once driving starts, the active route switches to navigation blue.
+Once driving starts, the active route switches to navigation violet.
 
 ## Map colors
 
@@ -84,7 +105,7 @@ Draw order: casings 20 to 25 (minor to motorway), fills 30 to 35.
 
 Colors and sizes are in `crates/core/src/style.rs` (`LabelPalette`). Sizes are
 logical px at depth 1, scaled by `clamp(1 / depth, 0.7, 1.15)`. Text has a halo
-in the map background color. Reserved colors (navigation blue, hazard orange,
+in the map background color. Reserved colors (navigation violet, hazard orange,
 closure red, police blue) are never used for labels.
 
 | Role | Day text / halo | Night text / halo | Size, weight |

@@ -1,0 +1,78 @@
+<style>
+  .row { display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start; }
+  .scr { width:250px; height:430px; border-radius:24px; position:relative; overflow:hidden; font-family: Figtree, system-ui, sans-serif; }
+  .day { background:#F2F0EB; } .night { background:#111418; }
+  svg { position:absolute; inset:0; }
+  .turn { position:absolute; left:10px; right:10px; top:10px; border-radius:16px; padding:10px 12px; color:#fff; }
+  .turn b { font-size:22px; } .turn div { font-size:13px; opacity:.95; }
+  .panel { position:absolute; left:0; right:0; bottom:0; padding:10px 14px 14px; border-radius:18px 18px 0 0; font-size:12px; }
+  .day .panel { background:#fff; color:#2B2F36; } .night .panel { background:#1B1F25; color:#E8EAEE; }
+  .eta { font-size:20px; font-weight:800; }
+  .tog { position:absolute; left:10px; bottom:96px; border-radius:12px; padding:6px 9px; font-size:11px; display:flex; gap:6px; align-items:center; }
+  .day .tog { background:#fff; color:#2B2F36; } .night .tog { background:#1B1F25; color:#E8EAEE; }
+  .sw { width:24px; height:14px; border-radius:7px; position:relative; }
+  .sw::after { content:""; position:absolute; right:2px; top:2px; width:10px; height:10px; border-radius:50%; background:#fff; }
+  .cap { font-size:12px; margin-top:6px; max-width:250px; }
+  .routes { display:flex; flex-direction:column; gap:7px; font-family: Figtree, system-ui, sans-serif; font-size:13px; padding:14px; border-radius:14px; }
+  .rt { display:flex; align-items:center; gap:8px; }
+  .bar { width:80px; height:8px; border-radius:4px; }
+</style>
+
+<h2>2. Navigation in violet, and the route types without No tolls / No highways</h2>
+<p class="subtitle">Left two: the driving screen with the route, puck and turn card in violet, on a motorway (lavender) and a city street. Right: the route types left once the toggles replace No tolls and No highways, with Fastest in the freed gold.</p>
+
+<div class="row">
+  <div>
+    <div class="scr day">
+      <svg viewBox="0 0 250 430">
+        <path d="M-20 330 L270 150" stroke="#BCB7D0" stroke-width="30"/>
+        <path d="M-20 330 L270 150" stroke="#E3E0EF" stroke-width="26"/>
+        <path d="M60 430 L120 120" stroke="#E4E0D8" stroke-width="14"/>
+        <path d="M60 430 L120 120" stroke="#FFFFFF" stroke-width="11"/>
+        <path d="M125 430 L125 260 L270 170" stroke="#4C1D95" stroke-width="17" fill="none" stroke-linejoin="round"/>
+        <path d="M125 430 L125 260 L270 170" stroke="#7C3AED" stroke-width="12" fill="none" stroke-linejoin="round"/>
+        <path d="M125 340 l-10 18 l10 -5 l10 5 z" fill="#7C3AED" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+      </svg>
+      <div class="turn" style="background:#7C3AED"><b>↗ 300 m</b><div>A 71 · Paris</div></div>
+      <div class="tog"><span class="sw" style="background:#7C3AED"></span>Tolls</div>
+      <div class="panel"><span class="eta">18:42</span> · 23 min · 31 km</div>
+    </div>
+    <p class="cap">Day, on a motorway. Route casing #4C1D95 (dark violet).</p>
+  </div>
+  <div>
+    <div class="scr night">
+      <svg viewBox="0 0 250 430">
+        <path d="M-20 330 L270 150" stroke="#2C2A38" stroke-width="30"/>
+        <path d="M-20 330 L270 150" stroke="#5A566E" stroke-width="26"/>
+        <path d="M60 430 L120 120" stroke="#0C0E11" stroke-width="14"/>
+        <path d="M60 430 L120 120" stroke="#3A3F47" stroke-width="11"/>
+        <path d="M125 430 L125 260 L270 170" stroke="#2E1065" stroke-width="17" fill="none" stroke-linejoin="round"/>
+        <path d="M125 430 L125 260 L270 170" stroke="#9B6BFF" stroke-width="12" fill="none" stroke-linejoin="round"/>
+        <path d="M125 340 l-10 18 l10 -5 l10 5 z" fill="#9B6BFF" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+      </svg>
+      <div class="turn" style="background:#7C3AED"><b>↗ 300 m</b><div>A 71 · Paris</div></div>
+      <div class="tog"><span class="sw" style="background:#9B6BFF"></span>Tolls</div>
+      <div class="panel"><span class="eta">18:42</span> · 23 min · 31 km</div>
+    </div>
+    <p class="cap">Night, on a motorway (#5A566E). Route #9B6BFF, casing #2E1065.</p>
+  </div>
+  <div>
+    <div class="routes" style="background:#F2F0EB;color:#2B2F36">
+      <div class="rt"><span class="bar" style="background:#E3B505"></span>⚡ Fastest (gold)</div>
+      <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+      <div class="rt"><span class="bar" style="background:#0FB5C9"></span>Shortest</div>
+      <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+      <div class="rt"><span class="bar" style="background:#A8743A"></span>Truck-safe (later)</div>
+      <div class="rt" style="margin-top:6px"><span class="bar" style="background:#7C3AED"></span><i>driving (violet)</i></div>
+      <div class="rt"><span class="bar" style="background:#3346C9"></span><i>police (blue)</i></div>
+      <div class="rt"><span class="bar" style="background:#FF7A2F"></span><i>hazard (orange)</i></div>
+    </div>
+    <div class="routes" style="background:#111418;color:#E8EAEE;margin-top:12px">
+      <div class="rt"><span class="bar" style="background:#E3B505"></span>⚡ Fastest</div>
+      <div class="rt"><span class="bar" style="background:#1FA463"></span>Eco</div>
+      <div class="rt"><span class="bar" style="background:#0FB5C9"></span>Shortest</div>
+      <div class="rt"><span class="bar" style="background:#8C97A6"></span>Simplest</div>
+      <div class="rt" style="margin-top:6px"><span class="bar" style="background:#9B6BFF"></span><i>driving (violet)</i></div>
+    </div>
+  </div>
+</div>

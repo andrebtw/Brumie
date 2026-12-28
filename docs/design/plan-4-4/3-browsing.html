@@ -1,0 +1,80 @@
+<style>
+  .row { display:flex; gap:22px; flex-wrap:wrap; align-items:flex-start; }
+  .scr { width:250px; height:470px; border-radius:24px; position:relative; overflow:hidden; font-family: Figtree, system-ui, sans-serif; background:#F2F0EB; color:#2B2F36; }
+  svg { position:absolute; inset:0; }
+  .bar { position:absolute; left:10px; right:10px; background:#fff; border-radius:16px; padding:11px 14px; font-size:14px; box-shadow:0 2px 6px rgba(0,0,0,.18); display:flex; align-items:center; gap:10px; }
+  .bar .ic { color:#7C3AED; font-weight:800; }
+  .menu { margin-left:auto; width:26px; height:26px; border-radius:50%; background:#EDE7FB; color:#7C3AED; display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:800; }
+  .fab { position:absolute; right:12px; width:42px; height:42px; border-radius:50%; background:#fff; box-shadow:0 2px 6px rgba(0,0,0,.2); display:flex; align-items:center; justify-content:center; color:#7C3AED; font-size:18px; }
+  .attr { position:absolute; right:8px; font-size:8px; color:#6B717C; background:rgba(255,255,255,.8); padding:1px 4px; border-radius:4px; }
+  .chips { position:absolute; left:10px; right:10px; display:flex; gap:6px; font-size:11px; }
+  .chip { background:#fff; border-radius:12px; padding:5px 9px; box-shadow:0 1px 3px rgba(0,0,0,.15); white-space:nowrap; }
+  .lbl { position:absolute; font-size:10px; color:#6B717C; }
+  .poi { position:absolute; width:14px; height:14px; border-radius:50%; border:1.5px solid #F2F0EB; }
+  .puck { position:absolute; width:16px; height:16px; border-radius:50%; background:#7C3AED; border:3px solid #fff; box-shadow:0 0 0 6px rgba(124,58,237,.18); }
+  .sheet { position:absolute; left:0; right:0; bottom:0; background:#fff; border-radius:20px 20px 0 0; padding:8px 12px 14px; box-shadow:0 -2px 8px rgba(0,0,0,.12); }
+  .grab { width:36px; height:4px; border-radius:2px; background:#D5D8DD; margin:0 auto 10px; }
+  .cap { font-size:12px; margin-top:6px; max-width:250px; }
+</style>
+
+<h2>3. Browsing screen: where does search live?</h2>
+<p class="subtitle">Both show the map with full detail, your position, a recenter button and the attribution. The menu (●) opens Map pack, Day/Night, About.</p>
+
+<div class="options">
+  <div class="option" data-choice="top" onclick="toggleSelect(this)">
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>Search bar at the top (Google Maps)</h3>
+      <div class="row">
+        <div>
+          <div class="scr">
+            <svg viewBox="0 0 250 470">
+              <path d="M-10 300 L260 200" stroke="#E4E0D8" stroke-width="13"/><path d="M-10 300 L260 200" stroke="#fff" stroke-width="10"/>
+              <path d="M90 470 L140 0" stroke="#E4E0D8" stroke-width="11"/><path d="M90 470 L140 0" stroke="#fff" stroke-width="8"/>
+              <path d="M0 140 L250 110" stroke="#E4E0D8" stroke-width="9"/><path d="M0 140 L250 110" stroke="#fff" stroke-width="6"/>
+              <rect x="160" y="300" width="70" height="60" fill="#D7EBCF" rx="4"/>
+            </svg>
+            <div class="bar" style="top:34px"><span class="ic">⌕</span>Search here<span class="menu">●</span></div>
+            <div class="chips" style="top:84px"><span class="chip">⛽ Fuel</span><span class="chip">🛒 Groceries</span><span class="chip">🍴 Food</span><span class="chip">P Parking</span></div>
+            <div class="poi" style="left:40px;top:180px;background:#9A7B4F"></div><span class="lbl" style="left:58px;top:180px">Le Bistrot</span>
+            <div class="poi" style="left:170px;top:230px;background:#2E8B57"></div><span class="lbl" style="left:188px;top:230px">Pharmacie</span>
+            <div class="puck" style="left:110px;top:250px"></div>
+            <div class="fab" style="bottom:40px">◎</div>
+            <div class="attr" style="bottom:10px">© OpenStreetMap · © OpenMapTiles · BAN</div>
+          </div>
+        </div>
+      </div>
+      <p class="cap">Familiar; category chips under the bar. The bar is a stretch for the thumb on a big phone.</p>
+    </div>
+  </div>
+  <div class="option" data-choice="bottom" onclick="toggleSelect(this)">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>"Where to?" at the bottom (Waze)</h3>
+      <div class="row">
+        <div>
+          <div class="scr">
+            <svg viewBox="0 0 250 470">
+              <path d="M-10 300 L260 200" stroke="#E4E0D8" stroke-width="13"/><path d="M-10 300 L260 200" stroke="#fff" stroke-width="10"/>
+              <path d="M90 470 L140 0" stroke="#E4E0D8" stroke-width="11"/><path d="M90 470 L140 0" stroke="#fff" stroke-width="8"/>
+              <path d="M0 140 L250 110" stroke="#E4E0D8" stroke-width="9"/><path d="M0 140 L250 110" stroke="#fff" stroke-width="6"/>
+              <rect x="160" y="300" width="70" height="60" fill="#D7EBCF" rx="4"/>
+            </svg>
+            <div class="menu" style="position:absolute;top:34px;left:12px;width:38px;height:38px;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.2)">●</div>
+            <div class="poi" style="left:40px;top:180px;background:#9A7B4F"></div><span class="lbl" style="left:58px;top:180px">Le Bistrot</span>
+            <div class="poi" style="left:170px;top:230px;background:#2E8B57"></div><span class="lbl" style="left:188px;top:230px">Pharmacie</span>
+            <div class="puck" style="left:110px;top:250px"></div>
+            <div class="fab" style="bottom:150px">◎</div>
+            <div class="sheet">
+              <div class="grab"></div>
+              <div class="bar" style="position:static;box-shadow:none;background:#F3F0FA"><span class="ic">⌕</span>Where to?</div>
+              <div class="chips" style="position:static;margin-top:10px"><span class="chip">⛽ Fuel</span><span class="chip">🛒 Groceries</span><span class="chip">🍴 Food</span></div>
+              <div style="font-size:8px;color:#6B717C;text-align:right;margin-top:8px">© OpenStreetMap · © OpenMapTiles · BAN</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="cap">One-thumb reach; the sheet slides up into search. Covers a bit more of the map.</p>
+    </div>
+  </div>
+</div>

@@ -1,0 +1,101 @@
+<style>
+  .row { display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start; }
+  .scr { width:240px; height:480px; border-radius:24px; position:relative; overflow:hidden; font-family: Figtree, system-ui, sans-serif; color:#E8EAEE; font-size:13px; background:#111418; }
+  .light { background:#F2F0EB; color:#2B2F36; }
+  svg { position:absolute; inset:0; }
+  .turn { position:absolute; left:10px; right:10px; top:10px; border-radius:16px; padding:10px 12px; background:#7C3AED; color:#fff; }
+  .turn b { font-size:24px; }
+  .lanes { display:flex; gap:4px; margin-top:6px; }
+  .lane { width:22px; height:20px; border-radius:5px; background:rgba(255,255,255,.25); text-align:center; font-size:12px; }
+  .lane.on { background:#fff; color:#7C3AED; }
+  .then { position:absolute; left:10px; top:118px; background:#5B21B6; color:#fff; border-radius:10px; padding:4px 9px; font-size:11px; }
+  .spd { position:absolute; left:10px; bottom:102px; display:flex; gap:6px; align-items:center; }
+  .cur { width:46px; height:46px; border-radius:50%; background:#1B1F25; display:flex; flex-direction:column; align-items:center; justify-content:center; font-weight:800; font-size:16px; }
+  .cur span { font-size:8px; font-weight:600; opacity:.7; }
+  .lim { width:34px; height:34px; border-radius:50%; background:#fff; border:4px solid #E5332A; color:#111; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:13px; }
+  .tolls { position:absolute; left:10px; bottom:158px; width:40px; height:40px; border-radius:12px; background:#1B1F25; display:flex; align-items:center; justify-content:center; font-size:15px; }
+  .panel { position:absolute; left:0; right:0; bottom:0; padding:10px 14px 12px; border-radius:18px 18px 0 0; background:#1B1F25; }
+  .eta { font-size:20px; font-weight:800; }
+  .end { position:absolute; right:12px; top:12px; background:#E5332A; color:#fff; border-radius:12px; padding:8px 12px; font-weight:800; }
+  .badges { display:flex; gap:6px; margin-top:6px; font-size:10px; }
+  .badge { background:#262B33; border-radius:8px; padding:3px 7px; }
+  .card { position:absolute; left:12px; right:12px; bottom:14px; background:#fff; color:#2B2F36; border-radius:20px; padding:14px; }
+  .big { font-size:20px; font-weight:800; }
+  .sub { font-size:11px; color:#6B717C; }
+  .btn { flex:1; border-radius:12px; padding:10px 4px; text-align:center; font-weight:700; font-size:13px; }
+  .pri { background:#7C3AED; color:#fff; } .sec { background:#F3F0FA; color:#7C3AED; }
+  .opt { display:flex; align-items:center; gap:10px; padding:11px 4px; border-bottom:1px solid #EEF0F2; }
+  .sw { width:30px; height:17px; border-radius:9px; position:relative; margin-left:auto; flex:none; }
+  .sw::after { content:""; position:absolute; top:2px; width:13px; height:13px; border-radius:50%; background:#fff; }
+  .sw.on { background:#7C3AED; } .sw.on::after { right:2px; }
+  .sw.off { background:#C9CDD3; } .sw.off::after { left:2px; }
+  .cap { font-size:12px; margin-top:6px; max-width:240px; }
+  .step { font-size:12px; font-weight:700; color:#7C3AED; margin-bottom:4px; }
+</style>
+
+<h2>5. Driving, arrival, route options</h2>
+<p class="subtitle">Driving as in the existing mockup, now violet, without the hazard alert, report and mute buttons. Two arrival ideas. The ⚙ route options panel.</p>
+
+<div class="row">
+  <div>
+    <div class="step">Driving (night)</div>
+    <div class="scr">
+      <svg viewBox="0 0 240 480">
+        <path d="M-20 360 L260 170" stroke="#2C2A38" stroke-width="30"/><path d="M-20 360 L260 170" stroke="#5A566E" stroke-width="26"/>
+        <path d="M120 480 L120 300 L260 205" stroke="#2E1065" stroke-width="17" fill="none" stroke-linejoin="round"/>
+        <path d="M120 480 L120 300 L260 205" stroke="#9B6BFF" stroke-width="12" fill="none" stroke-linejoin="round"/>
+        <path d="M120 380 l-11 20 l11 -6 l11 6 z" fill="#9B6BFF" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+      </svg>
+      <div class="turn"><b>↗ 300 m</b><div>A 71, Paris</div><div class="lanes"><span class="lane">↑</span><span class="lane">↑</span><span class="lane on">↗</span></div></div>
+      <div class="then">then ↰ 1,2 km</div>
+      <div class="tolls">[toll]</div>
+      <div class="spd"><div class="cur">87<span>km/h</span></div><div class="lim">90</div></div>
+      <div class="panel"><div class="eta">18:42</div><div>23 min · 31 km</div><div class="end">End</div>
+        <div class="badges"><span class="badge">Offline map</span><span class="badge">Trip not recorded</span></div></div>
+    </div>
+    <p class="cap">Recenter button shows only after you pan away; follow mode returns on its own after a few seconds.</p>
+  </div>
+
+  <div>
+    <div class="step">Arrival A: simple</div>
+    <div class="scr light">
+      <svg viewBox="0 0 240 480"><path d="M-10 230 L250 170" stroke="#E4E0D8" stroke-width="12"/><path d="M-10 230 L250 170" stroke="#fff" stroke-width="9"/><path d="M120 200 l-8 -18 a9 9 0 1 1 16 0 z" fill="#7C3AED"/></svg>
+      <div class="card">
+        <div class="big">You've arrived</div>
+        <div style="margin-top:2px">Pharmacie Psaltis</div>
+        <div class="sub">18 Rue Blatin, Clermont-Ferrand</div>
+        <div class="sub" style="margin-top:6px">9 min, 3,4 km</div>
+        <div style="display:flex;gap:8px;margin-top:12px"><div class="btn pri">Done</div></div>
+      </div>
+    </div>
+    <p class="cap">Closes on its own after a while; the map goes back to browsing.</p>
+  </div>
+
+  <div>
+    <div class="step">Arrival B: with parking</div>
+    <div class="scr light">
+      <svg viewBox="0 0 240 480"><path d="M-10 160 L250 110" stroke="#E4E0D8" stroke-width="12"/><path d="M-10 160 L250 110" stroke="#fff" stroke-width="9"/><path d="M120 135 l-8 -18 a9 9 0 1 1 16 0 z" fill="#7C3AED"/><circle cx="70" cy="150" r="8" fill="#3D63C9"/><circle cx="180" cy="100" r="8" fill="#3D63C9"/></svg>
+      <div class="card">
+        <div class="big">You've arrived</div>
+        <div class="sub">Pharmacie Psaltis, 9 min, 3,4 km</div>
+        <div style="margin-top:10px;font-weight:700;font-size:12px">Parking nearby</div>
+        <div class="opt" style="padding:7px 2px"><span style="color:#3D63C9">P</span>Parking Jaude<span class="sub" style="margin-left:auto">120 m</span></div>
+        <div class="opt" style="padding:7px 2px;border:none"><span style="color:#3D63C9">P</span>Parking Blatin<span class="sub" style="margin-left:auto">260 m</span></div>
+        <div style="display:flex;gap:8px;margin-top:10px"><div class="btn pri">Done</div></div>
+      </div>
+    </div>
+    <p class="cap">Tap a parking to drive the last metres to it. Uses the parkings already in the pack.</p>
+  </div>
+
+  <div>
+    <div class="step">⚙ Route options</div>
+    <div class="scr light" style="padding:16px 14px;box-sizing:border-box">
+      <div class="big" style="font-size:17px;margin-bottom:6px">Route options</div>
+      <div class="opt">Avoid highways<span class="sw off"></span></div>
+      <div class="opt" style="color:#8A919C">Avoid dirt roads<span class="sub" style="margin-left:auto">stops step</span></div>
+      <div class="opt" style="color:#8A919C">Top speed<span class="sub" style="margin-left:auto">stops step</span></div>
+      <div class="sub" style="margin-top:10px">Tolls stay on the main switch. Options apply to every route card.</div>
+    </div>
+    <p class="cap">4.4 ships "Avoid highways"; the greyed rows come with the stops step.</p>
+  </div>
+</div>
