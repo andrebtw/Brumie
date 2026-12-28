@@ -248,10 +248,14 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
     };
     // Where each maneuver is, in metres from the start.
     let mut at_m: Vec<f64> = Vec::new();
+    // The edge each maneuver's street comes from (the exit road for a
+    // roundabout); `toward` looks past it.
+    let mut street_edges: Vec<usize> = Vec::new();
     let first = &edges[0];
     r.maneuvers
         .push(maneuver(ManeuverKind::Depart, 0, &first.info, 0));
     at_m.push(0.0);
+    street_edges.push(0);
 
     for (k, e) in edges.iter().enumerate() {
         let from = if k == 0 { f0 } else { 0.0 };
@@ -283,6 +287,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
                 m.lanes = lanes_for(&e.info, kind, step.turn);
                 r.maneuvers.push(m);
                 at_m.push(r.length_m);
+                street_edges.push(step.street_edge.min(n - 1));
             }
         }
     }
@@ -294,20 +299,25 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
     if let Some(m) = r.maneuvers.last_mut() {
         m.edge_index = index(n - 1);
     }
+    street_edges.push(n - 1);
     at_m.push(r.length_m);
     for (i, m) in r.maneuvers.iter_mut().enumerate() {
         if let (Some(a), Some(b)) = (at_m.get(i), at_m.get(i + 1)) {
             m.distance_to_next_m = (b - a).max(0.0);
         }
     }
-    // `toward`: for a maneuver with no name and no ref, the first road ahead
-    // that has one, not looking past the next maneuver's edge.
+    // `toward`: for a maneuver with no name and no ref, the first road after
+    // its street's edge that has one, not looking past the next maneuver's
+    // edge.
     for i in 0..r.maneuvers.len() {
         let m = &r.maneuvers[i];
         if !m.street.is_empty() || !m.road_ref.is_empty() {
             continue;
         }
-        let from = m.edge_index as usize;
+        let from = street_edges
+            .get(i)
+            .copied()
+            .unwrap_or(m.edge_index as usize);
         let to = r
             .maneuvers
             .get(i + 1)
@@ -842,6 +852,56 @@ mod tests {
             .find(|m| m.kind == ManeuverKind::ExitRight)
             .expect("an exit");
         assert_eq!(m.toward, "D2089");
+    }
+
+    fn ring_graph(ring_name: &str, far_name: &str, far_ref: &str) -> Route {
+        // Anticlockwise ring named "Place X"; arrive from the south, leave west
+        // by an unnamed link, then a road beyond.
+        let mut t = TestGraph::new();
+        let ring = [
+            t.node_at(at(0.0, -30.0)),
+            t.node_at(at(30.0, 0.0)),
+            t.node_at(at(0.0, 30.0)),
+            t.node_at(at(-30.0, 0.0)),
+        ];
+        for i in 0..4 {
+            let e = t.way(ring[i], ring[(i + 1) % 4]);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).roundabout = true;
+            t.edge_mut(e).name = String::from(ring_name);
+        }
+        let south = t.node_at(at(0.0, -300.0));
+        let e = t.way(south, ring[0]);
+        named(&mut t, e, "Sud");
+        let link = t.node_at(at(-100.0, 0.0));
+        let far = t.node_at(at(-400.0, 0.0));
+        t.way(ring[3], link);
+        let e = t.way(link, far);
+        t.edge_mut(e).name = String::from(far_name);
+        t.edge_mut(e).road_ref = String::from(far_ref);
+        run(&t.build(), at(5.0, -200.0), at(-300.0, 5.0))
+    }
+
+    fn roundabout_maneuver(r: &Route) -> &Maneuver {
+        r.maneuvers
+            .iter()
+            .find(|m| m.kind == ManeuverKind::Roundabout)
+            .expect("a roundabout maneuver")
+    }
+
+    #[test]
+    fn roundabout_toward_skips_the_ring() {
+        let r = ring_graph("Place X", "Avenue Y", "");
+        let m = roundabout_maneuver(&r);
+        assert_eq!(m.street, "");
+        assert_eq!(m.toward, "Avenue Y");
+    }
+
+    #[test]
+    fn roundabout_toward_uses_ref_after_exit() {
+        let r = ring_graph("", "", "D 2089");
+        let m = roundabout_maneuver(&r);
+        assert_eq!(m.toward, "D 2089");
     }
 
     #[test]

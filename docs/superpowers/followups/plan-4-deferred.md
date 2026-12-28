@@ -298,8 +298,8 @@ chosen: beyond 150 m from the route a fix is away whatever its heading
 Deferred findings (can wait):
 - ffi: no back-off on repeated fatal GPU errors; `recover_device` and a real
   device loss have no automated test (lavapipe can't provoke one).
-- core routing: `toward` on a roundabout may skip a named exit edge (fix
-  before the 7.4 turn card); `origin_heading` has no one-way-trap avoidance
+- core routing: (fixed in Plan 4.4a: `toward` now searches past the exit
+  road of a roundabout); `origin_heading` has no one-way-trap avoidance
   and measures its window from the nearest allowed road;
   `ESCAPE_COST_FACTOR = 10` is a tunable (how far a No tolls reroute may
   stay on a toll road).
