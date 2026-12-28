@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Simulated drives for the desktop viewer: GPS fixes generated along a
+//! Simulated drives (desktop viewer, phone debug builds): GPS fixes generated along a
 //! route, with seeded noise, tunnels and wrong turns, so drive-following can
 //! be tested without a car. Fixes are generated one at a time and handed to
 //! the caller; nothing here keeps, writes or replays them, and nothing
 //! prints.
 
 use brumie_core::geo::LonLat;
-use brumie_core::nav::{Fix, exits_after};
+use brumie_core::nav::{Fix, NavState, exits_after, is_decision, wrong_exits};
 use brumie_core::routing::{Costing, Graph, GraphId, Route, RouteOptions, RouteType};
 
 /// The time-speed choices of the simulator.
@@ -27,6 +27,10 @@ const SIDE_EXIT_MIN_M: f64 = 50.0;
 const OFF_ROAD_MAX_EDGES: usize = 10_000;
 const JUMP_ONE_IN: f64 = 15.0;
 const JUMP_M: f64 = 50.0;
+/// How far a wrong turn drives before it ends (or a dead end does).
+pub const OFF_ROAD_M: f64 = 3000.0;
+/// Route edges searched for a wrong exit's junction past the maneuver's.
+const EXIT_SEARCH_EDGES: usize = 32;
 
 /// GPS quality; `G` cycles in this order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,7 +56,7 @@ fn delta_m(a: LonLat, b: LonLat) -> (f64, f64) {
 }
 
 /// `p` moved by metres east and north.
-pub(crate) fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
+pub fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
     LonLat {
         lon: p.lon + east_m / (M_PER_DEG * p.lat.to_radians().cos()),
         lat: p.lat + north_m / M_PER_DEG,
@@ -60,7 +64,7 @@ pub(crate) fn shift(p: LonLat, east_m: f64, north_m: f64) -> LonLat {
 }
 
 /// Degrees clockwise from north, in [0, 360).
-pub(crate) fn bearing(a: LonLat, b: LonLat) -> f64 {
+pub fn bearing(a: LonLat, b: LonLat) -> f64 {
     let (e, n) = delta_m(a, b);
     e.atan2(n).to_degrees().rem_euclid(360.0)
 }
@@ -489,6 +493,152 @@ impl SimDrive {
     }
 }
 
+/// Where `w` leaves the route: at the first decision maneuver from index
+/// `from_maneuver` on whose junction lies past shape point `after_point`,
+/// its first wrong exit that leaves from a route node (a roundabout's exit
+/// after the route's own leaves from the ring past it: skipped). The shape
+/// index of that node and the exit; `None` without a target.
+pub fn miss_target(
+    g: &mut Graph,
+    route: &Route,
+    from_maneuver: u32,
+    after_point: u32,
+) -> Option<(u32, GraphId)> {
+    let from = usize::try_from(from_maneuver).ok()?;
+    let (i, m) = route
+        .maneuvers
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, m)| is_decision(m.kind) && m.shape_index > after_point)?;
+    let first = usize::try_from(m.edge_index).ok()?.checked_sub(1)?;
+    let end = route
+        .maneuvers
+        .get(i + 1)
+        .and_then(|n| usize::try_from(n.edge_index).ok())
+        .unwrap_or(route.edges.len())
+        .min(first + EXIT_SEARCH_EDGES)
+        .min(route.edges.len());
+    for exit in wrong_exits(g, route, u32::try_from(i).ok()?) {
+        for k in first..end {
+            // The node between route edges k and k + 1.
+            let Some(&idx) = route.edge_shape_index.get(k + 1) else {
+                break;
+            };
+            if idx <= after_point {
+                continue;
+            }
+            let Some(rec) = g.edge(route.edges[k]) else {
+                continue;
+            };
+            if g.outgoing(rec.end).contains(&exit) {
+                return Some((idx, exit));
+            }
+        }
+    }
+    None
+}
+
+/// Which wrong turn [`SimCar::turn`] takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SimTurn {
+    /// The next decision maneuver's wrong exit ([`miss_target`]).
+    MissNext,
+    /// A side road off the route ([`side_exit`]).
+    SideExit,
+}
+
+/// The simulated car: a [`SimDrive`] and which route generation it drives.
+/// It holds a simulated position, so nothing here prints one.
+pub struct SimCar {
+    sim: SimDrive,
+    driven_generation: u32,
+    /// True while the car drives the current route point for point with no
+    /// turn planned (a turn uses the route's shape indexes).
+    on_route_path: bool,
+}
+
+impl SimCar {
+    /// A car at the start of `route`, driving generation `generation`.
+    pub fn start(g: &mut Graph, route: &Route, generation: u32, seed: u64) -> SimCar {
+        SimCar {
+            sim: SimDrive::new(SimPath::along_route(g, route), seed),
+            driven_generation: generation,
+            on_route_path: true,
+        }
+    }
+
+    /// The simulated drive: advance, quality, clock.
+    pub fn sim(&mut self) -> &mut SimDrive {
+        &mut self.sim
+    }
+
+    /// The simulator's clock.
+    pub fn now_ms(&self) -> u64 {
+        self.sim.now_ms()
+    }
+
+    /// The GPS quality now.
+    pub fn quality(&self) -> GpsQuality {
+        self.sim.quality()
+    }
+
+    /// True while the car drives the route point for point (no wrong turn
+    /// under way).
+    pub fn on_route_path(&self) -> bool {
+        self.on_route_path
+    }
+
+    /// True when the route changed and the car still drives the old one.
+    pub fn needs_follow(&self, state: &NavState) -> bool {
+        state.generation != self.driven_generation
+    }
+
+    /// After a route switch: the car continues on `route` from where it is,
+    /// near the session's match when it has one (a toll switch matches the
+    /// car far along a route that starts behind it).
+    pub fn follow_if_needed(&mut self, g: &mut Graph, route: &Route, state: &NavState) {
+        if self.needs_follow(state) {
+            self.follow(g, route, state);
+        }
+    }
+
+    /// Continues on `route` from the match, switch or not (a car stopped at
+    /// the end of a wrong road that stayed on the route).
+    pub fn follow(&mut self, g: &mut Graph, route: &Route, state: &NavState) {
+        let path = SimPath::along_route(g, route);
+        self.sim.follow(path, state.matched.map(|m| m.shape_index));
+        self.driven_generation = state.generation;
+        self.on_route_path = true;
+    }
+
+    /// Takes a wrong turn at the next target past the car. False without a
+    /// target, or while the car is off the route path.
+    pub fn turn(&mut self, g: &mut Graph, route: &Route, state: &NavState, kind: SimTurn) -> bool {
+        if !self.on_route_path {
+            return false;
+        }
+        let here = self.sim.point_index();
+        let target = match kind {
+            SimTurn::MissNext => miss_target(g, route, state.maneuver.unwrap_or(0), here),
+            SimTurn::SideExit => side_exit(g, route, here),
+        };
+        let Some((at, exit)) = target else {
+            return false;
+        };
+        self.turn_to(g, at, exit);
+        true
+    }
+
+    /// Plans the wrong turn at route point `at` into edge `exit` (a target
+    /// from [`miss_target`] or [`side_exit`]).
+    pub fn turn_to(&mut self, g: &mut Graph, at: u32, exit: GraphId) {
+        self.sim
+            .plan_turn(at, SimPath::off_road(g, exit, OFF_ROAD_M));
+        self.on_route_path = false;
+    }
+}
+
 // ---- tests ----
 #[cfg(test)]
 mod tests {
@@ -838,5 +988,206 @@ mod tests {
             }
         }
         assert!(last >= 390_000, "fixes kept coming");
+    }
+
+    #[test]
+    fn miss_target_is_a_wrong_exit_at_the_junction() {
+        let o = LonLat {
+            lon: 2.1,
+            lat: 48.1,
+        };
+        let at = |e, n| offset(o, e, n);
+        // West to a junction J, then a left turn north; straight on east is
+        // the wrong exit.
+        let mut t = TestGraph::new();
+        let w = t.node_at(at(-500.0, 0.0));
+        let j = t.node_at(at(0.0, 0.0));
+        let e = t.node_at(at(600.0, 0.0));
+        let n = t.node_at(at(0.0, 500.0));
+        t.way(w, j);
+        t.way(j, e);
+        t.way(j, n);
+        let bytes = t.build();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let req = RouteRequest {
+            origin: at(-400.0, 3.0),
+            destination: at(0.0, 400.0),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        let r = route(&sec, &req, &mut SearchScratch::new()).expect("a route");
+        let left = r
+            .maneuvers
+            .iter()
+            .position(|m| m.kind == ManeuverKind::Left)
+            .expect("a left turn");
+        let mut g = Graph::new(&sec);
+        let (idx, exit) = miss_target(&mut g, &r, 0, 0).expect("a target");
+        assert_eq!(idx, r.maneuvers[left].shape_index, "at the junction");
+        assert!(!r.edges.contains(&exit), "not a route edge");
+        assert_eq!(wrong_exits(&mut g, &r, left as u32).first(), Some(&exit));
+        // Once the car is at the junction there is nothing left to miss.
+        assert!(miss_target(&mut g, &r, 0, idx).is_none());
+        assert!(miss_target(&mut g, &r, left as u32 + 1, 0).is_none());
+    }
+
+    // ---- SimCar on the Clermont fixture ----
+    use brumie_core::geo::LonLat as Ll;
+    use brumie_core::nav::{MatchedPos, NavState, NavStatus};
+    use brumie_core::routing::{RouteOptions as Opts, route_choices};
+
+    const JAUDE: Ll = Ll {
+        lon: 3.0822,
+        lat: 45.7772,
+    };
+    const STATION: Ll = Ll {
+        lon: 3.1003,
+        lat: 45.7787,
+    };
+
+    fn clermont() -> crate::LoadedPack {
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (
+            0,
+            crate::read_public_key(&testdata.join("dev.pub")).unwrap(),
+        );
+        crate::load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads")
+    }
+
+    fn state(generation: u32, maneuver: u32, shape_index: Option<u32>) -> NavState {
+        NavState {
+            status: NavStatus::OnRoute,
+            matched: shape_index.map(|i| MatchedPos {
+                pos: JAUDE,
+                shape_index: i,
+                along_m: 0.0,
+            }),
+            maneuver: Some(maneuver),
+            distance_to_maneuver_m: 0.0,
+            speed_limit_kmh: 0,
+            remaining_m: 0.0,
+            remaining_s: 0.0,
+            generation,
+            ready_routes: 0,
+        }
+    }
+
+    /// Metres from `p` to the nearest segment of `route`.
+    fn off_route_m(route: &Route, p: Ll) -> f64 {
+        route
+            .shape
+            .windows(2)
+            .map(|w| {
+                let (ex, ny) = delta_m(w[0], w[1]);
+                let (px, py) = delta_m(w[0], p);
+                let len2 = ex * ex + ny * ny;
+                let t = if len2 > 0.0 {
+                    ((px * ex + py * ny) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (px - t * ex).hypot(py - t * ny)
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn car_follows_a_new_route_from_the_match() {
+        let pack = clermont();
+        let src = pack.routing().expect("routing");
+        let cards = route_choices(
+            &src,
+            JAUDE,
+            STATION,
+            Opts::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("choices");
+        let first = &cards[0].route;
+        let mut g = Graph::new(&src);
+        let mut car = SimCar::start(&mut g, first, 0, 1);
+        car.sim().set_quality(GpsQuality::Clean);
+        let mut before = None;
+        for _ in 0..40 {
+            before = car.sim().advance(1.0).or(before);
+        }
+        let before = before.expect("a fix").pos;
+        // A reroute starts at the car: the new route's match is its start.
+        let second = &route_choices(
+            &src,
+            before,
+            STATION,
+            Opts::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("choices")[0]
+            .route;
+        // Same generation: nothing to follow.
+        let same = state(0, 0, Some(0));
+        assert!(!car.needs_follow(&same));
+        car.follow_if_needed(&mut g, second, &same);
+        assert!(car.on_route_path());
+        // A new generation: the car moves onto the new path from the match.
+        car.follow_if_needed(&mut g, second, &state(1, 0, Some(0)));
+        assert!(!car.needs_follow(&state(1, 0, Some(0))));
+        let next = car.sim().advance(1.0).expect("a fix").pos;
+        let (e, n) = delta_m(before, next);
+        assert!(e.hypot(n) < 30.0, "the car jumped {:.0} m", e.hypot(n));
+    }
+
+    #[test]
+    fn miss_turn_leaves_the_route() {
+        let pack = clermont();
+        let src = pack.routing().expect("routing");
+        let cards = route_choices(
+            &src,
+            JAUDE,
+            STATION,
+            Opts::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("choices");
+        let route = &cards[0].route;
+        let mut g = Graph::new(&src);
+        let mut car = SimCar::start(&mut g, route, 0, 1);
+        car.sim().set_quality(GpsQuality::Clean);
+        assert!(car.turn(&mut g, route, &state(0, 3, None), SimTurn::MissNext));
+        let mut farthest = 0.0_f64;
+        let mut at_s = None;
+        for t in 1..=600 {
+            if let Some(fix) = car.sim().advance(1.0) {
+                farthest = farthest.max(off_route_m(route, fix.pos));
+                if farthest > 40.0 {
+                    at_s.get_or_insert(t);
+                }
+            }
+        }
+        assert!(
+            at_s.is_some(),
+            "only {farthest:.0} m off the route in 600 s"
+        );
+    }
+
+    #[test]
+    fn turn_off_route_path_is_refused() {
+        let pack = clermont();
+        let src = pack.routing().expect("routing");
+        let cards = route_choices(
+            &src,
+            JAUDE,
+            STATION,
+            Opts::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("choices");
+        let route = &cards[0].route;
+        let mut g = Graph::new(&src);
+        let mut car = SimCar::start(&mut g, route, 0, 1);
+        assert!(car.turn(&mut g, route, &state(0, 0, None), SimTurn::MissNext));
+        assert!(!car.turn(&mut g, route, &state(0, 0, None), SimTurn::MissNext));
+        assert!(!car.turn(&mut g, route, &state(0, 0, None), SimTurn::SideExit));
+        // After following a route again the car may turn.
+        car.follow_if_needed(&mut g, route, &state(1, 0, None));
+        assert!(car.turn(&mut g, route, &state(1, 0, None), SimTurn::SideExit));
     }
 }

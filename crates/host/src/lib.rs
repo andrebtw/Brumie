@@ -18,6 +18,8 @@ use std::path::Path;
 
 mod nav;
 mod routing;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 pub use nav::{NavDriver, RerouteTiming};
 pub use routing::{

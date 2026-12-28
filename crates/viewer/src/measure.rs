@@ -52,8 +52,7 @@ use brumie_core::routing::{
 };
 use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers, load_pack};
 
-use crate::drive_ui::{OFF_ROAD_M, miss_target};
-use crate::sim::{GpsQuality, SimDrive, SimPath, side_exit};
+use brumie_host::sim::{GpsQuality, SimCar, miss_target, side_exit};
 
 /// Place de Jaude, Clermont-Ferrand.
 const JAUDE: LonLat = LonLat {
@@ -208,12 +207,10 @@ impl Ctx<'_> {
         let (src, workers) = (self.src, self.workers);
         let mut out = Outcome::default();
         let mut driver = NavDriver::start(route.clone(), trip, workers);
-        let mut sim = SimDrive::new(SimPath::along_route(&mut Graph::new(src), route), seed);
-        sim.set_quality(quality);
         let mut state = driver.state();
-        let mut driven = state.generation;
+        let mut car = SimCar::start(&mut Graph::new(src), route, state.generation, seed);
+        car.sim().set_quality(quality);
         let mut along = cumulative(route);
-        let mut on_route_path = true;
         let mut ans = Answers::default();
         let mut rerouting_s = 0;
         let mut since_switch_s = 0;
@@ -228,7 +225,7 @@ impl Ctx<'_> {
 
         for t in 1..=MAX_DRIVE_S {
             let step_start = Instant::now();
-            if let Some(fix) = sim.advance(1.0) {
+            if let Some(fix) = car.sim().advance(1.0) {
                 speed = f64::from(fix.speed_mps.max(0.0));
                 driver.update(&fix, workers);
             }
@@ -279,16 +276,13 @@ impl Ctx<'_> {
             }
 
             // A route switch: the car continues on the new route.
-            if state.generation != driven {
+            if car.needs_follow(&state) {
                 out.reroutes += 1;
                 if driver.last_reroute() == Some(RerouteTiming::Ready) {
                     out.instant += 1;
                 }
-                let path = SimPath::along_route(&mut Graph::new(src), driver.route());
-                sim.follow(path, state.matched.map(|m| m.shape_index));
-                driven = state.generation;
+                car.follow_if_needed(&mut Graph::new(src), driver.route(), &state);
                 along = cumulative(driver.route());
-                on_route_path = true;
                 since_switch_s = 0;
                 if let Some(p) = pending.take() {
                     out.induced.push(Induced {
@@ -303,15 +297,13 @@ impl Ctx<'_> {
                 break;
             }
             // Stopped at the end of a wrong road that stayed on the route.
-            stuck_s = if sim.finished() && state.status == NavStatus::OnRoute {
+            stuck_s = if car.sim().finished() && state.status == NavStatus::OnRoute {
                 stuck_s + 1
             } else {
                 0
             };
-            if stuck_s > STUCK_S && !on_route_path {
-                let path = SimPath::along_route(&mut Graph::new(src), driver.route());
-                sim.follow(path, state.matched.map(|m| m.shape_index));
-                on_route_path = true;
+            if stuck_s > STUCK_S && !car.on_route_path() {
+                car.follow(&mut Graph::new(src), driver.route(), &state);
                 if pending.take().is_some() {
                     out.induced.push(Induced {
                         ready: false,
@@ -327,7 +319,7 @@ impl Ctx<'_> {
                 0
             };
             if !done_inducing
-                && on_route_path
+                && car.on_route_path()
                 && state.status == NavStatus::OnRoute
                 && since_switch_s > gap
             {
@@ -335,7 +327,7 @@ impl Ctx<'_> {
                 let r = driver.route();
                 // A reroute often leads back through the junction just
                 // missed: each press takes an exit not taken before.
-                let mut after = sim.point_index();
+                let mut after = car.sim().point_index();
                 let mut target = None;
                 for _ in 0..=MAX_MISSES {
                     let t = if induce == Induce::Miss {
@@ -352,8 +344,7 @@ impl Ctx<'_> {
                     }
                 }
                 if let Some((at, exit)) = target {
-                    sim.plan_turn(at, SimPath::off_road(&mut g, exit, OFF_ROAD_M));
-                    on_route_path = false;
+                    car.turn_to(&mut g, at, exit);
                     used.push(exit);
                     pending = Some(Pending {
                         at_point: at,

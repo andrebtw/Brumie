@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The simulated drive: a [`SimDrive`] feeding fixes to a [`NavDriver`]
+//! The simulated drive: a [`SimCar`] feeding fixes to a [`NavDriver`]
 //! (the code the phone runs), its keys, its text panel and its map overlay
 //! (route lines, puck and pin).
 //!
@@ -9,23 +9,19 @@
 use std::time::Instant;
 
 use brumie_core::geo::{LonLat, project};
-use brumie_core::nav::{
-    Fix, Glide, NavState, NavStatus, PuckPose, Trip, is_decision, split_route, wrong_exits,
-};
-use brumie_core::routing::{Graph, GraphId, ManeuverKind, Route, RoutingSource};
+use brumie_core::nav::{Fix, Glide, NavState, NavStatus, PuckPose, Trip, split_route};
+use brumie_core::routing::{Graph, ManeuverKind, Route, RoutingSource};
 use brumie_core::style::OverlayColors;
 use brumie_core::view::FollowInput;
 use brumie_host::{JobResult, NavDriver, RerouteTiming, RoutingWorkers};
 use brumie_render_wgpu::{Casing, MapOverlay, OverlayLine, Puck};
 
-use crate::sim::{GpsQuality, SimDrive, SimPath, TIME_SPEEDS, side_exit};
+use brumie_host::sim::{GpsQuality, SimCar, SimTurn, TIME_SPEEDS};
 
 /// Route fill and casing widths, and the driven trail's, from the mockup.
 const ROUTE_WIDTH_PX: f32 = 12.0;
 const ROUTE_CASING_PX: f32 = 17.0;
 const TRAIL_WIDTH_PX: f32 = 14.0;
-/// How far a wrong turn drives before it ends (or a dead end does).
-pub(crate) const OFF_ROAD_M: f64 = 3000.0;
 /// Simulated seconds a finished path still delivers fixes, for arrival.
 const FINISH_GRACE_S: u64 = 5;
 /// Real seconds the clock runs on after the car stops (the puck's blend
@@ -34,8 +30,6 @@ const SETTLE_S: f64 = 2.0;
 /// A longer frame (a stall, a hidden window) counts as this long, so the
 /// car never leaps ahead.
 const MAX_FRAME_S: f64 = 0.5;
-/// Route edges searched for a wrong exit's junction past the maneuver's.
-const EXIT_SEARCH_EDGES: usize = 32;
 
 /// A key of the drive mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,56 +154,10 @@ pub fn format_distance(m: f64) -> String {
     }
 }
 
-/// Where `w` leaves the route: at the first decision maneuver from index
-/// `from_maneuver` on whose junction lies past shape point `after_point`,
-/// its first wrong exit that leaves from a route node (a roundabout's exit
-/// after the route's own leaves from the ring past it: skipped). The shape
-/// index of that node and the exit; `None` without a target.
-pub fn miss_target(
-    g: &mut Graph,
-    route: &Route,
-    from_maneuver: u32,
-    after_point: u32,
-) -> Option<(u32, GraphId)> {
-    let from = usize::try_from(from_maneuver).ok()?;
-    let (i, m) = route
-        .maneuvers
-        .iter()
-        .enumerate()
-        .skip(from)
-        .find(|(_, m)| is_decision(m.kind) && m.shape_index > after_point)?;
-    let first = usize::try_from(m.edge_index).ok()?.checked_sub(1)?;
-    let end = route
-        .maneuvers
-        .get(i + 1)
-        .and_then(|n| usize::try_from(n.edge_index).ok())
-        .unwrap_or(route.edges.len())
-        .min(first + EXIT_SEARCH_EDGES)
-        .min(route.edges.len());
-    for exit in wrong_exits(g, route, u32::try_from(i).ok()?) {
-        for k in first..end {
-            // The node between route edges k and k + 1.
-            let Some(&idx) = route.edge_shape_index.get(k + 1) else {
-                break;
-            };
-            if idx <= after_point {
-                continue;
-            }
-            let Some(rec) = g.edge(route.edges[k]) else {
-                continue;
-            };
-            if g.outgoing(rec.end).contains(&exit) {
-                return Some((idx, exit));
-            }
-        }
-    }
-    None
-}
-
 /// A simulated drive along the selected route.
 pub struct Drive {
     driver: NavDriver,
-    sim: SimDrive,
+    car: SimCar,
     state: NavState,
     /// Index in [`TIME_SPEEDS`].
     speed: usize,
@@ -223,17 +171,11 @@ pub struct Drive {
     shown: Option<(PuckPose, u64)>,
     /// The generation whose route `glide` was built for.
     glide_generation: u32,
-    /// The generation whose route the simulator drives.
-    driven_generation: u32,
     /// The simulator's clock when its path ended.
     finished_at_ms: Option<u64>,
     /// Real seconds left to keep the clock running after the car stopped,
     /// so the puck glides to its last place.
     settle_left_s: f64,
-    /// True while the simulator drives the current route point for point
-    /// with no turn planned: `w` and `W` may plan one (they use the route's
-    /// shape indexes).
-    on_route_path: bool,
 }
 
 impl Drive {
@@ -246,8 +188,7 @@ impl Drive {
         seed: u64,
         now: Instant,
     ) -> Drive {
-        let path = SimPath::along_route(&mut Graph::new(src), &route);
-        let driver = NavDriver::start(route, trip, workers);
+        let driver = NavDriver::start(route.clone(), trip, workers);
         let state = driver.state();
         let glide = Glide::new(driver.route());
         Drive {
@@ -255,15 +196,13 @@ impl Drive {
             shown: None,
             glide_generation: state.generation,
             driver,
-            sim: SimDrive::new(path, seed),
-            driven_generation: state.generation,
+            car: SimCar::start(&mut Graph::new(src), &route, state.generation, seed),
             finished_at_ms: None,
             settle_left_s: 0.0,
             state,
             speed: 0,
             last_tick: now,
             last_fix: None,
-            on_route_path: true,
         }
     }
 
@@ -280,7 +219,7 @@ impl Drive {
         self.state.status != NavStatus::Arrived
             && self
                 .finished_at_ms
-                .is_none_or(|t| self.sim.now_ms() < t + FINISH_GRACE_S * 1000)
+                .is_none_or(|t| self.car.now_ms() < t + FINISH_GRACE_S * 1000)
     }
 
     /// True while a frame can still change: the car moves or the puck is
@@ -299,15 +238,15 @@ impl Drive {
         self.last_tick = now;
         if !self.moving() {
             // Stopped: only the clock runs, until the puck has settled.
-            self.sim.idle(dt);
+            self.car.sim().idle(dt);
             self.settle_left_s = (self.settle_left_s - dt).max(0.0);
             return false;
         }
         self.settle_left_s = SETTLE_S;
         let speed = f64::from(TIME_SPEEDS[self.speed]);
-        let fix = self.sim.advance(dt * speed);
-        if self.sim.finished() && self.finished_at_ms.is_none() {
-            self.finished_at_ms = Some(self.sim.now_ms());
+        let fix = self.car.sim().advance(dt * speed);
+        if self.car.sim().finished() && self.finished_at_ms.is_none() {
+            self.finished_at_ms = Some(self.car.now_ms());
         }
         let Some(fix) = fix else {
             return false;
@@ -361,18 +300,15 @@ impl Drive {
     /// True when the route changed and the simulator still drives the
     /// old one: call [`Self::follow`].
     pub fn needs_follow(&self) -> bool {
-        self.state.generation != self.driven_generation
+        self.car.needs_follow(&self.state)
     }
 
     /// The car continues on the current route from where it is: near the
     /// session's match when it has one (a toll switch matches the car far
     /// along a route that starts behind it).
     pub fn follow(&mut self, src: &dyn RoutingSource) {
-        let path = SimPath::along_route(&mut Graph::new(src), self.driver.route());
-        self.sim
-            .follow(path, self.state.matched.map(|m| m.shape_index));
-        self.driven_generation = self.state.generation;
-        self.on_route_path = true;
+        self.car
+            .follow(&mut Graph::new(src), self.driver.route(), &self.state);
         // A new path: the car moves again, whatever the old one's end was.
         self.finished_at_ms = None;
         self.settle_left_s = 0.0;
@@ -397,33 +333,26 @@ impl Drive {
                 true
             }
             DriveKey::Gps => {
-                self.sim.set_quality(match self.sim.quality() {
+                let next = match self.car.quality() {
                     GpsQuality::Clean => GpsQuality::Normal,
                     GpsQuality::Normal => GpsQuality::Poor,
                     GpsQuality::Poor => GpsQuality::Tunnel,
                     GpsQuality::Tunnel => GpsQuality::Clean,
-                });
+                };
+                self.car.sim().set_quality(next);
                 true
             }
             DriveKey::MissTurn | DriveKey::TurnOff => {
-                if !self.on_route_path || !self.moving() {
+                if !self.moving() {
                     return false;
                 }
-                let mut g = Graph::new(src);
-                let route = self.driver.route();
-                let here = self.sim.point_index();
-                let target = if key == DriveKey::MissTurn {
-                    let next = self.state.maneuver.unwrap_or(0);
-                    miss_target(&mut g, route, next, here)
+                let kind = if key == DriveKey::MissTurn {
+                    SimTurn::MissNext
                 } else {
-                    side_exit(&mut g, route, here)
+                    SimTurn::SideExit
                 };
-                let Some((at, exit)) = target else {
-                    return false;
-                };
-                self.sim
-                    .plan_turn(at, SimPath::off_road(&mut g, exit, OFF_ROAD_M));
-                self.on_route_path = false;
+                self.car
+                    .turn(&mut Graph::new(src), self.driver.route(), &self.state, kind);
                 false
             }
             DriveKey::Tolls => {
@@ -449,13 +378,13 @@ impl Drive {
             self.driver.route(),
             self.driver.last_reroute(),
             TIME_SPEEDS[self.speed],
-            self.sim.quality(),
+            self.car.quality(),
         )
     }
 
     /// The simulator's clock: what [`Self::pose`] takes.
     pub fn now_ms(&self) -> u64 {
-        self.sim.now_ms()
+        self.car.now_ms()
     }
 
     /// Where the puck is drawn at `now_ms` on the simulator's clock (the
@@ -730,52 +659,6 @@ mod tests {
         assert_eq!(format_distance(-3.0), "0 m");
     }
 
-    #[test]
-    fn miss_target_is_a_wrong_exit_at_the_junction() {
-        use brumie_core::geo::LonLat;
-        use brumie_core::routing::testgraph::{TestGraph, offset};
-        use brumie_core::routing::{
-            RouteOptions, RouteRequest, RoutingSection, SearchScratch, route as find_route,
-        };
-        let o = LonLat {
-            lon: 2.1,
-            lat: 48.1,
-        };
-        let at = |e, n| offset(o, e, n);
-        // West to a junction J, then a left turn north; straight on east is
-        // the wrong exit.
-        let mut t = TestGraph::new();
-        let w = t.node_at(at(-500.0, 0.0));
-        let j = t.node_at(at(0.0, 0.0));
-        let e = t.node_at(at(600.0, 0.0));
-        let n = t.node_at(at(0.0, 500.0));
-        t.way(w, j);
-        t.way(j, e);
-        t.way(j, n);
-        let bytes = t.build();
-        let sec = RoutingSection::open(&bytes).unwrap();
-        let req = RouteRequest {
-            origin: at(-400.0, 3.0),
-            destination: at(0.0, 400.0),
-            route_type: RouteType::Fastest,
-            options: RouteOptions::ALLOW_ALL,
-        };
-        let r = find_route(&sec, &req, &mut SearchScratch::new()).expect("a route");
-        let left = r
-            .maneuvers
-            .iter()
-            .position(|m| m.kind == ManeuverKind::Left)
-            .expect("a left turn");
-        let mut g = Graph::new(&sec);
-        let (idx, exit) = miss_target(&mut g, &r, 0, 0).expect("a target");
-        assert_eq!(idx, r.maneuvers[left].shape_index, "at the junction");
-        assert!(!r.edges.contains(&exit), "not a route edge");
-        assert_eq!(wrong_exits(&mut g, &r, left as u32).first(), Some(&exit));
-        // Once the car is at the junction there is nothing left to miss.
-        assert!(miss_target(&mut g, &r, 0, idx).is_none());
-        assert!(miss_target(&mut g, &r, left as u32 + 1, 0).is_none());
-    }
-
     /// A toll toggle mid-drive that switches at once to an alternative on
     /// the same road: the car carries on from where it is, not from near
     /// the alternative's start.
@@ -825,7 +708,7 @@ mod tests {
         };
         let mut now = Instant::now();
         let mut d = Drive::start(&src, route, trip, &workers, 1, now);
-        d.sim.set_quality(GpsQuality::Clean);
+        d.car.sim().set_quality(GpsQuality::Clean);
         // The only job so far is the toll alternative: wait for it.
         rx.recv_timeout(Duration::from_secs(10))
             .expect("the toll alternative within 10 s");
@@ -856,7 +739,7 @@ mod tests {
         assert!(d.needs_follow());
         d.follow(&src);
         // The next fix, one simulated second on.
-        let next = d.sim.advance(1.0).expect("a fix");
+        let next = d.car.sim().advance(1.0).expect("a fix");
         let moved = dist(before, next.pos);
         assert!(moved < 20.0, "the car moved {moved:.0} m in 1 s");
     }
@@ -914,7 +797,7 @@ mod tests {
             }
             if !missed && d.state.maneuver.is_some_and(|m| m >= MISS_AT) {
                 d.key(DriveKey::MissTurn, &src, &workers);
-                assert!(!d.on_route_path, "the route has a turn to miss");
+                assert!(!d.car.on_route_path(), "the route has a turn to miss");
                 missed = true;
             }
             if !d.moving() {
@@ -968,8 +851,8 @@ mod tests {
     /// turn) stops moving, so the viewer's loop can idle.
     #[test]
     fn finished_sim_without_arrival_is_not_moving() {
-        use crate::sim::shift;
         use brumie_core::routing::{RouteOptions, SearchScratch, route_choices};
+        use brumie_host::sim::{SimDrive, SimPath, shift};
         use brumie_host::{load_pack, read_public_key};
         use std::path::Path;
         use std::sync::Arc;
@@ -1002,7 +885,7 @@ mod tests {
         // A 60 m path far from the route that ends at once.
         let a = shift(JAUDE, 0.0, 3000.0);
         let path = SimPath::from_points(vec![a, shift(a, 60.0, 0.0)], vec![10.0]);
-        d.sim = SimDrive::new(path, 1);
+        *d.car.sim() = SimDrive::new(path, 1);
         let mut ticks = 0;
         while d.moving() {
             ticks += 1;
@@ -1011,7 +894,7 @@ mod tests {
             d.tick(now, &workers);
         }
         assert_ne!(d.state.status, NavStatus::Arrived);
-        assert!(d.sim.finished());
+        assert!(d.car.sim().finished());
         // The clock runs on briefly, then the viewer may idle.
         for _ in 0..30 {
             now += Duration::from_millis(100);
@@ -1066,7 +949,7 @@ mod tests {
         let run = |presses: usize| {
             let mut now = Instant::now();
             let mut d = Drive::start(&src, cards[0].route.clone(), trip, &workers, 1, now);
-            d.sim.set_quality(GpsQuality::Clean);
+            d.car.sim().set_quality(GpsQuality::Clean);
             for _ in 0..presses {
                 d.key(DriveKey::Faster, &src, &workers);
             }

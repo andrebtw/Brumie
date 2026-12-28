@@ -10,7 +10,6 @@ mod measure;
 mod overlay;
 mod routing_ui;
 mod search_ui;
-mod sim;
 
 use clap::Parser;
 use std::path::PathBuf;
