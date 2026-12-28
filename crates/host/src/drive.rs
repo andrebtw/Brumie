@@ -122,7 +122,10 @@ impl DriveView {
         let along = self.state.matched.map(|m| m.along_m);
         let hold = fix.speed_mps <= STANDSTILL_MPS
             && self.fed.is_some_and(|f| {
-                f.status == self.state.status
+                // The last fed fix must itself be a standstill: its anchor
+                // speed is 0, so the glide does not extrapolate.
+                f.speed_mps <= STANDSTILL_MPS
+                    && f.status == self.state.status
                     && match (f.along, along) {
                         (Some(a), Some(b)) => (a - b).abs() <= STANDSTILL_HOLD_M,
                         (None, None) => {
@@ -812,6 +815,30 @@ mod tests {
         let (a, b) = (first.unwrap(), last.unwrap());
         let moved = ((a.lon - b.lon) * k).hypot(a.lat - b.lat) * 111_195.0;
         assert!(moved < 0.5, "the puck moved {moved:.2} m while standing");
+        view.stop(&f.workers);
+    }
+
+    /// The first standstill fix after a moving one is fed to the glide, so
+    /// the puck stops at the stop instead of at the extrapolated position.
+    #[test]
+    fn a_stop_after_a_moving_fix_leaves_the_puck_at_the_stop() {
+        let f = fixture();
+        let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
+        let stop = f.route.shape[10];
+        view.on_fix(&fix_at(stop, 1000), &f.workers);
+        view.pose(1000);
+        // The car braked and stood still where the last fix said; the glide
+        // would otherwise carry the puck 15 m on.
+        let still = Fix {
+            speed_mps: 0.0,
+            ..fix_at(stop, 1100)
+        };
+        view.on_fix(&still, &f.workers);
+        let done = frames_until_settled(&mut view, 1100, 60_000).expect("settles");
+        let pose = view.pose(done + 10_000).expect("pose");
+        let k = stop.lat.to_radians().cos();
+        let off = ((pose.pos.lon - stop.lon) * k).hypot(pose.pos.lat - stop.lat) * 111_195.0;
+        assert!(off < 1.0, "the puck rests {off:.1} m from the stop");
         view.stop(&f.workers);
     }
 
