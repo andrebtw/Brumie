@@ -71,10 +71,13 @@ impl NavDriver {
     }
 
     /// Hands a navigation result to the session and returns `None`, kept or
-    /// not; a `Choices` result is not the driver's and is handed back.
+    /// not; a `Choices`, `Route` or `Superseded` result is not the driver's and
+    /// is handed back.
     pub fn accept(&mut self, result: JobResult, workers: &RoutingWorkers) -> Option<JobResult> {
         match result {
-            JobResult::Choices { .. } => return Some(result),
+            JobResult::Choices { .. } | JobResult::Route { .. } | JobResult::Superseded { .. } => {
+                return Some(result);
+            }
             JobResult::Reroute {
                 generation,
                 seq,

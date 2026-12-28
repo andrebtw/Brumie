@@ -2,8 +2,9 @@
 //! Two routing threads: urgent and background.
 //!
 //! * **Urgent** (`brumie-route-urgent`): on-demand reroutes, then route
-//!   choices. A queued reroute goes ahead of queued choices; a newer job of
-//!   either kind replaces a queued one of the same kind.
+//!   choices or a single route. A queued reroute goes ahead of the others;
+//!   a newer reroute replaces a queued one, and a newer `Choices` or `Route`
+//!   replaces a queued one of either (answered `Superseded`).
 //! * **Background** (`brumie-route-bg`): a queue with the toll alternative
 //!   at the front (a newer one replaces a queued one) and junction jobs
 //!   (wrong exits) at the back (a newer one of the same generation replaces
@@ -23,12 +24,15 @@
 //! per result. A job that panics is reported as `Err(RouteError::NoRoute)`,
 //! so the thread keeps running and every started job of the current
 //! generation is answered (a junction job: once per wrong exit it routed).
+//! `notify` is never called with the state lock held (it may call
+//! `try_recv`), and dropping the last `Arc<RoutingWorkers>` inside it, on a
+//! routing thread, does not join that thread.
 //! Nothing here logs: positions never leave the job and its result.
 use brumie_core::geo::LonLat;
 use brumie_core::nav::{Trip, wrong_exits};
 use brumie_core::routing::{
-    Graph, GraphId, MAX_LABELS, Route, RouteCard, RouteError, RouteOptions, RoutingSection,
-    SearchScratch, reroute, route_choices, route_from_edge,
+    Graph, GraphId, MAX_LABELS, Route, RouteCard, RouteError, RouteOptions, RouteRequest,
+    RouteType, RoutingSection, SearchScratch, reroute, route, route_choices, route_from_edge,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -53,11 +57,11 @@ pub struct WorkerOptions {
     /// Labels each scratch keeps after a job (memory above it is released).
     pub keep_labels: usize,
     /// Test only: the urgent thread waits on it before taking each job.
-    #[cfg(test)]
-    pub(crate) urgent_gate: Option<Arc<Gate>>,
+    #[cfg(any(test, feature = "test-gate"))]
+    pub urgent_gate: Option<Arc<Gate>>,
     /// Test only: the background thread waits on it before taking each job.
-    #[cfg(test)]
-    pub(crate) bg_gate: Option<Arc<Gate>>,
+    #[cfg(any(test, feature = "test-gate"))]
+    pub bg_gate: Option<Arc<Gate>>,
 }
 
 impl Default for WorkerOptions {
@@ -66,32 +70,36 @@ impl Default for WorkerOptions {
             urgent_max_labels: MAX_LABELS,
             background_max_labels: BACKGROUND_MAX_LABELS,
             keep_labels: SCRATCH_KEEP_LABELS,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-gate"))]
             urgent_gate: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-gate"))]
             bg_gate: None,
         }
     }
 }
 
-/// Test only: holds a thread before its next job until opened.
-#[cfg(test)]
+/// Test only (feature `test-gate`, so other crates' tests can use it):
+/// holds a thread before its next job until opened.
+#[cfg(any(test, feature = "test-gate"))]
 #[derive(Debug, Default)]
-pub(crate) struct Gate {
+pub struct Gate {
     closed: Mutex<bool>,
     cv: Condvar,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-gate"))]
 impl Gate {
-    pub(crate) fn closed() -> Arc<Self> {
+    /// A gate that holds its thread.
+    #[must_use]
+    pub fn closed() -> Arc<Self> {
         Arc::new(Self {
             closed: Mutex::new(true),
             cv: Condvar::new(),
         })
     }
 
-    pub(crate) fn open(&self) {
+    /// Lets the thread (and every later job) through.
+    pub fn open(&self) {
         *lock(&self.closed) = false;
         self.cv.notify_all();
     }
@@ -116,6 +124,16 @@ pub enum Job {
         id: u64,
         from: LonLat,
         to: LonLat,
+        options: RouteOptions,
+    },
+    /// One route of `route_type` from `from` to `to` (urgent). Shares the
+    /// slot of `Choices`: a newer `Route` or `Choices` replaces a queued
+    /// one, which is answered with [`JobResult::Superseded`].
+    Route {
+        id: u64,
+        from: LonLat,
+        to: LonLat,
+        route_type: RouteType,
         options: RouteOptions,
     },
     /// Route again to the trip's destination (urgent, ahead of `Choices`).
@@ -147,10 +165,10 @@ pub enum Job {
 }
 
 impl Job {
-    /// The generation of a navigation job; `None` for `Choices`.
+    /// The generation of a navigation job; `None` for `Choices` and `Route`.
     fn generation(&self) -> Option<u32> {
         match self {
-            Job::Choices { .. } => None,
+            Job::Choices { .. } | Job::Route { .. } => None,
             Job::Reroute { generation, .. }
             | Job::TollAlternative { generation, .. }
             | Job::Junction { generation, .. } => Some(*generation),
@@ -167,6 +185,19 @@ impl fmt::Debug for Job {
                 .field("id", id)
                 .field("from", &hidden)
                 .field("to", &hidden)
+                .field("options", options)
+                .finish(),
+            Job::Route {
+                id,
+                route_type,
+                options,
+                ..
+            } => f
+                .debug_struct("Route")
+                .field("id", id)
+                .field("from", &hidden)
+                .field("to", &hidden)
+                .field("route_type", route_type)
                 .field("options", options)
                 .finish(),
             Job::Reroute {
@@ -222,6 +253,15 @@ pub enum JobResult {
         result: Result<Vec<RouteCard>, RouteError>,
         search_ms: u32,
     },
+    /// The answer to a [`Job::Route`].
+    Route {
+        id: u64,
+        result: Result<Route, RouteError>,
+        search_ms: u32,
+    },
+    /// A queued `Route` or `Choices` job `id` was replaced before it
+    /// started: it will not be answered otherwise.
+    Superseded { id: u64 },
     Reroute {
         generation: u32,
         seq: u32,
@@ -272,6 +312,17 @@ impl fmt::Debug for JobResult {
                     .field("search_ms", search_ms)
                     .finish()
             }
+            JobResult::Route {
+                id,
+                result,
+                search_ms,
+            } => f
+                .debug_struct("Route")
+                .field("id", id)
+                .field("result", &HiddenRoute(result))
+                .field("search_ms", search_ms)
+                .finish(),
+            JobResult::Superseded { id } => f.debug_struct("Superseded").field("id", id).finish(),
             JobResult::Reroute {
                 generation,
                 seq,
@@ -319,6 +370,7 @@ struct State {
     generation: u32,
     /// Urgent: the queued reroute, then the queued choices.
     reroute: Option<Job>,
+    /// The queued `Choices` or `Route` job (one slot).
     choices: Option<Job>,
     background: VecDeque<Job>,
     results: VecDeque<JobResult>,
@@ -373,6 +425,14 @@ struct Shared {
     bg_started: AtomicUsize,
 }
 
+impl Shared {
+    /// Calls the host's callback; it must not stop the caller. Never call
+    /// it with `state` locked: it may call `try_recv`.
+    fn notify_one(&self) {
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)()));
+    }
+}
+
 /// Locks `m`, carrying on after a panic elsewhere (the state stays valid:
 /// no job runs while the lock is held).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -383,7 +443,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct RoutingWorkers {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-gate"))]
     gates: Vec<Arc<Gate>>,
 }
 
@@ -424,7 +484,7 @@ impl RoutingWorkers {
         let mut workers = Self {
             shared: Arc::clone(&shared),
             threads: Vec::with_capacity(2),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-gate"))]
             gates: [options.urgent_gate.clone(), options.bg_gate.clone()]
                 .into_iter()
                 .flatten()
@@ -441,7 +501,7 @@ impl RoutingWorkers {
                     options.background_max_labels
                 },
                 keep_labels: options.keep_labels,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-gate"))]
                 gate: if urgent {
                     options.urgent_gate.clone()
                 } else {
@@ -467,9 +527,15 @@ impl RoutingWorkers {
     /// Queues `job` on its thread (see the module docs) and wakes it.
     pub fn submit(&self, job: Job) {
         let mut s = lock(&self.shared.state);
+        let mut superseded = false;
         let urgent = match job {
-            Job::Choices { .. } => {
-                s.choices = Some(job);
+            Job::Choices { .. } | Job::Route { .. } => {
+                if let Some(Job::Choices { id, .. } | Job::Route { id, .. }) =
+                    s.choices.replace(job)
+                {
+                    s.results.push_back(JobResult::Superseded { id });
+                    superseded = true;
+                }
                 true
             }
             Job::Reroute { .. } => {
@@ -495,6 +561,10 @@ impl RoutingWorkers {
             self.shared.urgent_cv.notify_one();
         } else {
             self.shared.bg_cv.notify_one();
+        }
+        // Never with the lock held: `notify` may take results.
+        if superseded {
+            self.shared.notify_one();
         }
     }
 
@@ -542,16 +612,22 @@ impl RoutingWorkers {
 
 impl Drop for RoutingWorkers {
     /// Stops both threads: a running search finishes, queued jobs are
-    /// dropped. Returns once both have exited.
+    /// dropped. Returns once both have exited, except the current thread
+    /// (the last `Arc` dropped inside `notify`): it only gets the shutdown
+    /// flag and ends when it returns to its loop.
     fn drop(&mut self) {
         lock(&self.shared.state).shutdown = true;
         self.shared.urgent_cv.notify_all();
         self.shared.bg_cv.notify_all();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-gate"))]
         for g in &self.gates {
             g.open();
         }
+        let me = thread::current().id();
         for t in self.threads.drain(..) {
+            if t.thread().id() == me {
+                continue;
+            }
             // A thread only ends by returning: jobs' panics are caught.
             let _ = t.join();
         }
@@ -565,7 +641,7 @@ struct Worker {
     urgent: bool,
     max_labels: usize,
     keep_labels: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-gate"))]
     gate: Option<Arc<Gate>>,
 }
 
@@ -588,7 +664,7 @@ impl Worker {
                     return;
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-gate"))]
             if let Some(g) = &self.gate {
                 g.pass();
             }
@@ -630,8 +706,8 @@ impl Worker {
                 sent
             };
             for _ in 0..sent {
-                // The host's callback must not stop the thread.
-                let _ = catch_unwind(AssertUnwindSafe(|| (self.shared.notify)()));
+                // The lock is released: `notify` may call `try_recv`.
+                self.shared.notify_one();
             }
         }
     }
@@ -664,6 +740,29 @@ impl Worker {
                     result = route_choices(sec, from, to, options, sc);
                 });
                 vec![JobResult::Choices {
+                    id,
+                    result,
+                    search_ms: ms(),
+                }]
+            }
+            Job::Route {
+                id,
+                from,
+                to,
+                route_type,
+                options,
+            } => {
+                let mut result = Err(RouteError::NoRoute);
+                let _ = guarded(&mut |sec, sc| {
+                    let req = RouteRequest {
+                        origin: from,
+                        destination: to,
+                        route_type,
+                        options,
+                    };
+                    result = route(sec, &req, sc);
+                });
+                vec![JobResult::Route {
                     id,
                     result,
                     search_ms: ms(),
@@ -765,10 +864,10 @@ fn reroute_trip(
     )
 }
 
-/// The generation of a navigation result; `None` for `Choices`.
+/// The generation of a navigation result; `None` for the others.
 fn result_generation(r: &JobResult) -> Option<u32> {
     match r {
-        JobResult::Choices { .. } => None,
+        JobResult::Choices { .. } | JobResult::Route { .. } | JobResult::Superseded { .. } => None,
         JobResult::Reroute { generation, .. }
         | JobResult::TollAlternative { generation, .. }
         | JobResult::Ready { generation, .. } => Some(*generation),
@@ -786,7 +885,8 @@ pub(crate) mod tests {
         SearchScratch, route,
     };
     use std::path::Path;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     pub(crate) const JAUDE: LonLat = LonLat {
@@ -896,6 +996,16 @@ pub(crate) mod tests {
         }
     }
 
+    fn route_job(id: u64) -> Job {
+        Job::Route {
+            id,
+            from: JAUDE,
+            to: STATION,
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        }
+    }
+
     fn reroute_job(generation: u32, seq: u32) -> Job {
         Job::Reroute {
             generation,
@@ -932,6 +1042,8 @@ pub(crate) mod tests {
             JobResult::Reroute { .. } => "Reroute",
             JobResult::TollAlternative { .. } => "TollAlternative",
             JobResult::Ready { .. } => "Ready",
+            JobResult::Route { .. } => "Route",
+            JobResult::Superseded { .. } => "Superseded",
         }
     }
 
@@ -959,6 +1071,8 @@ pub(crate) mod tests {
         w.submit(choices(1));
         w.submit(choices(2));
         gate.open();
+        // The replaced one is answered at once, so a waiter never hangs.
+        assert!(matches!(next(&w, &n), JobResult::Superseded { id: 1 }));
         let mut ids = Vec::new();
         for _ in 0..2 {
             if ids.len() == 1 {
@@ -1167,5 +1281,140 @@ pub(crate) mod tests {
         let t = Instant::now();
         drop(w);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn route_job_gives_one_route() {
+        let (w, n) = spawn_counted(WorkerOptions::default());
+        w.submit(route_job(5));
+        match next(&w, &n) {
+            JobResult::Route { id, result, .. } => {
+                assert_eq!(id, 5);
+                let r = result.expect("a route");
+                assert_eq!(r.route_type, RouteType::Fastest);
+                assert!(r.shape.len() > 1);
+            }
+            other => panic!("expected Route, got {}", kind(&other)),
+        }
+        assert!(w.try_recv().is_none());
+    }
+
+    #[test]
+    fn newer_plan_supersedes_queued_plan() {
+        let gate = Gate::closed();
+        let (w, n) = spawn_counted(WorkerOptions {
+            urgent_gate: Some(Arc::clone(&gate)),
+            ..WorkerOptions::default()
+        });
+        w.submit(route_job(1));
+        w.submit(route_job(2));
+        // A Choices job shares the slot: it replaces the queued Route too.
+        w.submit(choices(3));
+        w.submit(route_job(4));
+        gate.open();
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(match next(&w, &n) {
+                JobResult::Superseded { id } => ("Superseded", id),
+                JobResult::Route { id, result, .. } => {
+                    assert!(result.is_ok());
+                    ("Route", id)
+                }
+                other => panic!("unexpected {}", kind(&other)),
+            });
+        }
+        assert_eq!(
+            got,
+            [
+                ("Superseded", 1),
+                ("Superseded", 2),
+                ("Superseded", 3),
+                ("Route", 4)
+            ]
+        );
+        assert!(w.try_recv().is_none());
+    }
+
+    /// Runs `scenario` on a thread; a deadlock fails the test after 10 s
+    /// instead of hanging it.
+    fn within_10s(scenario: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            scenario();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(WAIT)
+            .expect("the scenario finished in 10 s");
+    }
+
+    #[test]
+    fn notify_may_take_results() {
+        within_10s(|| {
+            let cell: Arc<OnceLock<Weak<RoutingWorkers>>> = Arc::new(OnceLock::new());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx = Mutex::new(tx);
+            let c2 = Arc::clone(&cell);
+            // Like the phone's navigator: take every result from `notify`.
+            let notify = Arc::new(move || {
+                if let Some(w) = c2.get().and_then(Weak::upgrade) {
+                    while let Some(r) = w.try_recv() {
+                        let _ = lock(&tx).send(r);
+                    }
+                }
+            });
+            let w = Arc::new(RoutingWorkers::spawn(fixture(), notify));
+            cell.set(Arc::downgrade(&w)).unwrap();
+            w.submit(route_job(1));
+            match rx.recv_timeout(WAIT).expect("a result in 10 s") {
+                JobResult::Route { id: 1, result, .. } => assert!(result.is_ok()),
+                other => panic!("expected Route, got {}", kind(&other)),
+            }
+        });
+    }
+
+    #[test]
+    fn drop_from_notify_does_not_join_itself() {
+        within_10s(|| {
+            let slot: Arc<Mutex<Option<Arc<RoutingWorkers>>>> = Arc::new(Mutex::new(None));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx = Mutex::new(tx);
+            let s2 = Arc::clone(&slot);
+            // The last strong reference is dropped on the routing thread.
+            let notify = Arc::new(move || {
+                let taken = lock(&s2).take();
+                if taken.is_some() {
+                    drop(taken);
+                    let _ = lock(&tx).send(());
+                }
+            });
+            let w = RoutingWorkers::spawn(fixture(), notify);
+            w.submit(route_job(1));
+            *lock(&slot) = Some(Arc::new(w));
+            // A panic while dropping would skip the send above.
+            rx.recv_timeout(WAIT).expect("dropped inside notify");
+        });
+    }
+
+    #[test]
+    fn route_debug_hides_positions() {
+        let r = jaude_route(&fixture());
+        let job = format!("{:?}", route_job(9));
+        let res = format!(
+            "{:?}",
+            JobResult::Route {
+                id: 9,
+                result: Ok(r.clone()),
+                search_ms: 3,
+            }
+        );
+        let sup = format!("{:?}", JobResult::Superseded { id: 9 });
+        assert!(sup.contains("Superseded"));
+        for text in [job, res] {
+            assert!(text.contains("hidden"), "nothing hidden");
+            for p in [JAUDE, STATION, r.shape[0], r.shape[r.shape.len() / 2]] {
+                assert!(!text.contains(&format!("{}", p.lon)), "a position leaked");
+                assert!(!text.contains(&format!("{}", p.lat)), "a position leaked");
+            }
+        }
     }
 }

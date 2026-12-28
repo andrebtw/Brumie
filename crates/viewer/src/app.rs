@@ -572,6 +572,8 @@ impl App {
                     eprintln!("route choices: {search_ms} ms");
                     changed |= self.route_ui.on_choices(id, result);
                 }
+                // Plans and replaced requests are the phone's: not used here.
+                JobResult::Route { .. } | JobResult::Superseded { .. } => {}
                 nav => {
                     if let Some(d) = self.drive.as_mut() {
                         d.accept(nav, &self.workers);

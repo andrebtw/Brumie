@@ -10,6 +10,8 @@ publish = false
 [features]
 # The simulated drive (desktop viewer, phone debug builds); never in release.
 sim = []
+# Test only: `Gate` and the `WorkerOptions` gates, for other crates' tests.
+test-gate = []
 
 [dependencies]
 brumie-core = { path = "../core" }
