@@ -3,7 +3,8 @@
 //! reference point.
 //!
 //! Nothing here logs: a query, a hit and the reference point are private
-//! (project rule 1), and [`SearchHit`]'s `Debug` hides its position.
+//! (project rule 1), and [`SearchHit`]'s `Debug` hides its position and
+//! its text (an address is a position too).
 
 use brumie_core::geo::LonLat;
 use brumie_core::search::{SearchIndex, SearchScratch, format_house, search};
@@ -31,8 +32,8 @@ pub struct SearchHit {
 impl fmt::Debug for SearchHit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SearchHit")
-            .field("name", &self.name)
-            .field("context", &self.context)
+            .field("name", &format_args!("<hidden>"))
+            .field("context", &format_args!("<hidden>"))
             .field("place", &format_args!("<hidden>"))
             .field("distance_m", &self.distance_m)
             .finish()

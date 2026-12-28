@@ -21,8 +21,11 @@
 //! `notify` holds a `Weak` to the navigator. It takes the navigator lock and
 //! drains every result: plan answers wake the waiting `plan_fastest` (one
 //! condvar, answers keyed by job id), navigation results go to the trip.
-//! [`Navigator::close`] drops the workers outside the lock, as a routing
-//! thread may be waiting for it inside `notify`.
+//! [`Navigator::close`] (and the navigator's drop) never waits for the
+//! routing threads: it hands the workers to a short-lived thread,
+//! `brumie-nav-close`, whose drop joins them. A running search may take a
+//! while, and `close` runs on Kotlin's main thread (or on a routing thread,
+//! which must not join itself).
 //!
 //! Nothing here logs or stores a position (project rule 1): the `Debug` of
 //! every type holding one prints `<hidden>`, and errors carry no strings.
@@ -47,6 +50,9 @@ use crate::search::{self, SearchHit};
 
 /// Accuracy given to a fix that has none (m).
 const DEFAULT_ACCURACY_M: f32 = 50.0;
+/// A fix older than this (s, trip clock) is no position: planning from it
+/// would start where the car no longer is. A running trip is unaffected.
+pub(crate) const STALE_FIX_S: f64 = 30.0;
 
 /// A point on the map.
 #[derive(Clone, Copy, PartialEq, uniffi::Record)]
@@ -416,6 +422,16 @@ pub struct Navigator {
     /// Test only: added to the clock.
     #[cfg(test)]
     skew_ms: std::sync::atomic::AtomicU64,
+    /// Test only: while true, `notify` waits at its start (a routing
+    /// thread kept busy, like a long search).
+    #[cfg(test)]
+    notify_hold: (Mutex<bool>, Condvar),
+    /// Test only: `notify` calls that reached the hold.
+    #[cfg(test)]
+    notify_held: std::sync::atomic::AtomicUsize,
+    /// Test only: the thread that stops the workers after `close`.
+    #[cfg(test)]
+    closer: Mutex<Option<std::thread::JoinHandle<()>>>,
     state: Mutex<State>,
     /// Wakes `plan_fastest` when an answer came or on `close`.
     plan_cv: Condvar,
@@ -446,6 +462,12 @@ impl Navigator {
                 clock: Instant::now(),
                 #[cfg(test)]
                 skew_ms: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                notify_hold: (Mutex::new(false), Condvar::new()),
+                #[cfg(test)]
+                notify_held: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                closer: Mutex::new(None),
                 state: Mutex::new(State {
                     closed: false,
                     workers,
@@ -475,10 +497,64 @@ impl Navigator {
             .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test only: makes `notify` wait at its start (`true`) or go on.
+    #[cfg(test)]
+    pub(crate) fn hold_notify(&self, hold: bool) {
+        *lock(&self.notify_hold.0) = hold;
+        self.notify_hold.1.notify_all();
+    }
+
+    /// Test only: `notify` calls that waited at the hold.
+    #[cfg(test)]
+    pub(crate) fn notify_held(&self) -> usize {
+        self.notify_held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test only: waits until the workers stopped by `close` are gone.
+    #[cfg(test)]
+    pub(crate) fn join_closer(&self) {
+        if let Some(t) = lock(&self.closer).take() {
+            t.join().expect("the closer thread ends");
+        }
+    }
+
+    /// Test only: the latest fix as stored.
+    #[cfg(test)]
+    pub(crate) fn stored_fix(&self) -> Option<Fix> {
+        lock(&self.state).last_fix
+    }
+
     /// Test only: plans waiting for an answer.
     #[cfg(test)]
     pub(crate) fn waiting_plans(&self) -> usize {
         lock(&self.state).plans.len()
+    }
+
+    /// The latest fix, unless older than [`STALE_FIX_S`].
+    fn fresh_fix(&self, s: &State) -> Option<Fix> {
+        let now = self.now_ms();
+        s.last_fix
+            .filter(|f| (now.saturating_sub(f.time_ms) as f64) <= STALE_FIX_S * 1000.0)
+    }
+
+    /// Stops `workers` on a short-lived thread of its own: their drop
+    /// joins the routing threads, which may be busy with a search (or, on
+    /// a routing thread, be the caller). No caller ever waits for that.
+    fn stop_workers(&self, workers: Option<Arc<RoutingWorkers>>) {
+        let Some(workers) = workers else {
+            return;
+        };
+        // If the thread cannot start, the closure (and the workers) is
+        // dropped here instead: blocking, but correct.
+        let spawned = std::thread::Builder::new()
+            .name("brumie-nav-close".into())
+            .spawn(move || drop(workers));
+        #[cfg(test)]
+        if let Ok(t) = spawned {
+            *lock(&self.closer) = Some(t);
+        }
+        #[cfg(not(test))]
+        drop(spawned);
     }
 
     /// Ms on the trip clock. Read under the navigator lock, so fixes and
@@ -497,6 +573,20 @@ impl Navigator {
     /// The workers' `notify` (on a routing thread, without the workers'
     /// lock): takes every result.
     fn drain(&self) {
+        #[cfg(test)]
+        {
+            let held = lock(&self.notify_hold.0);
+            if *held {
+                self.notify_held
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            drop(
+                self.notify_hold
+                    .1
+                    .wait_while(held, |h| *h)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
         let mut s = self.lock();
         let Some(workers) = s.workers.clone() else {
             return;
@@ -523,7 +613,8 @@ impl Navigator {
             self.plan_cv.notify_all();
         }
         // Dropped after the lock: if `close` ran meanwhile this may be the
-        // last handle, and the workers' drop joins the other thread.
+        // last handle; its drop (on this routing thread) joins only the
+        // other routing thread.
         drop(workers);
     }
 
@@ -585,8 +676,10 @@ impl Navigator {
         }
     }
 
+    /// True when the latest fix is at most [`STALE_FIX_S`] old.
     pub fn has_position(&self) -> bool {
-        self.lock().last_fix.is_some()
+        let s = self.lock();
+        self.fresh_fix(&s).is_some()
     }
 
     /// Places matching `query`, ranked near `near`; at most `max` (clamped
@@ -621,7 +714,7 @@ impl Navigator {
             let workers = s.workers.clone().ok_or(NavError::NoRouting)?;
             let from = match from {
                 Some(p) => LonLat::from(p),
-                None => s.last_fix.ok_or(NavError::NoPosition)?.pos,
+                None => self.fresh_fix(&s).ok_or(NavError::NoPosition)?.pos,
             };
             let id = s.next_plan;
             s.next_plan += 1;
@@ -798,9 +891,24 @@ impl Navigator {
             workers
         };
         self.plan_cv.notify_all();
-        // Outside the lock: a routing thread may wait for it in `notify`,
-        // and dropping the workers joins the threads.
-        drop(workers);
+        // Outside the lock: a routing thread may wait for it in `notify`.
+        self.stop_workers(workers);
+    }
+}
+
+/// The last handle gone without `close` (Kotlin's `close()` / `destroy()`,
+/// or the last `Arc` dropped in `notify`): the workers stop the same way,
+/// without the dropping thread waiting for them.
+impl Drop for Navigator {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let workers = state.workers.take();
+        if let (Some(t), Some(w)) = (state.trip.take(), workers.as_ref()) {
+            t.view.stop(w);
+        }
+        // Never joins the closer here: this may run on a routing thread,
+        // which the closer joins.
+        self.stop_workers(workers);
     }
 }
 
@@ -1037,8 +1145,65 @@ mod tests {
         let s = n.snapshot().expect("a trip");
         assert_ne!(s.status, TripStatus::WaitingForFix);
         assert_eq!(s.speed_kmh, None);
+        let stored = n.stored_fix().expect("kept");
+        assert!(stored.speed_mps.is_nan() && stored.bearing_deg.is_nan());
+        assert_eq!(stored.accuracy_m, 50.0);
         assert!(n.has_position());
         n.close();
+    }
+
+    #[test]
+    fn stale_fix_is_no_position() {
+        let n = nav();
+        n.on_fix(fix_at(JAUDE, 0.0));
+        n.advance_clock_ms(29_000);
+        assert!(n.has_position(), "29 s old still counts");
+        n.advance_clock_ms(2_000);
+        assert!(!n.has_position(), "31 s old is stale");
+        assert_eq!(
+            n.plan_fastest(None, STATION).err(),
+            Some(NavError::NoPosition)
+        );
+        // A new fix counts again.
+        n.on_fix(fix_at(JAUDE, 0.0));
+        assert!(n.has_position());
+        n.close();
+    }
+
+    /// `close` (Kotlin: on the main thread) never waits for a routing
+    /// thread, even one busy with a job.
+    #[test]
+    fn close_does_not_wait_for_a_busy_routing_thread() {
+        bounded(|| {
+            let n = nav();
+            n.hold_notify(true);
+            let (tx, rx) = mpsc::channel();
+            let planner = n.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(planner.plan_fastest(Some(JAUDE), STATION));
+            });
+            // The urgent thread finished the search and is held in notify.
+            let start = std::time::Instant::now();
+            while n.notify_held() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(30), "never notified");
+                std::thread::yield_now();
+            }
+            let (done_tx, done_rx) = mpsc::channel();
+            let closer = n.clone();
+            std::thread::spawn(move || {
+                closer.close();
+                let _ = done_tx.send(());
+            });
+            let closed = done_rx.recv_timeout(Duration::from_millis(200));
+            // Let the routing thread go whatever happened, so nothing hangs.
+            n.hold_notify(false);
+            assert!(closed.is_ok(), "close waited for the routing thread");
+            let r = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the plan returns");
+            assert!(matches!(r, Err(NavError::Closed)), "{:?}", r.map(|_| ()));
+            n.join_closer();
+        });
     }
 
     #[test]
@@ -1180,7 +1345,7 @@ mod tests {
             distance_m: 12.5,
         };
         let text = format!("{p:?} {fix:?} {hit:?}");
-        for n in ["3.08", "45.77", "3,08", "45,77"] {
+        for n in ["3.08", "45.77", "3,08", "45,77", "Jaude", "Clermont"] {
             assert!(!text.contains(n), "a coordinate is printed: {text}");
         }
         assert!(text.contains("<hidden>"));
