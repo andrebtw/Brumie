@@ -225,6 +225,11 @@ androidComponents {
     }
 }
 
+// `TurnTextTest` reads the string files themselves: a change to one reruns the unit tests.
+tasks.withType<Test>().configureEach {
+    inputs.dir("src/main/res").withPropertyName("res").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 // F-Droid and privacy: no Google Play Services, Firebase or Play libraries, ever.
 tasks.register("checkNoProprietaryDeps") {
     group = "verification"
