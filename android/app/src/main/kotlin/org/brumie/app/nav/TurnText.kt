@@ -28,10 +28,10 @@ private val EXIT_ORDINALS = intArrayOf(
     R.string.exit_7, R.string.exit_8, R.string.exit_9,
 )
 
-/** What to do at [turn]: "Turn right", "Take the 2nd exit"… */
+/** What to do at [turn], still ahead: "Turn right", "Take the 2nd exit", "Destination"… */
 fun turnAction(turn: TurnInfo): TextLine = when (turn.kind) {
     TurnKind.DEPART -> TextLine(R.string.turn_depart)
-    TurnKind.ARRIVE -> TextLine(R.string.turn_arrive)
+    TurnKind.ARRIVE -> TextLine(R.string.turn_destination)
     TurnKind.CONTINUE -> TextLine(R.string.turn_continue)
     TurnKind.SLIGHT_LEFT -> TextLine(R.string.turn_slight_left)
     TurnKind.LEFT -> TextLine(R.string.turn_left)

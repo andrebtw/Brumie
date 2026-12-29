@@ -3,6 +3,7 @@ package org.brumie.app.drive
 
 import org.brumie.app.R
 import org.brumie.app.nav.TextLine
+import org.brumie.app.nav.turnAction
 import org.brumie.ffi.LaneInfo
 import org.brumie.ffi.TripSnapshot
 import org.brumie.ffi.TripStatus
@@ -62,6 +63,14 @@ class DriveModelTest {
 
     @Test fun unknownRoadShowsTheActionInstead() {
         assertEquals(listOf(TextLine(R.string.turn_right)), cardLines(turn(TurnKind.RIGHT)))
+    }
+
+    /** The last leg on a car park or service road: not there yet. */
+    @Test fun unnamedArrivalAheadIsTheDestination() {
+        val card = cardContent(snapshot(TripStatus.ON_ROUTE, turn = arrive)) as CardContent.Turn
+        assertEquals(listOf(TextLine(R.string.turn_destination)), card.lines)
+        // Also what the pin and the "then" chip read aloud.
+        assertEquals(TextLine(R.string.turn_destination), turnAction(arrive))
     }
 
     @Test fun roundaboutAlwaysSaysTheExit() {

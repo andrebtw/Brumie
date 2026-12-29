@@ -16,6 +16,7 @@
     <string name="action_dismiss">Fermer</string>
     <string name="turn_depart">Démarrez</string>
     <string name="turn_arrive">Vous êtes arrivé</string>
+    <string name="turn_destination">Destination</string>
     <string name="turn_continue">Continuez tout droit</string>
     <string name="turn_slight_left">Tournez légèrement à gauche</string>
     <string name="turn_left">Tournez à gauche</string>

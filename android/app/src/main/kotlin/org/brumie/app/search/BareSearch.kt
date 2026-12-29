@@ -128,17 +128,20 @@ internal fun SearchScreen(search: SearchState, session: NavSession, onPick: (Sea
     }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.safeDrawingPadding()) {
-            TextField(
-                value = search.query,
-                onValueChange = { search.query = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp)
-                    .focusRequester(focus)
-                    .testTag("search_field"),
-                placeholder = { Text(stringResource(R.string.search_hint), maxLines = 1) },
-                singleLine = true,
-            )
+            PrivateTextInput {
+                TextField(
+                    value = search.query,
+                    onValueChange = { search.query = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                        .focusRequester(focus)
+                        .testTag("search_field")
+                        .noAutofill(),
+                    placeholder = { Text(stringResource(R.string.search_hint), maxLines = 1) },
+                    singleLine = true,
+                )
+            }
             LazyColumn(Modifier.fillMaxSize()) {
                 items(search.hits) { HitRow(it, onClick = { onPick(it) }) }
             }

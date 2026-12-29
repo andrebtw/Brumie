@@ -52,19 +52,14 @@ class NavSession(
         return withContext(background) {
             val fix = lastFix?.takeIf { hasPosition() }
             val near = if (fix != null) GeoPoint(fix.lon, fix.lat) else center
-            try {
-                call(emptyList()) { navigator.search(query, near, MAX_HITS) }
-            } catch (_: InternalException) {
-                // Rust panicked. Uncaught, its message would reach the system log.
-                emptyList()
-            }
+            call(emptyList()) { navigator.search(query, near, MAX_HITS) }
         }
     }
 
     /**
      * Plans the fastest route from [from] (null: the position) to [to] and starts the trip.
-     * Null once the trip runs, else the string resource of the reason it does not. Cancelled while planning, it
-     * starts nothing.
+     * Null once the trip runs, else the string resource of the reason it does not. Cancelled
+     * while planning, it starts nothing.
      */
     suspend fun go(from: GeoPoint?, to: GeoPoint, simulated: Boolean): Int? {
         var planned: PlannedRoute? = null
@@ -86,7 +81,8 @@ class NavSession(
         }
     }
 
-    fun snapshot(): TripSnapshot? = call(null) { navigator.snapshot() }
+    /** The running trip. One that cannot be read is ended: it must not go on unseen. */
+    fun snapshot(): TripSnapshot? = call(null, onPanic = ::endTrip) { navigator.snapshot() }
 
     fun endTrip() = call(Unit) { navigator.endTrip() }
 
@@ -110,7 +106,11 @@ class NavSession(
         stopGps()
         detachMap()
         lastFix = null
-        navigator.shutdown()
+        try {
+            navigator.shutdown()
+        } catch (_: InternalException) {
+            // As in [call]. Freeing the navigator stops it too.
+        }
         free()
     }
 
@@ -123,13 +123,22 @@ class NavSession(
         }
     }
 
-    /** [block], or [whenClosed] once the navigator is closed. Never suspends in [block]. */
-    private inline fun <T> call(whenClosed: T, block: () -> T): T {
-        if (closed) return whenClosed
+    /**
+     * [block], or [otherwise] once the navigator is closed or when Rust panics ([onPanic] first).
+     * The panic is dropped without a trace: uncaught, its message would reach the system log.
+     */
+    private inline fun <T> call(otherwise: T, onPanic: () -> Unit = {}, block: () -> T): T {
+        if (closed) return otherwise
         return try {
             block()
+        } catch (e: CancellationException) {
+            // An IllegalStateException too, but not ours.
+            throw e
         } catch (_: IllegalStateException) {
-            whenClosed
+            otherwise
+        } catch (_: InternalException) {
+            onPanic()
+            otherwise
         }
     }
 }

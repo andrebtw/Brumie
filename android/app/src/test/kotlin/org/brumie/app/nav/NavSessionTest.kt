@@ -3,6 +3,7 @@ package org.brumie.app.nav
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -22,6 +23,7 @@ import org.brumie.ffi.TripSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -34,12 +36,16 @@ private class FakeNavigator : NavigatorInterface {
     /** The handle was freed: UniFFI's objects throw this on every call. */
     var freed = false
 
+    /** Thrown by every call but [endTrip]. */
+    var failure: Exception? = null
+
     private fun <T> call(block: () -> T): T {
         if (freed) throw IllegalStateException("destroyed")
+        failure?.let { throw it }
         return block()
     }
 
-    override fun endTrip() = call { events += "endTrip"; Unit }
+    override fun endTrip() { events += "endTrip" }
     override fun hasPosition() = call { position }
     override fun hasRouting() = call { true }
     override fun onFix(fix: GpsFix) = call { events += "onFix"; Unit }
@@ -89,6 +95,34 @@ class NavSessionTest {
         assertEquals(emptyList<SearchHit>(), session.search("a", center))
         assertEquals(R.string.nav_err_closed, session.go(null, center, false))
         assertNull(session.snapshot())
+    }
+
+    /** A Rust panic must not reach the thread's handler, which logs its message. */
+    @Test fun panicsNeverEscape() = runBlocking {
+        nav.failure = InternalException("panic")
+        session.onFix(fix)
+        session.toggleTolls()
+        session.simSetTimeSpeed(2u)
+        session.simCycleGps()
+        session.simWrongTurn()
+        assertFalse(session.hasPosition())
+        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(emptyList<String>(), nav.events)
+        close()
+        assertEquals(listOf("stopGps", "detachMap", "free"), nav.events)
+    }
+
+    /** The screen goes back to browsing: no trip may go on unseen. */
+    @Test fun unreadableTripEnds() {
+        nav.failure = InternalException("panic")
+        assertNull(session.snapshot())
+        assertEquals(listOf("endTrip"), nav.events)
+    }
+
+    @Test fun cancellationIsNotSwallowed() {
+        nav.failure = CancellationException("cancelled")
+        assertThrows(CancellationException::class.java) { session.snapshot() }
+        assertThrows(CancellationException::class.java) { session.toggleTolls() }
     }
 
     @Test fun searchesNearTheFixElseTheMapCenter() = runBlocking {

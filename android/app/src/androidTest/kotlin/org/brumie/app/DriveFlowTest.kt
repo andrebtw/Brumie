@@ -26,6 +26,10 @@ class DriveFlowTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation = instrumentation.uiAutomation
 
+    private companion object {
+        val DISTANCE = Regex("""\d+([.,]\d)? k?m""")
+    }
+
     @Before
     fun setUp() {
         val app = instrumentation.targetContext
@@ -51,7 +55,9 @@ class DriveFlowTest {
             type("search_field", "jaude")
             click("search_row")
             click("go")
-            waitFor("the turn card", 10_000) { find("turn_card") }
+            // The card shows a distance only once the simulated car has sent a fix: before, it
+            // says that it waits for one.
+            waitFor("a turn on the card", 10_000) { find("turn_card")?.takeIf(::showsDistance) }
             assertNull("no Search pill while driving", find("search_pill"))
             click("end")
             waitFor("the Search pill", 5_000) { find("search_pill") }
@@ -84,6 +90,11 @@ class DriveFlowTest {
         }
         return null
     }
+
+    /** "160 m", "1,2 km": on [node] or in it. */
+    private fun showsDistance(node: AccessibilityNodeInfo): Boolean =
+        node.text?.let { DISTANCE.matches(it) } == true ||
+            (0 until node.childCount).any { i -> node.getChild(i)?.let(::showsDistance) == true }
 
     private fun <T : Any> waitFor(what: String, timeoutMs: Long, probe: () -> T?): T {
         val end = SystemClock.uptimeMillis() + timeoutMs

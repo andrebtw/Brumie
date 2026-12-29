@@ -16,6 +16,7 @@
     <string name="action_dismiss">Dismiss</string>
     <string name="turn_depart">Head off</string>
     <string name="turn_arrive">You have arrived</string>
+    <string name="turn_destination">Destination</string>
     <string name="turn_continue">Continue straight</string>
     <string name="turn_slight_left">Bear left</string>
     <string name="turn_left">Turn left</string>
