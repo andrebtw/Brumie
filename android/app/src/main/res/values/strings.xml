@@ -43,4 +43,39 @@
     <string name="exit_n">%1$dth</string>
     <string name="road_name" translatable="false">%1$s</string>
     <string name="road_toward">toward %1$s</string>
+    <string name="search_pill">Search</string>
+    <string name="search_hint">Place or address</string>
+    <string name="search_go">Go</string>
+    <string name="search_planning">Finding a route…</string>
+    <string name="gps_denied">Allow location to start a trip.</string>
+    <string name="gps_approximate">Allow precise location to start a trip.</string>
+    <string name="nav_err_no_routing">This map pack has no roads to navigate on.</string>
+    <string name="nav_err_origin">No road near the start.</string>
+    <string name="nav_err_destination">No road near this place.</string>
+    <string name="nav_err_no_route">No route found.</string>
+    <string name="nav_err_superseded">Replaced by a newer route request.</string>
+    <string name="nav_err_closed">The map pack was closed.</string>
+    <string name="nav_err_not_available">Not available in this version.</string>
+    <string name="nav_err_failed">Something went wrong. Try again.</string>
+    <string name="drive_waiting">Waiting for GPS position</string>
+    <string name="drive_rerouting">Finding a new route</string>
+    <string name="drive_then">then</string>
+    <string name="drive_end">End</string>
+    <string name="drive_recenter">Recenter</string>
+    <string name="drive_left" translatable="false">%1$s, %2$s</string>
+    <string name="drive_offline">Offline map</string>
+    <string name="drive_not_recorded">Trip not recorded</string>
+    <string name="toll_allowed">Tolls allowed</string>
+    <string name="toll_avoided">Avoiding tolls</string>
+    <string name="toll_glyph" translatable="false">€</string>
+    <string name="speed_unit" translatable="false">km/h</string>
+    <string name="speed_limit">Speed limit %1$d km/h</string>
+    <string name="sim_switch">Simulated drive</string>
+    <string name="sim_speed">Time ×%1$d</string>
+    <string name="sim_gps_clean">GPS perfect</string>
+    <string name="sim_gps_normal">GPS normal</string>
+    <string name="sim_gps_poor">GPS poor</string>
+    <string name="sim_gps_tunnel">GPS tunnel</string>
+    <string name="sim_wrong_turn">Wrong turn</string>
+    <string name="sim_last_reroute">Reroute %1$d ms</string>
 </resources>

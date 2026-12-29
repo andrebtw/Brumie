@@ -29,7 +29,8 @@ object MapDebug {
  * The map of [handle], drawn by wgpu on a [SurfaceView], with its gestures.
  *
  * [overlays] is drawn on top of the gesture layer, so its controls stay tappable: the map only
- * gets the touches nothing above it takes. It receives the frame stats overlay (debug builds;
+ * gets the touches nothing above it takes. It receives the map and its [RenderThread] (to follow
+ * a trip and ask for frames; both end with this composition), the frame stats overlay (debug builds;
  * draws nothing in release builds) to place where it fits, and the [CoveredAreas] its other
  * elements mark with [coversMap] so map labels keep clear of them.
  */
@@ -37,8 +38,12 @@ object MapDebug {
 fun MapScreen(
     handle: PackHandle,
     modifier: Modifier = Modifier,
-    overlays: @Composable (frameStats: @Composable (Modifier) -> Unit, covered: CoveredAreas) -> Unit =
-        { _, _ -> },
+    overlays: @Composable (
+        map: MapView,
+        frames: RenderThread,
+        frameStats: @Composable (Modifier) -> Unit,
+        covered: CoveredAreas,
+    ) -> Unit = { _, _, _, _ -> },
 ) {
     key(handle) {
         val context = LocalContext.current
@@ -65,7 +70,12 @@ fun MapScreen(
                 onRelease = { view -> view.holder.removeCallback(renderThread) },
             )
             Box(Modifier.matchParentSize().mapGestures(map, renderThread, doubleTapSlop))
-            overlays({ m -> FrameStatsOverlay(map, renderThread, m.coversMap(covered)) }, covered)
+            overlays(
+                map,
+                renderThread,
+                { m -> FrameStatsOverlay(map, renderThread, m.coversMap(covered)) },
+                covered,
+            )
         }
     }
 }

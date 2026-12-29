@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.brumie.app.drive
+
+import org.brumie.app.R
+import org.brumie.app.nav.TextLine
+import org.brumie.ffi.LaneInfo
+import org.brumie.ffi.TripSnapshot
+import org.brumie.ffi.TripStatus
+import org.brumie.ffi.TurnInfo
+import org.brumie.ffi.TurnKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DriveModelTest {
+    private fun turn(
+        kind: TurnKind,
+        street: String = "",
+        exit: Int = 0,
+        lanes: List<LaneInfo> = emptyList(),
+    ) = TurnInfo(kind, street, "", "", exit.toUByte(), lanes)
+
+    private val left = turn(TurnKind.LEFT, "Rue Blatin")
+    private val arrive = turn(TurnKind.ARRIVE)
+
+    private fun snapshot(status: TripStatus, turn: TurnInfo? = left, then: TurnInfo? = arrive) =
+        TripSnapshot(
+            status = status,
+            turn = turn,
+            distanceToTurnM = 300.0,
+            thenTurn = then,
+            thenDistanceM = 1200.0,
+            speedKmh = null,
+            speedLimitKmh = null,
+            remainingM = 31_000.0,
+            remainingS = 1380.0,
+            tollsAllowed = true,
+            generation = 0u,
+            lastRerouteMs = null,
+            sim = null,
+        )
+
+    @Test fun cardShowsTheTurnOnAndJustOffTheRoute() {
+        for (status in listOf(TripStatus.ON_ROUTE, TripStatus.OFF_ROUTE)) {
+            val card = cardContent(snapshot(status)) as CardContent.Turn
+            assertEquals(left, card.turn)
+            assertEquals(300.0, card.distanceM, 0.0)
+            assertEquals(listOf(TextLine(R.string.road_name, listOf("Rue Blatin"))), card.lines)
+        }
+    }
+
+    @Test fun cardSaysWhyThereIsNoTurn() {
+        fun message(s: TripSnapshot) = (cardContent(s) as CardContent.Message).text
+        assertEquals(R.string.drive_waiting, message(snapshot(TripStatus.WAITING_FOR_FIX)))
+        assertEquals(R.string.drive_rerouting, message(snapshot(TripStatus.REROUTING)))
+        assertEquals(R.string.turn_arrive, message(snapshot(TripStatus.ARRIVED)))
+        assertEquals(R.string.turn_continue, message(snapshot(TripStatus.ON_ROUTE, turn = null)))
+    }
+
+    @Test fun unknownRoadShowsTheActionInstead() {
+        assertEquals(listOf(TextLine(R.string.turn_right)), cardLines(turn(TurnKind.RIGHT)))
+    }
+
+    @Test fun roundaboutAlwaysSaysTheExit() {
+        val exit = TextLine(R.string.turn_roundabout, listOf(TextLine(R.string.exit_2)))
+        assertEquals(listOf(exit), cardLines(turn(TurnKind.ROUNDABOUT, exit = 2)))
+        assertEquals(
+            listOf(exit, TextLine(R.string.road_name, listOf("Rue Blatin"))),
+            cardLines(turn(TurnKind.ROUNDABOUT, "Rue Blatin", exit = 2)),
+        )
+    }
+
+    @Test fun thenChipOnlyNextToATurn() {
+        assertEquals(arrive, thenTurn(snapshot(TripStatus.ON_ROUTE)))
+        assertNull(thenTurn(snapshot(TripStatus.ON_ROUTE, then = null)))
+        for (status in listOf(TripStatus.WAITING_FOR_FIX, TripStatus.REROUTING, TripStatus.ARRIVED)) {
+            assertNull(thenTurn(snapshot(status)))
+        }
+    }
+
+    @Test fun arrivedTripHasNoFiguresLeft() {
+        assertFalse(showsFigures(TripStatus.ARRIVED))
+        (TripStatus.entries - TripStatus.ARRIVED).forEach { assertTrue(showsFigures(it)) }
+    }
+
+    @Test fun unknownSpeedIsNotZero() {
+        assertEquals("0", speedText(0u))
+        assertEquals("87", speedText(87u))
+        assertEquals("–", speedText(null))
+    }
+
+    @Test fun tollStates() {
+        assertEquals(R.string.toll_allowed, tollDescription(true))
+        assertEquals(R.string.toll_avoided, tollDescription(false))
+    }
+
+    @Test fun timeSpeedsCycle() {
+        assertEquals(listOf(2u, 4u, 8u, 16u, 1u), listOf(1u, 2u, 4u, 8u, 16u).map(::nextTimeSpeed))
+        assertEquals(1u, nextTimeSpeed(3u))
+    }
+
+    @Test fun leftGlyphsMirrorRightOnes() {
+        val pairs = listOf(
+            TurnKind.SLIGHT_LEFT to TurnKind.SLIGHT_RIGHT,
+            TurnKind.LEFT to TurnKind.RIGHT,
+            TurnKind.SHARP_LEFT to TurnKind.SHARP_RIGHT,
+            TurnKind.EXIT_LEFT to TurnKind.EXIT_RIGHT,
+            TurnKind.KEEP_LEFT to TurnKind.KEEP_RIGHT,
+        )
+        for ((l, r) in pairs) {
+            assertEquals(glyph(r).shape, glyph(l).shape)
+            assertTrue(glyph(l).mirrored)
+            assertFalse(glyph(r).mirrored)
+        }
+        assertNotEquals(glyph(TurnKind.SLIGHT_RIGHT).shape, glyph(TurnKind.RIGHT).shape)
+        assertNotEquals(glyph(TurnKind.SHARP_RIGHT).shape, glyph(TurnKind.RIGHT).shape)
+    }
+
+    /** The bits of core's `LaneDir` (crates/core/src/routing/tile.rs). */
+    @Test fun laneBitsGiveTheirArrows() {
+        fun arrows(bits: Int) = laneGlyphs(bits.toUShort())
+        assertEquals(listOf(glyph(TurnKind.LEFT)), arrows(1))
+        assertEquals(listOf(glyph(TurnKind.SLIGHT_LEFT)), arrows(1 shl 1))
+        assertEquals(listOf(glyph(TurnKind.SHARP_LEFT)), arrows(1 shl 2))
+        assertEquals(listOf(glyph(TurnKind.CONTINUE)), arrows(1 shl 3))
+        assertEquals(listOf(glyph(TurnKind.RIGHT)), arrows(1 shl 4))
+        assertEquals(listOf(glyph(TurnKind.SLIGHT_RIGHT)), arrows(1 shl 5))
+        assertEquals(listOf(glyph(TurnKind.SHARP_RIGHT)), arrows(1 shl 6))
+        assertEquals(listOf(glyph(TurnKind.U_TURN)), arrows(1 shl 7))
+        assertEquals(listOf(glyph(TurnKind.SLIGHT_LEFT)), arrows(1 shl 8))
+        assertEquals(listOf(glyph(TurnKind.SLIGHT_RIGHT)), arrows(1 shl 9))
+        assertEquals(2, arrows((1 shl 3) or (1 shl 4)).size)
+        // Nothing painted on the lane: straight on.
+        assertEquals(listOf(glyph(TurnKind.CONTINUE)), arrows(0))
+    }
+
+    @Test fun cardNeverPrintsTheRoad() {
+        assertFalse(cardContent(snapshot(TripStatus.ON_ROUTE)).toString().contains("Blatin"))
+    }
+}

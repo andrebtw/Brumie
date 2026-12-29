@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.brumie.app.nav
+
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import org.brumie.app.R
+import org.brumie.ffi.GeoPoint
+import org.brumie.ffi.GpsFix
+import org.brumie.ffi.InternalException
+import org.brumie.ffi.NavException
+import org.brumie.ffi.NavigatorInterface
+import org.brumie.ffi.NoHandle
+import org.brumie.ffi.PlannedRoute
+import org.brumie.ffi.SearchHit
+import org.brumie.ffi.SimGps
+import org.brumie.ffi.TripSnapshot
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private class FakeNavigator : NavigatorInterface {
+    val events = mutableListOf<String>()
+    var position = false
+    var near: GeoPoint? = null
+    var plan: () -> PlannedRoute = { PlannedRoute(NoHandle) }
+
+    /** The handle was freed: UniFFI's objects throw this on every call. */
+    var freed = false
+
+    private fun <T> call(block: () -> T): T {
+        if (freed) throw IllegalStateException("destroyed")
+        return block()
+    }
+
+    override fun endTrip() = call { events += "endTrip"; Unit }
+    override fun hasPosition() = call { position }
+    override fun hasRouting() = call { true }
+    override fun onFix(fix: GpsFix) = call { events += "onFix"; Unit }
+    override fun planFastest(from: GeoPoint?, to: GeoPoint) = call { plan() }
+    override fun search(query: String, near: GeoPoint, max: UInt): List<SearchHit> =
+        call { this.near = near; assertEquals(20u, max); listOf(SearchHit(query, "", near, 0.0)) }
+    override fun shutdown() = call { events += "shutdown"; Unit }
+    override fun simCycleGps(): SimGps = call { throw NavException.NotAvailable() }
+    override fun simSetTimeSpeed(speed: UInt) = call { throw NavException.NotAvailable() }
+    override fun simWrongTurn(): Boolean = call { throw NavException.NotAvailable() }
+    override fun snapshot(): TripSnapshot? = call { null }
+    override fun startTrip(route: PlannedRoute, simulated: Boolean) =
+        call { events += "startTrip $simulated"; Unit }
+    override fun toggleTolls() = call { events += "toggleTolls"; true }
+}
+
+class NavSessionTest {
+    private val nav = FakeNavigator()
+    private val session = NavSession(nav) { nav.events += "free"; nav.freed = true }
+    private val center = GeoPoint(1.0, 2.0)
+    private val fix = GpsFix(3.0, 4.0, null, null, null)
+
+    private fun close() = session.close({ nav.events += "stopGps" }, { nav.events += "detachMap" })
+
+    @Test fun closesInOrderAndOnce() {
+        close()
+        close()
+        assertEquals(listOf("stopGps", "detachMap", "shutdown", "free"), nav.events)
+    }
+
+    @Test fun nothingReachesAFreedNavigator() = runBlocking {
+        close()
+        session.onFix(fix)
+        session.endTrip()
+        session.toggleTolls()
+        session.simWrongTurn()
+        assertNull(session.snapshot())
+        assertFalse(session.hasPosition())
+        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(R.string.nav_err_closed, session.go(center, center, true))
+        assertEquals(listOf("stopGps", "detachMap", "shutdown", "free"), nav.events)
+    }
+
+    /** Freed on the main thread while a call is on its way in the background. */
+    @Test fun freedBetweenTheCheckAndTheCall() = runBlocking {
+        nav.freed = true
+        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(R.string.nav_err_closed, session.go(null, center, false))
+        assertNull(session.snapshot())
+    }
+
+    @Test fun searchesNearTheFixElseTheMapCenter() = runBlocking {
+        session.search("a", center)
+        assertEquals(center, nav.near)
+        session.onFix(fix)
+        // The navigator says the fix is too old.
+        session.search("a", center)
+        assertEquals(center, nav.near)
+        nav.position = true
+        session.search("a", center)
+        assertEquals(GeoPoint(3.0, 4.0), nav.near)
+    }
+
+    @Test fun blankQueryFindsNothing() = runBlocking {
+        assertEquals(emptyList<SearchHit>(), session.search("  ", center))
+        assertNull(nav.near)
+    }
+
+    @Test fun goStartsTheTrip() = runBlocking {
+        assertNull(session.go(center, center, true))
+        assertEquals(listOf("startTrip true"), nav.events)
+    }
+
+    @Test fun goSaysWhyItCannot() = runBlocking {
+        val reasons = mapOf(
+            NavException.NoRouting() to R.string.nav_err_no_routing,
+            NavException.NoPosition() to R.string.drive_waiting,
+            NavException.NoRoadNearOrigin() to R.string.nav_err_origin,
+            NavException.NoRoadNearDestination() to R.string.nav_err_destination,
+            NavException.NoRoute() to R.string.nav_err_no_route,
+            NavException.Superseded() to R.string.nav_err_superseded,
+            NavException.Closed() to R.string.nav_err_closed,
+            NavException.NotAvailable() to R.string.nav_err_not_available,
+            InternalException("panic") to R.string.nav_err_failed,
+        )
+        for ((error, message) in reasons) {
+            nav.plan = { throw error }
+            assertEquals(message, session.go(null, center, false))
+        }
+        assertEquals(emptyList<String>(), nav.events)
+    }
+
+    /** Back while the route is computed: the finished plan starts nothing. */
+    @Test fun leavingWhilePlanningStartsNoTrip() = runBlocking {
+        val planning = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        nav.plan = {
+            planning.countDown()
+            answer.await(10, TimeUnit.SECONDS)
+            PlannedRoute(NoHandle)
+        }
+        val go = launch { session.go(null, center, false) }
+        withContext(Dispatchers.IO) { assertTrue(planning.await(10, TimeUnit.SECONDS)) }
+        go.cancel()
+        answer.countDown()
+        go.join()
+        assertEquals(emptyList<String>(), nav.events)
+    }
+
+    /** The pack changes while the route is computed. */
+    @Test fun closingWhilePlanningAnswersClosed() = runBlocking {
+        val planning = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        nav.plan = {
+            planning.countDown()
+            answer.await(10, TimeUnit.SECONDS)
+            throw NavException.Closed()
+        }
+        val go = async { session.go(null, center, false) }
+        withContext(Dispatchers.IO) { assertTrue(planning.await(10, TimeUnit.SECONDS)) }
+        close()
+        answer.countDown()
+        assertEquals(R.string.nav_err_closed, go.await())
+    }
+}
