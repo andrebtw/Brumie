@@ -23,9 +23,10 @@ import org.brumie.ffi.ScreenRect
  * posted when one was requested and none is pending yet, and re-posted only while
  * `renderFrame` says another frame is needed. A still map posts nothing.
  *
- * [vote] follows the same rhythm: active from the first frame request, idle once the last
- * frame was drawn and nothing was requested for [IDLE_HOLD_MS], so a quick series of gestures
- * keeps one fast rate instead of flapping.
+ * [vote] follows the same rhythm: active from the first [requestFrame] (or once a [pollFrame]
+ * finds the map moving, see [FastRatePolicy]), idle once the map has stopped and nothing was
+ * requested for [IDLE_HOLD_MS], so a quick series of gestures keeps one fast rate instead of
+ * flapping.
  */
 class RenderThread(
     private val map: MapView,
@@ -36,6 +37,8 @@ class RenderThread(
 
     /** A frame callback is posted (or about to be) and has not run yet. */
     private val framePending = AtomicBoolean(false)
+
+    private val policy = FastRatePolicy()
 
     private val frameCallbacks = AtomicLong(0)
 
@@ -51,21 +54,25 @@ class RenderThread(
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         framePending.set(false)
         if (closed) return@FrameCallback
+        policy.frameStarted()
         var more = false
         // A failed frame counts as "no more frames": wait for the next request.
         guarded("renderFrame") { more = map.renderFrame(frameTimeNanos) }
         frameCallbacks.incrementAndGet()
         logGpuErrors()
-        if (more) {
-            postFrameCallback()
-        } else {
-            handler.removeCallbacks(idleCheck)
-            handler.postDelayed(idleCheck, IDLE_HOLD_MS)
+        when (policy.frameDone(more)) {
+            RateChange.RAISE -> vote?.active()
+            RateChange.HOLD -> {
+                handler.removeCallbacks(idleCheck)
+                handler.postDelayed(idleCheck, IDLE_HOLD_MS)
+            }
+            RateChange.KEEP -> Unit
         }
+        if (more) postFrameCallback()
     }
 
-    /** Render thread: the hold after the last frame is over; idle unless a frame is coming. */
-    private val idleCheck = Runnable { if (!closed && !framePending.get()) vote?.idle() }
+    /** Render thread: the hold after the last motion is over; idle unless the map moves again. */
+    private val idleCheck = Runnable { if (!closed && policy.mayIdle()) vote?.idle() }
 
     /**
      * Runs one map call. A Rust panic (`InternalException`) or a [MapException] must not end the
@@ -95,9 +102,20 @@ class RenderThread(
         }
     }
 
-    /** Asks for one frame at the next vsync. Any thread. */
+    /** Asks for one frame at the next vsync, and for the fast rate: the map changes. Any thread. */
     fun requestFrame() {
+        policy.wake()
         vote?.active()
+        postFrame()
+    }
+
+    /**
+     * Asks for one frame at the next vsync in case something changed (a new fix). The fast rate
+     * comes only if that frame starts a motion. Any thread.
+     */
+    fun pollFrame() = postFrame()
+
+    private fun postFrame() {
         if (framePending.compareAndSet(false, true)) {
             handler.post { choreographer().postFrameCallback(frameCallback) }
         }

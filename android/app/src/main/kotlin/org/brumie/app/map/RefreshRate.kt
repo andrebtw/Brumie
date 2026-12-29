@@ -18,8 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * map surface's frame rate (API 30+).
  *
  * [active] is called when a frame is requested (the first finger down asks for one, so the
- * ramp-up starts before the first pan frame), [idle] once the map has drawn its last frame
- * and stayed still for the hold (see [RenderThread]). Both may be called from any thread and
+ * ramp-up starts before the first pan frame) or a polled frame finds the map moving, [idle]
+ * once the map has stopped and stayed still for the hold (see [RenderThread]). Both may be called from any thread and
  * cost one atomic operation unless the state changes. The hints themselves change on the main
  * thread, which window attributes require.
  */

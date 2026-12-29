@@ -74,7 +74,8 @@ internal fun DrivingScreen(
                     break
                 }
                 // Also brings follow mode back some time after a pan: that needs a frame.
-                frames.requestFrame()
+                // Not `requestFrame`: a car standing still must not hold the fast refresh rate.
+                frames.pollFrame()
                 delay(REFRESH_MS)
                 following = map.isFollowing()
             }
