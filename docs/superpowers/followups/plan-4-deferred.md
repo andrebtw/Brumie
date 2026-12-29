@@ -20,9 +20,7 @@ comments. Everything below is still open. Delete an entry when it is fixed.
 - With the screen off, `idleCheck` may not run, so the 120 Hz vote stays
   raised until the screen is back on. No battery effect: the window is
   invisible meanwhile (Task 9, ruling R-K).
-- The camera resets when the activity is recreated by a locale,
-  `layoutDirection` or `fontScale` change (not in `configChanges`), and
-  when a new pack is picked.
+- The camera resets when a new pack is picked.
 - Third-party license notices (Rust crates under MIT/Apache-2.0/MPL-2.0,
   JNA, the Material icon paths) are not shipped yet. Plan a generated
   notices file for 7.4's About screen.
@@ -623,7 +621,9 @@ Built on branch `plan-4-4a-first-drive` (Tasks 1-10, subagent-driven, every
 task reviewed). **The phone check (Task 11) is not finished**: the owner
 started using the phone during it, then adb went offline. No bug was found in
 the part that was checked, but the simulated drive was not checked and nothing
-was measured. The plan is not done until the list "Still to check" is.
+was measured. The plan is not done until the list "Still to check" is. The
+final review's fix pass (rulings R7-R9) came after that check and has not run
+on the phone at all: do the rest on the code after it.
 
 Phone, checked by Claude over wireless adb on 2026-12-29 (debug build of
 a924c2a, lifted Puy-de-Dôme pack, night, portrait):
@@ -645,7 +645,7 @@ a924c2a, lifted Puy-de-Dôme pack, night, portrait):
   leave its lines out of this check, and clear the log afterwards.
 
 Still to check on the phone:
-- The simulated drive on a924c2a: violet route, puck and pin by day and night,
+- The simulated drive: violet route, puck and pin by day and night,
   turn card, then chip, lanes, speed and limit, ETA panel, badges, ×8, wrong
   turn and reroute time, toll switch both ways, recenter and the return to
   follow after 8 s, screen on for 2 min, arrival, End back to north-up and
@@ -655,6 +655,12 @@ Still to check on the phone:
 - The attribution next to the puck (made narrower in Task 10, not seen since).
 - Landscape, French, large font, background and return mid-trip, pack change.
 - Approximate location only; the 1 s and 5 s GPS intervals.
+- The fix pass: the display leaves 120 Hz while the car stands still in a trip
+  (also with a GPS fix every second) and is back at once on a touch; Tunnel
+  shows "Waiting for GPS position" and no speed after 5 s, then recovers;
+  Go with location off says so and works once it is on; a language, font size
+  or keyboard change mid-trip keeps the trip and changes all texts; Go and
+  search after the phone slept for over 30 s.
 
 Measurements still to take (method as in Plan 4.3b): frame times in follow mode
 at ×1 and ×8 with labels, frames stopping while the car stands still, and PSS
@@ -674,30 +680,59 @@ Rulings made during execution (owner can revert any):
   autofill. It is a request: a keyboard may ignore it.
 - R6: a Rust panic is caught in `NavSession`, so its text does not reach
   `logcat`; `DriveFlowTest` waits for a real turn distance.
+- R7: the final review ran before the simulated drive and the measurements,
+  because the phone was not available. Bugs the phone shows get their own fix.
+- R8: without a usable fix for 5 s a trip has lost its GPS: no speed, and the
+  card says "Waiting for GPS position". A fix less precise than 50 m is not
+  usable. The time and distance left and the speed limit stay as they were.
+- R9: the age of a fix is also judged on Android's clock, which goes on while
+  the phone sleeps.
 - The "missed turn" test uses maneuver 3 and a 600 s window: the fixture's
   first turn only has a 30 m dead end to miss it into.
 - French keeps "Serrez à gauche/droite", the usual GPS wording.
 - The turn before the destination says "Destination"; "You have arrived" is
   for the arrival only.
 
-Carry-overs (not blocking):
-- For 4.4c: `scripts/check-apk.sh` refuses `FOREGROUND_SERVICE_LOCATION`;
-  allow it on purpose with the foreground service. A keyboard, font size or
-  language change recreates the activity and ends the trip.
-- A GPS that gives no speed is never held still, so its noise would keep the
-  map drawing while stopped.
+Carry-overs (not blocking).
+
+For 4.4b:
 - `map.center()` takes the render lock on the main thread when a tap needs it.
-- The arrival time does not move on while the trip snapshots stay equal.
 - Search: the list keeps its scroll position on a new query, and the cursor is
   at the start of the query after Back from a place.
 - Starting a trip on a route from another pack answers "no route", which
   misleads.
-- Debug simulator: its clock can step back after a stall over 500 ms, and a
-  failed simulated start ends the trip that was running.
-- Test gaps: draining the navigator's jobs, toll toggle, exit number 0 and the
-  then turn in the ffi; `clip_by` with an empty route, one point or no margin;
-  dropping the `Navigator` without `shutdown()` while the simulator runs; two
-  simulator tests loop without a bound.
-- Code size: `host/src/sim.rs` is 1 201 lines, `ffi/src/nav.rs` 1 661.
+- A toll toggle whose reroute fails goes back silently: no message says why.
 - French "Tournez fortement" is stiff ("franchement"?); exits past the 20th
   read "21th" in English.
+- Test gaps, strings: the `noMiddleDot` test misses escaped dots (`\u00B7`,
+  `&#183;`).
+- Test gaps, ffi: a roundabout with exit number 0, a ready switch
+  (`last_reroute_ms` of `Some(0)`), the then turn, the overlay reaching the
+  renderer, a second trip; the `still_car` test starts at follow zoom, so it
+  does not cover the zoom of a real stop; dropping the `Navigator` without
+  `shutdown()` while the simulator runs; two simulator tests loop without a
+  bound.
+- Test gaps, host: `clip_by` with an empty route, one point or no margin. The
+  doc of `segment_touches` is wrong about NaN points.
+- The rule for when a simulated car still moves (arrived, or the grace after
+  its path ends) is written twice: `ffi/src/sim.rs` and the viewer's
+  `drive_ui.rs`.
+
+For 4.4c:
+- `scripts/check-apk.sh` refuses `FOREGROUND_SERVICE_LOCATION`; allow it on
+  purpose with the foreground service.
+- The arrival time does not move on while the trip snapshots stay equal.
+- A GPS that gives no speed (NaN) is never held still, so its noise would keep
+  the map drawing while stopped.
+- Android's bold text setting still recreates the activity and ends the trip
+  (`fontWeightAdjustment` is not in `configChanges`).
+
+When France-long routes are measured:
+- `clip_by` scans every point of the route on each frame.
+- `DriveView::start` runs under the navigator lock.
+
+Other:
+- Debug simulator: its clock can step back after a stall over 500 ms, and a
+  failed simulated start ends the trip that was running.
+- Code size: `host/src/sim.rs` is about 1 200 lines, `ffi/src/nav.rs` about
+  1 850.
