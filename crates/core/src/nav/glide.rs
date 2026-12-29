@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Smooth position along the route: between GPS fixes the puck glides along
 //! the route line at the last speed, instead of jumping once per fix.
-use alloc::vec::Vec;
 use core::fmt;
 
 use super::line::{RouteLine, local, scale, shifted};
@@ -276,22 +275,6 @@ impl Glide {
             on_route: self.on_route,
         })
     }
-}
-
-/// Splits the route shape at the puck: the part driven (ending at the puck)
-/// and the part ahead (starting at it). Only meaningful on the route.
-pub fn split_route(shape: &[LonLat], pose: &PuckPose) -> (Vec<LonLat>, Vec<LonLat>) {
-    let cut = usize::try_from(pose.segment)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1)
-        .min(shape.len());
-    let mut driven = Vec::with_capacity(cut + 1);
-    driven.extend_from_slice(&shape[..cut]);
-    driven.push(pose.pos);
-    let mut ahead = Vec::with_capacity(shape.len() - cut + 1);
-    ahead.push(pose.pos);
-    ahead.extend_from_slice(&shape[cut..]);
-    (driven, ahead)
 }
 
 #[cfg(test)]
@@ -674,17 +657,13 @@ mod tests {
     }
 
     #[test]
-    fn split_route_meets_at_the_puck() {
-        let r = route();
-        let mut g = Glide::new(&r);
+    fn pose_debug_hides_the_position() {
+        let mut g = Glide::new(&route());
         on(&mut g, 600.0, 0.0, 0);
-        let pose = g.at(0).unwrap();
-        let (driven, ahead) = split_route(&r.shape, &pose);
-        assert!(driven.last() == Some(&pose.pos) && ahead.first() == Some(&pose.pos));
-        let mut joined = driven[..driven.len() - 1].to_vec();
-        joined.extend_from_slice(&ahead[1..]);
-        assert_eq!(joined, r.shape);
-        assert_eq!(driven.len(), 4);
-        assert!(format!("{pose:?}").contains("<hidden>"));
+        let text = format!("{:?}", g.at(0).unwrap());
+        assert!(
+            text.contains("<hidden>") && !text.contains("48.1"),
+            "{text}"
+        );
     }
 }

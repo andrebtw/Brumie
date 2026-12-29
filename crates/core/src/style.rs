@@ -2,7 +2,7 @@
 //! Default day and night base-map styles for Planetiler's OpenMapTiles layers.
 //!
 //! The style is a Rust table for now; the style source format and per-tier
-//! compilation come in a later plan. Navigation blue, hazard orange and
+//! compilation come in a later plan. Navigation violet, hazard orange and
 //! closure red are reserved and never used by base-map rules.
 
 use crate::atlas::FontWeight;

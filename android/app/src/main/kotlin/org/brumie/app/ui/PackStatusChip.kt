@@ -25,7 +25,7 @@ import org.brumie.app.R
 import org.brumie.ffi.PackInfo
 import org.brumie.ffi.Signature
 
-/** Neutral grey: a warning, but never hazard orange and never navigation blue. */
+/** Neutral grey: a warning, but never hazard orange and never navigation violet. */
 private val NeutralGrey = Color(0xFF8A8F98)
 
 /** Signature status and build dates of the loaded pack. */

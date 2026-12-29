@@ -3,7 +3,8 @@
 //! the route overlay, shared by the desktop viewer and the phone.
 //!
 //! The overlay holds only the route points near the camera's view (see
-//! [`clip_runs`]), so a long route costs the same per frame as a short one.
+//! [`clip_runs`]), so what is drawn stays small on a long route. Finding
+//! those points still scans the whole route on every frame.
 //! Nothing here prints a position (project rule 1): [`DriveView`]'s `Debug`
 //! hides everything.
 
