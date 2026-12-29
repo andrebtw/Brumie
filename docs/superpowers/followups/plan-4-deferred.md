@@ -618,15 +618,13 @@ OK; two asks, fixed in f16da0d:
 ## Plan 4.4a (first drive)
 
 Built on branch `plan-4-4a-first-drive` (Tasks 1-10, subagent-driven, every
-task reviewed). **The phone check (Task 11) is not finished**: the owner
-started using the phone during it, then adb went offline. No bug was found in
-the part that was checked, but the simulated drive was not checked and nothing
-was measured. The plan is not done until the list "Still to check" is. The
-final review's fix pass (rulings R7-R9) came after that check and has not run
-on the phone at all: do the rest on the code after it.
+task reviewed, then a final review and its fix pass, rulings R7-R9). Checked on
+the phone in two parts on 2026-12-29: real GPS on a924c2a, then the simulated
+drive and the measurements on bfda9d5. The drive works. Three bugs, none
+blocking, are open below, and a short list is still to check.
 
-Phone, checked by Claude over wireless adb on 2026-12-29 (debug build of
-a924c2a, lifted Puy-de-Dôme pack, night, portrait):
+Real GPS and permission, over wireless adb (debug build of a924c2a, lifted
+Puy-de-Dôme pack, night, portrait):
 
 - Instrumented tests: 4 of 4 pass, `DriveFlowTest` included.
 - Search field: `imeOptions=0x3000006`, so the "no personalized learning" bit
@@ -644,28 +642,76 @@ a924c2a, lifted Puy-de-Dôme pack, night, portrait):
   the check itself, does write screen texts to `logcat` under its own process:
   leave its lines out of this check, and clear the log afterwards.
 
-Still to check on the phone:
-- The simulated drive: violet route, puck and pin by day and night,
-  turn card, then chip, lanes, speed and limit, ETA panel, badges, ×8, wrong
-  turn and reroute time, toll switch both ways, recenter and the return to
-  follow after 8 s, screen on for 2 min, arrival, End back to north-up and
-  flat. Task 10 saw part of it at night in portrait, on an earlier build.
-- The follow view at steep pitch: `Camera::footprint` clamps corners that miss
-  the ground to the center, which could cut the far end of the route line.
-- The attribution next to the puck (made narrower in Task 10, not seen since).
-- Landscape, French, large font, background and return mid-trip, pack change.
-- Approximate location only; the 1 s and 5 s GPS intervals.
-- The fix pass: the display leaves 120 Hz while the car stands still in a trip
-  (also with a GPS fix every second) and is back at once on a touch; Tunnel
-  shows "Waiting for GPS position" and no speed after 5 s, then recovers;
-  Go with location off says so and works once it is on; a language, font size
-  or keyboard change mid-trip keeps the trip and changes all texts; Go and
-  search after the phone slept for over 30 s.
+Simulated drive, over wireless adb (debug build of bfda9d5, same pack, routes of
+4 to 83 km, GPS normal unless noted):
 
-Measurements still to take (method as in Plan 4.3b): frame times in follow mode
-at ×1 and ×8 with labels, frames stopping while the car stands still, and PSS
-while driving. **The 4.4 memory budget figure (spec §8) is therefore still
-open.**
+- Night and day: violet route with casing, puck and pin, grey trail, turn card,
+  then chip, lanes, speed and limit, arrival time, badges. The route line runs
+  to the horizon and to the pin: no cut far end seen in the follow view.
+- Toll switch both ways: 37 min with tolls, 43-44 min without. The setting is
+  kept after End for the next Go.
+- After a pan the recenter button shows, and follow mode is back about 8 s
+  later (seen on video); the button itself goes back at once.
+- Wrong turn: a new route each time. Reroute shown: 0 ms when the wrong exit was
+  prepared, 10 ms once at ×16, 56 ms for a toll switch.
+- Arrival at ×8 and at ×16: "You have arrived", pin under the puck. End goes
+  back to browsing, north-up and flat.
+- Tunnel at ×1 and ×16: "Waiting for GPS position", a dash for the speed, no
+  then chip, then back to normal with the next fix.
+- Home for a bit over a minute and back: the trip had gone on.
+- French and rotation mid-trip: the trip goes on, all app texts change.
+- The attribution does not touch the puck, in portrait or landscape.
+- `logcat` of a simulated trip: 56 lines from the app, no coordinate, query or
+  place name. No crash.
+
+Refresh rate: this phone's settings pin the display to 120 Hz (minimum and peak
+both 120), so the panel's real rate can't show the fix. Read instead: the app's
+own request (`preferredDisplayMode` of its window). It is set while driving,
+dropped within about 0.5 s of the puck stopping in a tunnel, stays off but for
+one short return when the card changes, and is set again with the next fix.
+After arrival it is dropped too. The car stood on a motorway 2.9 km or more
+before its exit (Tunnel) and at the destination (Poor, Normal). In both cases no
+fix arrives while it stands: the simulator can't make a car stand still with
+live fixes, near a turn or elsewhere.
+
+Measurements (SurfaceFlinger present times of the map layer, as in Plan 4.3b;
+night, portrait, follow mode with labels; "late" = over 1.5 vsync):
+
+| Run | Frames | p95 | Late | Longest |
+|---|---|---|---|---|
+| ×1, 75 s | 9 042 | 8.3 ms | 0 | 9.5 ms |
+| ×1, 122 s, no touch | 14 593 | 8.3 ms | 4 (0.03 %) | 16.7 ms |
+| ×8, 62 s | 7 474 | 8.3 ms | 3 (0.04 %) | 16.7 ms |
+
+- Idle: after arrival the newest frame did not change over about 3.5 s.
+- **Memory budget figure for 4.4 (spec §8): 261 MB PSS**, the highest of four
+  readings while driving (252 to 261 MB; debug build, Puy-de-Dôme pack).
+- Screen: on after 2 min without a touch. The phone's own timeout is 30 min, so
+  the proof is the window's `KEEP_SCREEN_ON` flag, set during a trip and gone
+  after End.
+
+Bugs found, not fixed:
+- Day: the status bar's icons stay white on the light map and can hardly be
+  read. Minor. Seen in a trip after switching from night to day; nothing in
+  `MainActivity` or the manifest's theme asks for dark icons, so other light
+  screens should have it too.
+- Landscape: the puck touches the left edge of the trip panel, and the toll
+  switch and the speed disc cover the road just ahead of it. Minor, a layout
+  choice to revisit (`DrivingScreen.kt`).
+- Debug simulator: after a wrong turn the car can stop for good on the route,
+  with "Waiting for GPS position" (seen once at ×16, GPS poor, 4.1 km before
+  the end). Likely cause, from the code: the wrong road is 3 km long and had
+  come back onto the route, so no new route came, and `tick` in
+  `ffi/src/sim.rs` only follows a new one. Release builds have no simulator.
+
+Still to check on the phone:
+- The refresh rate request while standing still with live fixes, also near a
+  turn (see the carry-over on jitter): needs real GPS. And its return on a
+  touch.
+- Go with location off, approximate location only, Go after the phone slept
+  for over 30 s, the 1 s and 5 s GPS intervals.
+- A font size change or a keyboard mid-trip, large font, pack change.
+- The instrumented tests on bfda9d5 (they last ran on a924c2a).
 
 Rulings made during execution (owner can revert any):
 - R1: `crates/host` has a `test-gate` feature exposing the workers' test gate,
@@ -696,6 +742,14 @@ Rulings made during execution (owner can revert any):
 Carry-overs (not blocking).
 
 For 4.4b:
+- When the car is stopped within 300 m of a turn, GPS jitter still moves
+  `distance_to_maneuver_m`, so the follow zoom eases and the display goes to its
+  fast rate part of the time (measured on the desktop with jitter along the
+  route, 55 m before a turn: ±1 m 1 %, ±2 m 3 %, ±3 m 11 %, ±5 m 50 % of the
+  time; none without jitter). Fix idea: hold the distance together with the puck
+  in `crates/host/src/drive.rs`.
+- `RenderThread.kt:203`: the `IDLE_HOLD_MS` comment says the rate is kept "after
+  the last frame"; it is now after the last motion.
 - `map.center()` takes the render lock on the main thread when a tap needs it.
 - Search: the list keeps its scroll position on a new query, and the cursor is
   at the start of the query after Back from a place.
