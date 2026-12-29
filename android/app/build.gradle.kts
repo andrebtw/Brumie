@@ -225,9 +225,12 @@ androidComponents {
     }
 }
 
-// `TurnTextTest` reads the string files themselves: a change to one reruns the unit tests.
+// `TurnTextTest` reads the string files themselves and `ManifestTest` the manifest: a change to
+// one reruns the unit tests.
 tasks.withType<Test>().configureEach {
     inputs.dir("src/main/res").withPropertyName("res").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file("src/main/AndroidManifest.xml").withPropertyName("manifest")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // F-Droid and privacy: no Google Play Services, Firebase or Play libraries, ever.
