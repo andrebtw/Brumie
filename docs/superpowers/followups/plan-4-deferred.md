@@ -626,7 +626,8 @@ blocking, are open below, and a short list is still to check.
 Real GPS and permission, over wireless adb (debug build of a924c2a, lifted
 Puy-de-Dôme pack, night, portrait):
 
-- Instrumented tests: 4 of 4 pass, `DriveFlowTest` included.
+- Instrumented tests: 4 of 4 pass, `DriveFlowTest` included (again on the final
+  code, 41a9916).
 - Search field: `imeOptions=0x3000006`, so the "no personalized learning" bit
   (`0x1000000`) is set.
 - First Go without permission: Android's location prompt shows. After "Don't
@@ -711,7 +712,6 @@ Still to check on the phone:
 - Go with location off, approximate location only, Go after the phone slept
   for over 30 s, the 1 s and 5 s GPS intervals.
 - A font size change or a keyboard mid-trip, large font, pack change.
-- The instrumented tests on bfda9d5 (they last ran on a924c2a).
 
 Rulings made during execution (owner can revert any):
 - R1: `crates/host` has a `test-gate` feature exposing the workers' test gate,
@@ -733,6 +733,12 @@ Rulings made during execution (owner can revert any):
   usable. The time and distance left and the speed limit stay as they were.
 - R9: the age of a fix is also judged on Android's clock, which goes on while
   the phone sleeps.
+- R10: with the GPS lost, the bottom panel and the limit disc keep their last
+  values: only the live speed and the turn distance would mislead.
+- R11: a polled frame asks for 120 Hz only from the second wanted frame in a
+  row, or each 1 Hz fix would raise the rate at a standstill.
+- R12: the zoom moving with GPS jitter near a turn waits for 4.4b (battery only,
+  nothing wrong on screen).
 - The "missed turn" test uses maneuver 3 and a 600 s window: the fixture's
   first turn only has a 30 m dead end to miss it into.
 - French keeps "Serrez à gauche/droite", the usual GPS wording.
