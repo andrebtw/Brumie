@@ -25,6 +25,7 @@
 //! never joins itself: if the thread drops the last handle, the
 //! navigator's drop runs on it and only sets the flag.
 
+use brumie_core::nav::Fix;
 use brumie_core::routing::Graph;
 use brumie_host::sim::{GpsQuality, SimCar, SimTurn, TIME_SPEEDS};
 use brumie_host::{DriveView, LoadedPack, RoutingWorkers};
@@ -115,6 +116,12 @@ impl SimTrip {
         self.clock.at(wall_ms)
     }
 
+    /// The simulated time the car was driven up to: behind [`Self::now_ms`]
+    /// until the next tick.
+    pub(crate) fn driven_ms(&self) -> u64 {
+        self.car.now_ms()
+    }
+
     /// False once arrived, or once the path ended and its last fixes had
     /// [`FINISH_GRACE_S`] simulated seconds to arrive (a dead end after a
     /// wrong turn never arrives): the car stops, only the clock runs.
@@ -133,14 +140,14 @@ impl SimTrip {
     }
 
     /// One tick at `wall_ms`: follows a new route, advances the car to the
-    /// simulated clock and feeds its fix to `view`. True when a fix came.
+    /// simulated clock and feeds its fix to `view`. The fix, when one came.
     pub(crate) fn tick(
         &mut self,
         pack: &LoadedPack,
         view: &mut DriveView,
         workers: &RoutingWorkers,
         wall_ms: u64,
-    ) -> bool {
+    ) -> Option<Fix> {
         if self.car.needs_follow(&view.state())
             && let Some(src) = pack.routing()
         {
@@ -159,17 +166,15 @@ impl SimTrip {
         let dt_s = target.saturating_sub(car_ms) as f64 / 1000.0;
         if !self.moving(view) {
             self.car.sim().idle(dt_s);
-            return false;
+            return None;
         }
         let fix = self.car.sim().advance(dt_s);
         if self.car.sim().finished() && self.finished_at_ms.is_none() {
             self.finished_at_ms = Some(self.car.now_ms());
         }
-        let Some(fix) = fix else {
-            return false;
-        };
+        let fix = fix?;
         view.on_fix(&fix, workers);
-        true
+        Some(fix)
     }
 
     /// The time speed nearest `speed` among [`TIME_SPEEDS`] (the lower on
@@ -482,6 +487,50 @@ mod tests {
             n.sim_advance_ms(1000);
             assert_eq!(n.snapshot().unwrap().status, TripStatus::OnRoute);
         }
+        n.close();
+    }
+
+    /// The tunnel's silence shows, in simulated time, and ends with it.
+    #[test]
+    fn a_tunnel_loses_the_gps_at_every_time_speed() {
+        for speed in [1, 2, 4, 8, 16] {
+            let n = manual_trip();
+            n.sim_set_time_speed(speed).expect("simulated");
+            for _ in 0..200 / speed {
+                n.sim_advance_ms(50);
+                let s = n.snapshot().unwrap();
+                assert_ne!(s.status, TripStatus::GpsLost, "x{speed}, no tunnel");
+            }
+            while n.sim_cycle_gps().expect("simulated") != SimGps::Tunnel {}
+            let start = n.sim_now_ms().unwrap();
+            let step = |until: TripStatus| {
+                loop {
+                    n.sim_advance_ms(50);
+                    let s = n.snapshot().unwrap();
+                    let t = n.sim_now_ms().unwrap() - start;
+                    if (s.status == TripStatus::GpsLost) == (until == TripStatus::GpsLost) {
+                        return (t, s);
+                    }
+                    assert!(t <= 20_000, "x{speed}: never {until:?}");
+                }
+            };
+            let (t, s) = step(TripStatus::GpsLost);
+            assert_eq!(s.speed_kmh, None);
+            assert!((4000..=6000).contains(&t), "x{speed}: lost after {t} ms");
+            let (t, s) = step(TripStatus::OnRoute);
+            assert!(s.speed_kmh.is_some());
+            assert!((9000..=12_000).contains(&t), "x{speed}: back after {t} ms");
+            n.close();
+        }
+    }
+
+    /// A stalled simulator thread is not a tunnel: its car did not move.
+    #[test]
+    fn a_stalled_simulator_has_not_lost_its_gps() {
+        let n = manual_trip();
+        n.sim_set_time_speed(16).expect("simulated");
+        n.advance_clock_ms(60_000);
+        assert_eq!(n.snapshot().unwrap().status, TripStatus::OnRoute);
         n.close();
     }
 

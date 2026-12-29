@@ -24,7 +24,7 @@ sealed interface CardContent {
 }
 
 fun cardContent(s: TripSnapshot): CardContent = when (s.status) {
-    TripStatus.WAITING_FOR_FIX -> CardContent.Message(R.string.drive_waiting)
+    TripStatus.WAITING_FOR_FIX, TripStatus.GPS_LOST -> CardContent.Message(R.string.drive_waiting)
     TripStatus.REROUTING -> CardContent.Message(R.string.drive_rerouting)
     TripStatus.ARRIVED -> CardContent.Message(R.string.turn_arrive)
     // Just off the route, the turn stays until a new route is asked for.

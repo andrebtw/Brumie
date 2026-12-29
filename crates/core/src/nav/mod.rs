@@ -163,6 +163,18 @@ pub struct Fix {
     pub time_ms: u64,
 }
 
+impl Fix {
+    /// A position good enough to follow: finite, in range and with an
+    /// accuracy of at most [`HOLD_ACCURACY_M`]. Any other fix is held.
+    pub fn is_usable(&self) -> bool {
+        // `abs` of NaN is NaN, which fails both comparisons; a NaN
+        // accuracy is in no range.
+        self.pos.lon.abs() <= 180.0
+            && self.pos.lat.abs() <= 90.0
+            && (0.0..=HOLD_ACCURACY_M).contains(&self.accuracy_m)
+    }
+}
+
 impl fmt::Debug for Fix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fix")
@@ -870,13 +882,7 @@ impl NavSession {
 /// Whether `fix` is held: a position or accuracy that is not usable, or a
 /// time before the last fix's.
 fn held(fix: &Fix, last_fix_ms: Option<u64>) -> bool {
-    let a = fix.accuracy_m;
-    // `abs` of NaN is NaN, which fails both comparisons.
-    !(fix.pos.lon.abs() <= 180.0 && fix.pos.lat.abs() <= 90.0)
-        || !a.is_finite()
-        || a < 0.0
-        || a > HOLD_ACCURACY_M
-        || last_fix_ms.is_some_and(|t| fix.time_ms < t)
+    !fix.is_usable() || last_fix_ms.is_some_and(|t| fix.time_ms < t)
 }
 
 #[cfg(test)]

@@ -56,6 +56,9 @@ const DEFAULT_ACCURACY_M: f32 = 50.0;
 /// A fix older than this (s, trip clock) is no position: planning from it
 /// would start where the car no longer is. A running trip is unaffected.
 pub(crate) const STALE_FIX_S: f64 = 30.0;
+/// A trip without a usable fix for this long (s, trip clock) has lost its
+/// GPS: its speed and distances would look live but are not.
+pub(crate) const GPS_LOST_S: u64 = 5;
 
 /// A point on the map.
 #[derive(Clone, Copy, PartialEq, uniffi::Record)]
@@ -215,12 +218,15 @@ impl From<&Maneuver> for TurnInfo {
 /// Where a trip stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum TripStatus {
-    /// Started, no fix since.
+    /// Started, no usable fix since.
     WaitingForFix,
     OnRoute,
     OffRoute,
     Rerouting,
     Arrived,
+    /// No usable fix for [`GPS_LOST_S`]: the progress is old. The next
+    /// usable fix ends it.
+    GpsLost,
 }
 
 impl From<NavStatus> for TripStatus {
@@ -259,7 +265,7 @@ pub struct TripSnapshot {
     /// The maneuver after `turn`, and the distance between them.
     pub then_turn: Option<TurnInfo>,
     pub then_distance_m: f64,
-    /// `None`: unknown.
+    /// `None`: unknown, or without GPS ([`GPS_LOST_S`]).
     pub speed_kmh: Option<u16>,
     pub speed_limit_kmh: Option<u16>,
     pub remaining_m: f64,
@@ -367,8 +373,9 @@ enum PlanAnswer {
 /// A running trip.
 struct Running {
     view: DriveView,
-    /// A fix came since the trip started.
-    got_fix: bool,
+    /// The time (trip clock) of the last usable fix since the trip
+    /// started. The trip's progress ignores the others.
+    usable_fix_ms: Option<u64>,
     /// The route generation of the last frame drawn.
     drawn_generation: Option<u32>,
     /// The simulated car and clock of a simulated trip.
@@ -385,6 +392,34 @@ impl Running {
             return sim.now_ms(wall_ms);
         }
         wall_ms
+    }
+
+    /// Notes that the trip took `fix`.
+    fn took(&mut self, fix: &Fix) {
+        if fix.is_usable() {
+            self.usable_fix_ms = Some(fix.time_ms);
+        }
+    }
+
+    /// At `wall_ms`, a usable fix came in the last [`GPS_LOST_S`].
+    fn gps_alive(&self, wall_ms: u64) -> bool {
+        // Up to where the simulated car drove, not its clock: a stalled
+        // simulator is no tunnel.
+        #[cfg(feature = "sim-drive")]
+        let now = self.sim.as_ref().map_or(wall_ms, |sim| sim.driven_ms());
+        #[cfg(not(feature = "sim-drive"))]
+        let now = wall_ms;
+        self.usable_fix_ms
+            .is_some_and(|t| now.saturating_sub(t) < GPS_LOST_S * 1000)
+    }
+
+    fn status(&self, gps_alive: bool) -> TripStatus {
+        match self.view.state().status {
+            NavStatus::Arrived => TripStatus::Arrived,
+            _ if self.usable_fix_ms.is_none() => TripStatus::WaitingForFix,
+            _ if !gps_alive => TripStatus::GpsLost,
+            s => s.into(),
+        }
     }
 
     /// The car can still move (the puck glides).
@@ -706,6 +741,9 @@ impl Navigator {
                     if let Some(t) = s.trip.as_mut() {
                         // Route choices are never asked: nothing comes back.
                         let _ = t.view.accept(nav, &workers);
+                        // A failed toll reroute put the old choice back.
+                        let allowed = t.view.trip().options.tolls_allowed;
+                        s.tolls_allowed = allowed;
                     }
                 }
             }
@@ -752,9 +790,9 @@ impl Navigator {
         let State { trip, workers, .. } = s;
         if let (Some(t), Some(w)) = (trip.as_mut(), workers.as_ref())
             && let Some(sim) = t.sim.as_mut()
-            && sim.tick(self.pack.loaded(), &mut t.view, w, wall)
+            && let Some(fix) = sim.tick(self.pack.loaded(), &mut t.view, w, wall)
         {
-            t.got_fix = true;
+            t.took(&fix);
         }
     }
 
@@ -847,7 +885,7 @@ impl Navigator {
         // A simulated trip takes only the simulator's fixes.
         if let (Some(t), Some(w)) = (trip.as_mut().filter(|t| !t.simulated()), workers.as_ref()) {
             t.view.on_fix(&fix, w);
-            t.got_fix = true;
+            t.took(&fix);
         }
     }
 
@@ -987,7 +1025,7 @@ impl Navigator {
         };
         s.trip = Some(Running {
             view,
-            got_fix: false,
+            usable_fix_ms: None,
             drawn_generation: None,
             #[cfg(feature = "sim-drive")]
             sim,
@@ -1011,16 +1049,13 @@ impl Navigator {
     pub fn snapshot(&self) -> Option<TripSnapshot> {
         let s = self.lock();
         let t = s.trip.as_ref()?;
+        let gps_alive = t.gps_alive(self.now_ms());
         let state = t.view.state();
         let maneuvers = &t.view.route().maneuvers;
         let current = state.maneuver.and_then(|i| maneuvers.get(i as usize));
         let then = state.maneuver.and_then(|i| maneuvers.get(i as usize + 1));
         Some(TripSnapshot {
-            status: if t.got_fix {
-                state.status.into()
-            } else {
-                TripStatus::WaitingForFix
-            },
+            status: t.status(gps_alive),
             turn: current.map(TurnInfo::from),
             distance_to_turn_m: if current.is_some() {
                 state.distance_to_maneuver_m
@@ -1035,7 +1070,7 @@ impl Navigator {
             speed_kmh: t
                 .view
                 .last_speed_mps()
-                .filter(|v| *v >= 0.0)
+                .filter(|v| gps_alive && *v >= 0.0)
                 .map(|v| (v * 3.6).round().min(f32::from(u16::MAX)) as u16),
             speed_limit_kmh: (state.speed_limit_kmh > 0).then(|| u16::from(state.speed_limit_kmh)),
             remaining_m: state.remaining_m,
@@ -1598,6 +1633,146 @@ pub(crate) mod tests {
         assert!(!route.trip.options.tolls_allowed);
         n.start_trip(route, false).expect("starts");
         assert!(!n.snapshot().expect("a trip").tolls_allowed);
+        n.close();
+    }
+
+    /// A trip on the fixture, started, and its route's shape.
+    fn real_trip(n: &Arc<Navigator>) -> Vec<LonLat> {
+        let route = bounded({
+            let n = n.clone();
+            move || n.plan_fastest(Some(JAUDE), STATION)
+        })
+        .expect("a route");
+        n.start_trip(route.clone(), false).expect("starts");
+        route.route.shape.clone()
+    }
+
+    #[test]
+    fn a_trip_without_fixes_has_lost_its_gps() {
+        let n = nav();
+        let shape = real_trip(&n);
+        n.advance_clock_ms(60_000);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!(s.status, TripStatus::WaitingForFix, "no fix yet: not lost");
+        let (p, bearing) = along(&shape, 20.0);
+        n.on_fix(fix_at(p, bearing));
+        n.advance_clock_ms(4000);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::OnRoute, Some(36)));
+        n.advance_clock_ms(1000);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::GpsLost, None));
+        // The next fix brings everything back.
+        let (p, bearing) = along(&shape, 80.0);
+        n.on_fix(fix_at(p, bearing));
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::OnRoute, Some(36)));
+        assert!(s.turn.is_some());
+        n.close();
+    }
+
+    /// The driver sees the same frozen numbers as without a fix.
+    #[test]
+    fn unusable_fixes_do_not_keep_the_gps_alive() {
+        let n = nav();
+        let shape = real_trip(&n);
+        let (p, bearing) = along(&shape, 20.0);
+        let vague = GpsFix {
+            accuracy_m: Some(80.0),
+            ..fix_at(p, bearing)
+        };
+        n.on_fix(vague);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::WaitingForFix, None));
+        n.on_fix(fix_at(p, bearing));
+        assert_eq!(n.snapshot().unwrap().status, TripStatus::OnRoute);
+        for _ in 0..4 {
+            n.advance_clock_ms(1000);
+            n.on_fix(vague);
+            assert_eq!(n.snapshot().unwrap().status, TripStatus::OnRoute);
+        }
+        n.advance_clock_ms(1000);
+        n.on_fix(vague);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::GpsLost, None));
+        n.on_fix(fix_at(p, bearing));
+        assert_eq!(n.snapshot().unwrap().status, TripStatus::OnRoute);
+        n.close();
+    }
+
+    #[test]
+    fn an_arrived_trip_stays_arrived_without_gps() {
+        let n = nav();
+        let shape = real_trip(&n);
+        let end = GeoPoint::from(*shape.last().unwrap());
+        n.on_fix(fix_at(end, 0.0));
+        assert_eq!(n.snapshot().unwrap().status, TripStatus::Arrived);
+        n.advance_clock_ms(60_000);
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.status, s.speed_kmh), (TripStatus::Arrived, None));
+        n.close();
+    }
+
+    /// Options of the next plan's route.
+    fn next_plan_tolls(n: &Arc<Navigator>) -> bool {
+        bounded({
+            let n = n.clone();
+            move || n.plan_fastest(Some(JAUDE), STATION)
+        })
+        .expect("a route")
+        .trip
+        .options
+        .tolls_allowed
+    }
+
+    /// A trip whose toll alternative never comes: a toggle has to reroute.
+    fn trip_without_toll_alternative(fix: impl Fn(&[LonLat]) -> GpsFix) -> Arc<Navigator> {
+        let n = Navigator::with_options(
+            PackHandle::test_fixture(),
+            WorkerOptions {
+                bg_gate: Some(Gate::closed()),
+                ..WorkerOptions::default()
+            },
+        );
+        let shape = real_trip(&n);
+        n.on_fix(fix(&shape));
+        n
+    }
+
+    fn wait_for_trip(n: &Navigator, done: impl Fn(&TripSnapshot) -> bool) -> TripSnapshot {
+        let start = Instant::now();
+        loop {
+            let s = n.snapshot().expect("a trip");
+            if done(&s) {
+                return s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_toll_toggle_that_reroutes_sets_the_next_plan() {
+        let n = trip_without_toll_alternative(|shape| {
+            let (p, bearing) = along(shape, 20.0);
+            fix_at(p, bearing)
+        });
+        assert!(!n.toggle_tolls(), "not at once");
+        let s = wait_for_trip(&n, |s| s.generation == 1);
+        assert!(!s.tolls_allowed);
+        assert!(!next_plan_tolls(&n));
+        n.close();
+    }
+
+    /// The trip goes back to its old setting: the next plan too.
+    #[test]
+    fn a_failed_toll_toggle_leaves_the_next_plan_alone() {
+        // No road near the car: the reroute has no start.
+        let n = trip_without_toll_alternative(|_| fix_at(OUTSIDE, 0.0));
+        assert!(!n.toggle_tolls(), "not at once");
+        let s = wait_for_trip(&n, |s| s.tolls_allowed);
+        assert_eq!(s.generation, 0, "the same route");
+        assert!(next_plan_tolls(&n));
         n.close();
     }
 

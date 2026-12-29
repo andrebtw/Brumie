@@ -56,6 +56,8 @@ class DriveModelTest {
     @Test fun cardSaysWhyThereIsNoTurn() {
         fun message(s: TripSnapshot) = (cardContent(s) as CardContent.Message).text
         assertEquals(R.string.drive_waiting, message(snapshot(TripStatus.WAITING_FOR_FIX)))
+        // In a tunnel: no frozen distance.
+        assertEquals(R.string.drive_waiting, message(snapshot(TripStatus.GPS_LOST)))
         assertEquals(R.string.drive_rerouting, message(snapshot(TripStatus.REROUTING)))
         assertEquals(R.string.turn_arrive, message(snapshot(TripStatus.ARRIVED)))
         assertEquals(R.string.turn_continue, message(snapshot(TripStatus.ON_ROUTE, turn = null)))
@@ -85,7 +87,10 @@ class DriveModelTest {
     @Test fun thenChipOnlyNextToATurn() {
         assertEquals(arrive, thenTurn(snapshot(TripStatus.ON_ROUTE)))
         assertNull(thenTurn(snapshot(TripStatus.ON_ROUTE, then = null)))
-        for (status in listOf(TripStatus.WAITING_FOR_FIX, TripStatus.REROUTING, TripStatus.ARRIVED)) {
+        val without = listOf(
+            TripStatus.WAITING_FOR_FIX, TripStatus.GPS_LOST, TripStatus.REROUTING, TripStatus.ARRIVED,
+        )
+        for (status in without) {
             assertNull(thenTurn(snapshot(status)))
         }
     }
