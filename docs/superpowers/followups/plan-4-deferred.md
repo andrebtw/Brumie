@@ -616,3 +616,88 @@ OK; two asks, fixed in f16da0d:
   some things when zoomed far out (today the packer lifts POIs to z12 only,
   and below that the tiles hold places and roads). Candidates: lift the
   best POIs further (z11-z10, coarser grid), or other low-zoom content.
+
+## Plan 4.4a (first drive)
+
+Built on branch `plan-4-4a-first-drive` (Tasks 1-10, subagent-driven, every
+task reviewed). **The phone check (Task 11) is not finished**: the owner
+started using the phone during it, then adb went offline. No bug was found in
+the part that was checked, but the simulated drive was not checked and nothing
+was measured. The plan is not done until the list "Still to check" is.
+
+Phone, checked by Claude over wireless adb on 2026-12-29 (debug build of
+a924c2a, lifted Puy-de-Dôme pack, night, portrait):
+
+- Instrumented tests: 4 of 4 pass, `DriveFlowTest` included.
+- Search field: `imeOptions=0x3000006`, so the "no personalized learning" bit
+  (`0x1000000`) is set.
+- First Go without permission: Android's location prompt shows. After "Don't
+  allow", the place sheet says "Allow location to start a trip." and the
+  next Go asks again.
+- After "While using the app": "Waiting for GPS position", then a fix after
+  about 16 s (one try). Go then planned a route from it and opened the driving
+  screen. Standing still, the trip kept running and End went back to browsing.
+  Map not looked at, on purpose: it showed a real position.
+- `logcat` for that run: 47 lines from the app's process, none with a
+  coordinate, the search query or the picked place's name. The names of the
+  roads on the real route were not searched for. `uiautomator dump`, used by
+  the check itself, does write screen texts to `logcat` under its own process:
+  leave its lines out of this check, and clear the log afterwards.
+
+Still to check on the phone:
+- The simulated drive on a924c2a: violet route, puck and pin by day and night,
+  turn card, then chip, lanes, speed and limit, ETA panel, badges, ×8, wrong
+  turn and reroute time, toll switch both ways, recenter and the return to
+  follow after 8 s, screen on for 2 min, arrival, End back to north-up and
+  flat. Task 10 saw part of it at night in portrait, on an earlier build.
+- The follow view at steep pitch: `Camera::footprint` clamps corners that miss
+  the ground to the center, which could cut the far end of the route line.
+- The attribution next to the puck (made narrower in Task 10, not seen since).
+- Landscape, French, large font, background and return mid-trip, pack change.
+- Approximate location only; the 1 s and 5 s GPS intervals.
+
+Measurements still to take (method as in Plan 4.3b): frame times in follow mode
+at ×1 and ×8 with labels, frames stopping while the car stands still, and PSS
+while driving. **The 4.4 memory budget figure (spec §8) is therefore still
+open.**
+
+Rulings made during execution (owner can revert any):
+- R1: `crates/host` has a `test-gate` feature exposing the workers' test gate,
+  so that ffi tests can hold a routing job.
+- R2: `Navigator::close` is `shutdown()` in Kotlin (UniFFI already generates
+  `close()`).
+- R3: a fix older than 30 s counts as no position: Go says so. A running trip
+  is not affected.
+- R4: the app calls `recenter()` after starting a trip, since a new trip over
+  a running one does not go back to follow mode by itself.
+- R5: the search field asks the keyboard not to learn and opts out of
+  autofill. It is a request: a keyboard may ignore it.
+- R6: a Rust panic is caught in `NavSession`, so its text does not reach
+  `logcat`; `DriveFlowTest` waits for a real turn distance.
+- The "missed turn" test uses maneuver 3 and a 600 s window: the fixture's
+  first turn only has a 30 m dead end to miss it into.
+- French keeps "Serrez à gauche/droite", the usual GPS wording.
+- The turn before the destination says "Destination"; "You have arrived" is
+  for the arrival only.
+
+Carry-overs (not blocking):
+- For 4.4c: `scripts/check-apk.sh` refuses `FOREGROUND_SERVICE_LOCATION`;
+  allow it on purpose with the foreground service. A keyboard, font size or
+  language change recreates the activity and ends the trip.
+- A GPS that gives no speed is never held still, so its noise would keep the
+  map drawing while stopped.
+- `map.center()` takes the render lock on the main thread when a tap needs it.
+- The arrival time does not move on while the trip snapshots stay equal.
+- Search: the list keeps its scroll position on a new query, and the cursor is
+  at the start of the query after Back from a place.
+- Starting a trip on a route from another pack answers "no route", which
+  misleads.
+- Debug simulator: its clock can step back after a stall over 500 ms, and a
+  failed simulated start ends the trip that was running.
+- Test gaps: draining the navigator's jobs, toll toggle, exit number 0 and the
+  then turn in the ffi; `clip_by` with an empty route, one point or no margin;
+  dropping the `Navigator` without `shutdown()` while the simulator runs; two
+  simulator tests loop without a bound.
+- Code size: `host/src/sim.rs` is 1 201 lines, `ffi/src/nav.rs` 1 661.
+- French "Tournez fortement" is stiff ("franchement"?); exits past the 20th
+  read "21th" in English.
