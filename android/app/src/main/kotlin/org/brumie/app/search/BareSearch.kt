@@ -64,6 +64,7 @@ import org.brumie.app.drive.driveColors
 import org.brumie.app.nav.GpsSource
 import org.brumie.app.nav.NavSession
 import org.brumie.app.nav.formatDistance
+import org.brumie.app.nav.goBlocker
 import org.brumie.app.ui.NavViolet
 import org.brumie.ffi.GeoPoint
 import org.brumie.ffi.SearchHit
@@ -225,7 +226,8 @@ internal fun PlaceSheet(
     }
 
     fun drive() {
-        if (session.hasPosition()) plan(null) else message = R.string.drive_waiting
+        val blocker = goBlocker(gps.locationOn, session.hasPosition())
+        if (blocker == null) plan(null) else message = blocker
     }
 
     val ask = rememberLauncherForActivityResult(RequestMultiplePermissions()) { granted ->
@@ -239,12 +241,15 @@ internal fun PlaceSheet(
         }
     }
 
-    // The wait is over once there is a position: Go works now.
-    if (message == R.string.drive_waiting) {
+    // Says what is still missing, until Go works: location may be switched on meanwhile.
+    if (message == R.string.drive_waiting || message == R.string.gps_off) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
-        LaunchedEffect(session, lifecycle) {
+        LaunchedEffect(session, gps, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (!session.hasPosition()) delay(500)
+                while (true) {
+                    message = goBlocker(gps.locationOn, session.hasPosition()) ?: break
+                    delay(500)
+                }
                 message = null
             }
         }

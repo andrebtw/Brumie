@@ -64,7 +64,8 @@ private class FakeNavigator : NavigatorInterface {
 
 class NavSessionTest {
     private val nav = FakeNavigator()
-    private val session = NavSession(nav) { nav.events += "free"; nav.freed = true }
+    private var now = 1_000_000L
+    private val session = NavSession(nav, clock = { now }) { nav.events += "free"; nav.freed = true }
     private val center = GeoPoint(1.0, 2.0)
     private val fix = GpsFix(3.0, 4.0, null, null, null)
 
@@ -135,6 +136,25 @@ class NavSessionTest {
         nav.position = true
         session.search("a", center)
         assertEquals(GeoPoint(3.0, 4.0), nav.near)
+    }
+
+    /** The navigator's own clock stops while the phone sleeps: it still says the fix is fresh. */
+    @Test fun aFixFromBeforeASleepIsNoPosition() = runBlocking {
+        nav.position = true
+        session.onFix(fix)
+        now += 30_000
+        assertTrue(session.hasPosition())
+        now += 1
+        assertFalse(session.hasPosition())
+        session.search("a", center)
+        assertEquals(center, nav.near)
+        assertEquals(R.string.drive_waiting, session.go(null, center, false))
+        assertEquals("no trip", listOf("onFix"), nav.events)
+        // A simulated drive starts from the map: it needs no position.
+        assertNull(session.go(center, center, true))
+        session.onFix(fix)
+        assertTrue(session.hasPosition())
+        assertNull(session.go(null, center, false))
     }
 
     @Test fun blankQueryFindsNothing() = runBlocking {

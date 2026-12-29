@@ -32,6 +32,10 @@ class GpsSource(context: Context, private val onFix: (GpsFix) -> Unit) {
         get() = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
 
+    /** Location is switched on in the settings. */
+    val locationOn: Boolean
+        get() = context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
+
     /**
      * Asks for a fix every [intervalMs], replacing another interval. Does nothing without the
      * permission or a GPS: call it again once the permission is granted. A GPS switched off in

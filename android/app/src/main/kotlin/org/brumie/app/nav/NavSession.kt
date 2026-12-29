@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.nav
 
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,12 @@ import org.brumie.ffi.TripSnapshot
 private const val MAX_HITS = 20u
 
 /**
+ * An older fix is no position. As the navigator's own limit (`STALE_FIX_S`), whose clock stops
+ * while the phone sleeps.
+ */
+private const val MAX_FIX_AGE_MS = 30_000L
+
+/**
  * The navigator of one open pack, safe to call until and after the pack is closed.
  *
  * Main thread, except [onFix] (the GPS thread). [search] and [go] do their blocking part on
@@ -30,27 +37,34 @@ private const val MAX_HITS = 20u
 class NavSession(
     private val navigator: NavigatorInterface,
     private val background: CoroutineDispatcher = Dispatchers.Default,
+    /** Milliseconds since boot, sleep included. */
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val free: () -> Unit,
 ) {
     @Volatile
     private var closed = false
 
     @Volatile
-    private var lastFix: GpsFix? = null
+    private var lastFix: TimedFix? = null
+
+    private class TimedFix(val fix: GpsFix, val atMs: Long)
 
     fun onFix(fix: GpsFix) = call(Unit) {
-        lastFix = fix
+        lastFix = TimedFix(fix, clock())
         navigator.onFix(fix)
     }
 
     /** A fix recent enough to start from. */
-    fun hasPosition(): Boolean = call(false) { navigator.hasPosition() }
+    fun hasPosition(): Boolean = call(false) { !fixIsOld() && navigator.hasPosition() }
+
+    /** There is a fix, but too old to be where the car is. */
+    private fun fixIsOld(): Boolean = lastFix?.let { clock() - it.atMs > MAX_FIX_AGE_MS } == true
 
     /** Places matching [query], near the position if there is one, else near [center]. */
     suspend fun search(query: String, center: GeoPoint): List<SearchHit> {
         if (query.isBlank()) return emptyList()
         return withContext(background) {
-            val fix = lastFix?.takeIf { hasPosition() }
+            val fix = lastFix?.fix?.takeIf { hasPosition() }
             val near = if (fix != null) GeoPoint(fix.lon, fix.lat) else center
             call(emptyList()) { navigator.search(query, near, MAX_HITS) }
         }
@@ -62,6 +76,7 @@ class NavSession(
      * while planning, it starts nothing.
      */
     suspend fun go(from: GeoPoint?, to: GeoPoint, simulated: Boolean): Int? {
+        if (from == null && fixIsOld()) return R.string.drive_waiting
         var planned: PlannedRoute? = null
         return try {
             withContext(background) { planned = navigator.planFastest(from, to) }

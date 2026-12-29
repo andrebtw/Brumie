@@ -50,6 +50,7 @@
     <string name="search_planning">Finding a route…</string>
     <string name="gps_denied">Allow location to start a trip.</string>
     <string name="gps_approximate">Allow precise location to start a trip.</string>
+    <string name="gps_off">Turn on location to start a trip.</string>
     <string name="nav_err_no_routing">This map pack has no roads to navigate on.</string>
     <string name="nav_err_origin">No road near the start.</string>
     <string name="nav_err_destination">No road near this place.</string>

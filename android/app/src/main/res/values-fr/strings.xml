@@ -49,6 +49,7 @@
     <string name="search_planning">Calcul de l’itinéraire…</string>
     <string name="gps_denied">Autorisez la localisation pour démarrer un trajet.</string>
     <string name="gps_approximate">Autorisez la position exacte pour démarrer un trajet.</string>
+    <string name="gps_off">Activez la localisation pour démarrer un trajet.</string>
     <string name="nav_err_no_routing">Cette carte n’a pas de routes pour la navigation.</string>
     <string name="nav_err_origin">Aucune route près du départ.</string>
     <string name="nav_err_destination">Aucune route près de ce lieu.</string>
