@@ -1219,7 +1219,9 @@ fn hit_finds_the_icon_and_its_name() {
     assert_eq!(p.hit([540.0, b[1] - 20.0], SLOP), None, "20 px above");
     assert_eq!(p.hit([f32::NAN, 1000.0], SLOP), None);
     assert_eq!(p.hit([b[2] + 20.0, 1000.0], f32::INFINITY), None);
-    assert!(alloc::format!("{hit:?}").contains("<hidden>"));
+    let shown = alloc::format!("{hit:?}");
+    assert!(shown.contains("key: \"<hidden>\"") && shown.contains("world: \"<hidden>\""));
+    assert!(!shown.contains(&hit.key.to_string()));
 }
 
 #[test]

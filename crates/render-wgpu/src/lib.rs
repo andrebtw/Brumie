@@ -370,7 +370,7 @@ impl std::fmt::Debug for TappedLabel {
             .field("kind", &self.kind)
             .field("text", &"<hidden>")
             .field("pos", &"<hidden>")
-            .field("feature_id", &self.feature_id)
+            .field("feature_id", &"<hidden>")
             .finish()
     }
 }

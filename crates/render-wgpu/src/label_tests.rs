@@ -468,5 +468,6 @@ fn label_at_gives_text_and_id() {
     let t = tile_size(14) / 4096.0;
     assert!((hit.pos.x - p.x).abs() <= t && (hit.pos.y - p.y).abs() <= t);
     let shown = format!("{hit:?}");
-    assert!(shown.contains("<hidden>") && !shown.contains("Jaude"));
+    assert!(shown.contains("feature_id: \"<hidden>\""));
+    assert!(!shown.contains("Jaude") && !shown.contains("42"));
 }

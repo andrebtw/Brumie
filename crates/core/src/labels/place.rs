@@ -184,7 +184,7 @@ pub struct LabelHit {
 impl fmt::Debug for LabelHit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LabelHit")
-            .field("key", &self.key)
+            .field("key", &"<hidden>")
             .field("kind", &self.kind)
             .field("world", &"<hidden>")
             .finish()
