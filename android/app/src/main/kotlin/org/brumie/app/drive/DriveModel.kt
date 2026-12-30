@@ -2,6 +2,9 @@
 package org.brumie.app.drive
 
 import androidx.annotation.StringRes
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.coerceAtMost
+import androidx.compose.ui.unit.dp
 import org.brumie.app.R
 import org.brumie.app.nav.TextLine
 import org.brumie.app.nav.turnAction
@@ -12,6 +15,16 @@ import org.brumie.ffi.TurnInfo
 import org.brumie.ffi.TurnKind
 
 // What the driving screen shows for a trip snapshot. No Android and no drawing here.
+
+/** The width of the panels' column on a screen wider than high, [available] without the insets. */
+fun panelColumn(available: Dp): Dp = (available * 0.45f).coerceAtMost(400.dp)
+
+/**
+ * The middle of the map part nothing covers, as a fraction of the map's [width]: [left] and
+ * [right] are what the panels and the insets take at its sides.
+ */
+fun puckX(width: Dp, left: Dp, right: Dp): Double =
+    if (width > 0.dp) (((left + (width - right)) / 2) / width).toDouble() else 0.5
 
 /** What the card at the top says. */
 sealed interface CardContent {

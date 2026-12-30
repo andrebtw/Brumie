@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Heading-up follow camera for driving: the puck sits low and centered, the
+//! Heading-up follow camera for driving: the puck sits low, centered unless
+//! the UI covers one side ([`FollowCamera::set_puck_x`]), the
 //! map turns so the direction of travel points up, and the zoom follows speed
 //! and the next maneuver. Stepped once per frame; no allocation, no clock.
 
@@ -10,6 +11,8 @@ use crate::geo::WorldPoint;
 pub const FOLLOW_PITCH_DEG: f64 = 50.0;
 /// Where the puck sits on screen, as a fraction of the height from the top.
 pub const PUCK_SCREEN_Y: f64 = 0.75;
+/// How near a side edge the puck may sit, as a fraction of the width.
+const PUCK_EDGE_X: f64 = 0.1;
 /// Time constant of the zoom smoothing.
 pub const FOLLOW_ZOOM_TAU_S: f64 = 1.0;
 /// Time constant of the bearing smoothing.
@@ -45,9 +48,20 @@ pub struct FollowInput {
 /// Follow camera state: the puck's screen point, which glides from where it
 /// was to its place low on the screen. Zoom, bearing and pitch are read from
 /// the camera itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FollowCamera {
     puck_px: Option<[f64; 2]>,
+    /// Where the puck sits across the screen, as a fraction of the width.
+    puck_x: f64,
+}
+
+impl Default for FollowCamera {
+    fn default() -> Self {
+        FollowCamera {
+            puck_px: None,
+            puck_x: 0.5,
+        }
+    }
 }
 
 impl core::fmt::Debug for FollowInput {
@@ -101,6 +115,33 @@ impl FollowCamera {
         Self::default()
     }
 
+    /// Puts the puck at `fraction` of the screen width from the left (0.5 at
+    /// first), at most to a tenth of the width from an edge; the next steps
+    /// glide there. A NaN counts as 0.5.
+    pub fn set_puck_x(&mut self, fraction: f64) {
+        self.puck_x = if fraction.is_nan() {
+            0.5
+        } else {
+            fraction.clamp(PUCK_EDGE_X, 1.0 - PUCK_EDGE_X)
+        };
+    }
+
+    /// The puck's place on `camera`'s screen, in px.
+    fn target_px(&self, camera: &Camera) -> [f64; 2] {
+        [
+            self.puck_x * f64::from(camera.width),
+            PUCK_SCREEN_Y * f64::from(camera.height),
+        ]
+    }
+
+    /// The bearing that draws the road ahead straight up from the puck.
+    /// Parallel lines meet above the screen center on a tilted map, so with
+    /// the puck beside the center the view turns a little away from the
+    /// heading: the lines along the heading then meet above the puck.
+    fn bearing_goal(&self, camera: &Camera, heading_deg: f32) -> f64 {
+        f64::from(heading_deg) - camera.upright_offset_deg(self.target_px(camera)[0])
+    }
+
     /// Forgets the puck's screen point, so the next step glides in again.
     /// Call it when follow mode is entered.
     pub fn reset(&mut self) {
@@ -116,16 +157,13 @@ impl FollowCamera {
             return false;
         };
         let pose = camera.pose();
-        let target = [
-            0.5 * f64::from(camera.width),
-            PUCK_SCREEN_Y * f64::from(camera.height),
-        ];
+        let target = self.target_px(camera);
         let zoom_ok =
             libm::fabs(pose.zoom - follow_zoom(input.speed_mps, input.distance_to_maneuver_m))
                 < 0.005;
         let bearing_ok = !input.heading_deg.is_finite() || {
             let diff = libm::fabs(libm::fmod(
-                f64::from(input.heading_deg) - pose.bearing_deg,
+                self.bearing_goal(camera, input.heading_deg) - pose.bearing_deg,
                 360.0,
             ));
             diff.min(360.0 - diff) < 0.05
@@ -149,7 +187,10 @@ impl FollowCamera {
         let zoom = pose.zoom + (zoom_goal - pose.zoom) * blend(dt, FOLLOW_ZOOM_TAU_S);
 
         let bearing = if input.heading_deg.is_finite() {
-            let diff = libm::fmod(f64::from(input.heading_deg) - pose.bearing_deg, 360.0);
+            let diff = libm::fmod(
+                self.bearing_goal(camera, input.heading_deg) - pose.bearing_deg,
+                360.0,
+            );
             let delta = if diff > 180.0 {
                 diff - 360.0
             } else if diff < -180.0 {
@@ -165,10 +206,7 @@ impl FollowCamera {
         let enter = blend(dt, FOLLOW_ENTER_TAU_S);
         let pitch = pose.pitch_deg + (FOLLOW_PITCH_DEG - pose.pitch_deg) * enter;
 
-        let target = [
-            0.5 * f64::from(camera.width),
-            PUCK_SCREEN_Y * f64::from(camera.height),
-        ];
+        let target = self.target_px(camera);
         let from = match self.puck_px {
             Some(p) => p,
             None => match camera.world_to_screen(input.puck) {
@@ -310,6 +348,55 @@ mod tests {
             (x - tx).abs() < 1.0 && (y - ty).abs() < 1.0,
             "puck at ({x}, {y}) px, want ({tx}, {ty})"
         );
+    }
+
+    /// With the puck beside the center it settles there, and the road ahead
+    /// still goes straight up the screen.
+    #[test]
+    fn puck_beside_the_center_keeps_the_road_upright() {
+        for (fraction, heading) in [(0.72, 0.0_f32), (0.72, 215.0), (0.3, 80.0), (0.5, 80.0)] {
+            let mut c = cam();
+            (c.width, c.height) = (2340, 1080);
+            c.pixel_ratio = 3.0;
+            let mut f = FollowCamera::new();
+            f.set_puck_x(fraction);
+            let i = input(heading);
+            run(&mut c, &mut f, &i, 9.0);
+            assert!(f.settled(&c, &i));
+            let tx = (fraction * 2340.0) as f32;
+            let [x, y] = c.world_to_screen(i.puck).expect("puck on screen");
+            assert!(
+                (x - tx).abs() < 1.0 && (y - 810.0).abs() < 1.0,
+                "({x}, {y})"
+            );
+            // Points of a straight road along the heading.
+            let (s, k) = f64::from(heading).to_radians().sin_cos();
+            for d in [1e-6, 3e-6, 1e-5] {
+                let ahead = WorldPoint {
+                    x: i.puck.x + d * s,
+                    y: i.puck.y - d * k,
+                };
+                let [ax, ay] = c.world_to_screen(ahead).expect("ahead on screen");
+                assert!(ay < y - 5.0, "ahead is up");
+                assert!((ax - x).abs() < 2.0, "at {fraction}: leans {} px", ax - x);
+            }
+        }
+    }
+
+    #[test]
+    fn bad_puck_places_are_safe() {
+        for (given, want) in [
+            (f64::NAN, 0.5),
+            (-3.0, 0.1),
+            (f64::INFINITY, 0.9),
+            (0.7, 0.7),
+        ] {
+            let mut f = FollowCamera::new();
+            f.set_puck_x(given);
+            assert_eq!(f.puck_x, want);
+            f.reset();
+            assert_eq!(f.puck_x, want, "kept when follow mode is entered again");
+        }
     }
 
     #[test]

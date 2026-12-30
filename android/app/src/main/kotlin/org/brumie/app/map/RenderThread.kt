@@ -141,6 +141,12 @@ class RenderThread(
         requestFrame()
     }
 
+    /** Where the car sits across the map in follow mode, a fraction of its width. Any thread. */
+    fun setPuckX(fraction: Double) {
+        handler.post { if (!closed) guarded("setPuckX") { map.setPuckX(fraction) } }
+        requestFrame()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         vote?.attach(holder.surface)
         val id = NativeWindows.acquire(holder.surface)

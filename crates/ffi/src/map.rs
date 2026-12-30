@@ -296,6 +296,9 @@ struct Inner {
     drive: DriveMode,
     /// UI over the map that labels keep clear of, `[x0, y0, x1, y1]` px.
     covered: Vec<[f32; 4]>,
+    /// Where the puck sits across the screen in follow mode (fraction of
+    /// the width). Not in `drive`: it outlives a trip.
+    puck_x: f64,
     /// Errors the device reports on its own; shared with every device made.
     gpu_errors: Arc<GpuErrors>,
     // Field order is drop order: the surface goes before the device.
@@ -455,6 +458,7 @@ impl MapView {
                 detail: Detail::Browsing,
                 drive: DriveMode::default(),
                 covered: Vec::new(),
+                puck_x: 0.5,
                 gpu_errors: GpuErrors::new(),
                 surface: None,
                 gpu: None,
@@ -500,6 +504,15 @@ impl MapView {
 
     pub fn set_dark(&self, dark: bool) {
         self.lock().dark = dark;
+    }
+
+    /// Where the car sits across the screen while the map follows it, as a
+    /// fraction of the width from the left (0.5 at first): the middle of the
+    /// part no panel covers. The map glides there. Kept between trips.
+    pub fn set_puck_x(&self, fraction: f64) {
+        let mut inner = self.lock();
+        inner.puck_x = fraction;
+        inner.last_drawn = None;
     }
 
     /// The UI drawn over the map (status bar, buttons, attribution), in
@@ -752,6 +765,7 @@ impl Inner {
         if self.drive.following
             && let Some(input) = frame.follow
         {
+            self.drive.follow.set_puck_x(self.puck_x);
             self.drive.follow.step(&mut self.camera, &input, dt_s);
             camera_busy = !self.drive.follow.settled(&self.camera, &input);
         }
@@ -1553,6 +1567,27 @@ mod tests {
             let pitch = d.m.camera_pitch();
             assert!((pitch - FOLLOW_PITCH_DEG).abs() < 0.5, "pitch {pitch}");
             assert!(matches!(d.m.lock().detail, Detail::Driving));
+        }
+
+        #[test]
+        fn the_puck_moves_beside_the_panels() {
+            let mut d = Drive::start();
+            d.m.set_puck_x(0.7);
+            d.n.on_fix(d.fix(20.0, 0.0));
+            d.run(6.0);
+            let place = |m: &MapView, n: &Navigator| {
+                let camera = m.lock().camera;
+                let puck = n.drive_frame(&camera, false).unwrap().overlay.puck;
+                let [x, _] = camera.world_to_screen(puck.expect("a puck").pos).unwrap();
+                f64::from(x) / f64::from(camera.width)
+            };
+            let x = place(&d.m, &d.n);
+            assert!((x - 0.7).abs() < 0.01, "at {x}");
+            // Back to the middle mid-trip, as after a rotation.
+            d.m.set_puck_x(0.5);
+            d.run(6.0);
+            let x = place(&d.m, &d.n);
+            assert!((x - 0.5).abs() < 0.01, "at {x}");
         }
 
         #[test]

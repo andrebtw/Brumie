@@ -195,6 +195,16 @@ impl Camera {
         (lx * cb + ly * sb, -lx * sb + ly * cb)
     }
 
+    /// How far (degrees, positive = clockwise on the ground) from the bearing
+    /// a ground direction must point to run straight up the screen at screen
+    /// column `x_px`. Parallel lines of a tilted map meet above the screen
+    /// center, so beside it this is not 0; it is at pitch 0.
+    pub fn upright_offset_deg(&self, x_px: f64) -> f64 {
+        let (hx, _) = self.half();
+        let (_, (_, st)) = self.trig();
+        libm::atan((x_px - hx) * st / self.eye_distance()).to_degrees()
+    }
+
     /// Projective depth `W = (D - y sin(pitch)) / D` of a ground point:
     /// above 1 beyond the screen center (top), below 1 nearer (bottom),
     /// 1.0 everywhere at pitch 0.

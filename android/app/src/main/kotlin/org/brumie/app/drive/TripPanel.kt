@@ -44,7 +44,10 @@ import org.brumie.app.nav.formatDistance
 import org.brumie.app.nav.formatDuration
 import org.brumie.ffi.TripSnapshot
 
-/** Arrival time, what is left, End, and what the app does not do with the trip. */
+/**
+ * Arrival time, what is left, End, and what the app does not do with the trip: that last part
+ * is left out when [compact], on a low screen.
+ */
 @Composable
 internal fun TripPanel(
     trip: TripSnapshot,
@@ -52,6 +55,7 @@ internal fun TripPanel(
     locale: Locale,
     onEnd: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -62,7 +66,7 @@ internal fun TripPanel(
         Column(
             Modifier
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-                .padding(horizontal = 21.dp, vertical = 15.dp),
+                .padding(horizontal = 21.dp, vertical = if (compact) 9.dp else 15.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -82,7 +86,7 @@ internal fun TripPanel(
                     )
                 }
             }
-            FlowRow(
+            if (!compact) FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.drive
 
+import androidx.compose.ui.unit.dp
 import org.brumie.app.R
 import org.brumie.app.nav.TextLine
 import org.brumie.app.nav.turnAction
@@ -153,5 +154,17 @@ class DriveModelTest {
 
     @Test fun cardNeverPrintsTheRoad() {
         assertFalse(cardContent(snapshot(TripStatus.ON_ROUTE)).toString().contains("Blatin"))
+    }
+
+    @Test fun theCarSitsInTheMiddleOfTheFreeMap() {
+        assertEquals(0.5, puckX(780.dp, 0.dp, 0.dp), 1e-6)
+        // A 340 dp column after a 40 dp cutout, nothing on the right.
+        assertEquals(580.0 / 780, puckX(780.dp, 380.dp, 0.dp), 1e-6)
+        assertEquals(0.5, puckX(0.dp, 0.dp, 0.dp), 1e-6)
+    }
+
+    @Test fun thePanelsLeaveMoreThanHalfOfAWideScreen() {
+        assertEquals(351f, panelColumn(780.dp).value, 0.01f)
+        assertEquals(400f, panelColumn(1200.dp).value, 0.01f)
     }
 }

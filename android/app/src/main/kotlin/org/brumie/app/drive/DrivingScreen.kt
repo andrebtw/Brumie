@@ -3,6 +3,7 @@ package org.brumie.app.drive
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
@@ -26,6 +28,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -46,8 +50,8 @@ private const val REFRESH_MS = 250L
 
 /**
  * The running trip of [session], over the map: turn card, then chip and toll switch at the top,
- * speed, attribution and the trip panel at the bottom. On a screen wider than high the two
- * groups sit side by side. [onEnded] once no trip runs any more. The screen stays on.
+ * speed, attribution and the trip panel at the bottom. On a screen wider than high the card and
+ * the panel share a column on the left, and the car sits in the middle of the map beside it. [onEnded] once no trip runs any more. The screen stays on.
  */
 @Composable
 internal fun DrivingScreen(
@@ -114,6 +118,7 @@ internal fun DrivingScreen(
             frames.requestFrame()
             ended()
         },
+        onPuckX = frames::setPuckX,
     )
 }
 
@@ -127,65 +132,113 @@ private fun DrivingLayout(
     onToggleTolls: () -> Unit,
     onRecenter: () -> Unit,
     onEnd: () -> Unit,
+    onPuckX: (Double) -> Unit,
 ) {
     val colors = driveColors(isSystemInDarkTheme())
     val locale = LocalConfiguration.current.locales[0]
-    BoxWithConstraints(
-        Modifier.fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
-    ) {
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val insets = WindowInsets.safeDrawing
+    val left = with(density) { insets.getLeft(this, direction).toDp() }
+    val right = with(density) { insets.getRight(this, direction).toDp() }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight
-        val width = if (wide) 0.5f else 1f
-        // The puck stays in the middle, just above the panel: on a high screen the attribution
-        // wraps beside it.
-        val attributionWidth = if (wide) Dp.Infinity else maxWidth * 0.43f
-        Column(
-            Modifier.align(Alignment.TopStart)
-                .fillMaxWidth(width)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                .padding(15.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            TurnCard(cardContent(trip), locale, Modifier.coversMap(covered))
-            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    thenTurn(trip)?.let {
-                        ThenChip(it, trip.thenDistanceM, locale, Modifier.coversMap(covered))
+        val free = maxWidth - left - right
+        val column = if (wide) panelColumn(free) else 0.dp
+        val puckX = if (wide) puckX(maxWidth, left + column, right) else 0.5
+        LaunchedEffect(puckX) { onPuckX(puckX) }
+        Box(Modifier.fillMaxSize().windowInsetsPadding(insets.only(WindowInsetsSides.Horizontal))) {
+            // On a high screen the attribution wraps beside the puck, which is in the middle.
+            val attributionWidth = if (wide) Dp.Infinity else free * 0.43f
+            val sim: @Composable () -> Unit =
+                { SimPanel(trip, session, colors, Modifier.coversMap(covered)) }
+            val turn: @Composable (Modifier) -> Unit = { modifier ->
+                Column(
+                    modifier
+                        .windowInsetsPadding(insets.only(WindowInsetsSides.Top))
+                        .padding(if (wide) 9.dp else 15.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    TurnCard(cardContent(trip), locale, Modifier.coversMap(covered), compact = wide)
+                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                            thenTurn(trip)?.let {
+                                ThenChip(it, trip.thenDistanceM, locale, Modifier.coversMap(covered))
+                            }
+                            if (!wide) sim()
+                        }
+                        TollSwitch(trip.tollsAllowed, colors, onToggleTolls, Modifier.coversMap(covered))
                     }
-                    SimPanel(trip, session, colors, Modifier.coversMap(covered))
                 }
-                TollSwitch(trip.tollsAllowed, colors, onToggleTolls, Modifier.coversMap(covered))
+            }
+            val status: @Composable () -> Unit = {
+                StatusRow(trip, covered, attribution, attributionWidth, recenter, onRecenter)
+            }
+            if (wide) {
+                // Everything to read or tap on the left; the road ahead of the car stays clear.
+                turn(Modifier.align(Alignment.TopStart).width(column))
+                TripPanel(
+                    trip, colors, locale, onEnd,
+                    Modifier.align(Alignment.BottomStart).width(column).coversMap(covered),
+                    compact = true,
+                )
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .padding(start = column)
+                        .windowInsetsPadding(insets.only(WindowInsetsSides.Bottom)),
+                ) { status() }
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .windowInsetsPadding(insets.only(WindowInsetsSides.Top))
+                        .padding(9.dp),
+                ) { sim() }
+            } else {
+                turn(Modifier.align(Alignment.TopStart).fillMaxWidth())
+                Column(Modifier.align(Alignment.BottomEnd).fillMaxWidth()) {
+                    status()
+                    TripPanel(trip, colors, locale, onEnd, Modifier.coversMap(covered))
+                }
             }
         }
-        Column(Modifier.align(Alignment.BottomEnd).fillMaxWidth(width)) {
-            Row(
-                Modifier.padding(start = 15.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                ) {
-                    SpeedDisc(trip.speedKmh, colors, Modifier.coversMap(covered))
-                    trip.speedLimitKmh?.let { LimitDisc(it, Modifier.coversMap(covered)) }
-                }
-                Column(
-                    Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(9.dp),
-                    horizontalAlignment = Alignment.End,
-                ) {
-                    if (recenter) {
-                        RecenterButton(
-                            colors,
-                            onRecenter,
-                            Modifier.padding(end = 15.dp).coversMap(covered),
-                        )
-                    }
-                    Attribution(attribution, Modifier.widthIn(max = attributionWidth).coversMap(covered))
-                }
+    }
+}
+
+/** Speed and limit at the start, recenter button and attribution at the end. */
+@Composable
+private fun StatusRow(
+    trip: TripSnapshot,
+    covered: CoveredAreas,
+    attribution: String,
+    attributionWidth: Dp,
+    recenter: Boolean,
+    onRecenter: () -> Unit,
+) {
+    val colors = driveColors(isSystemInDarkTheme())
+    Row(
+        Modifier.padding(start = 15.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            SpeedDisc(trip.speedKmh, colors, Modifier.coversMap(covered))
+            trip.speedLimitKmh?.let { LimitDisc(it, Modifier.coversMap(covered)) }
+        }
+        Column(
+            Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+            horizontalAlignment = Alignment.End,
+        ) {
+            if (recenter) {
+                RecenterButton(
+                    colors,
+                    onRecenter,
+                    Modifier.padding(end = 15.dp).coversMap(covered),
+                )
             }
-            TripPanel(trip, colors, locale, onEnd, Modifier.coversMap(covered))
+            Attribution(attribution, Modifier.widthIn(max = attributionWidth).coversMap(covered))
         }
     }
 }

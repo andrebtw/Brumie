@@ -33,9 +33,17 @@ import org.brumie.app.ui.NavViolet
 import org.brumie.ffi.LaneInfo
 import org.brumie.ffi.TurnInfo
 
-/** The next turn, or why there is none. Violet by day and by night. */
+/**
+ * The next turn, or why there is none. Violet by day and by night. [compact] on a low screen:
+ * less padding, and one line for the road when there are lanes to show.
+ */
 @Composable
-internal fun TurnCard(content: CardContent, locale: Locale, modifier: Modifier = Modifier) {
+internal fun TurnCard(
+    content: CardContent,
+    locale: Locale,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
     Surface(
         // One element for a screen reader.
         modifier = modifier.fillMaxWidth().testTag("turn_card").semantics(mergeDescendants = true) {},
@@ -43,17 +51,17 @@ internal fun TurnCard(content: CardContent, locale: Locale, modifier: Modifier =
         color = NavViolet,
         contentColor = Color.White,
     ) {
-        Column(Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
+        Column(Modifier.padding(horizontal = 18.dp, vertical = if (compact) 9.dp else 15.dp)) {
             when (content) {
                 is CardContent.Message -> CardText(stringResource(content.text))
-                is CardContent.Turn -> TurnContent(content, locale)
+                is CardContent.Turn -> TurnContent(content, locale, compact)
             }
         }
     }
 }
 
 @Composable
-private fun TurnContent(content: CardContent.Turn, locale: Locale) {
+private fun TurnContent(content: CardContent.Turn, locale: Locale, compact: Boolean) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -70,13 +78,14 @@ private fun TurnContent(content: CardContent.Turn, locale: Locale) {
             softWrap = false,
         )
     }
-    content.lines.forEach { CardText(it.resolve()) }
+    val lines = if (compact && content.turn.lanes.isNotEmpty()) 1 else 2
+    content.lines.forEach { CardText(it.resolve(), lines) }
     if (content.turn.lanes.isNotEmpty()) Lanes(content.turn.lanes)
 }
 
 @Composable
-private fun CardText(text: String) {
-    Text(text, style = driveText(20.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+private fun CardText(text: String, maxLines: Int = 2) {
+    Text(text, style = driveText(20.sp), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 /** The lanes before the turn, narrower when there are too many for the card. */

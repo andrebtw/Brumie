@@ -154,7 +154,9 @@ fn fill_only(path: &Path, color: Rgba, out: &mut TileMesh) {
 }
 
 /// The puck of `p` in screen px, or an empty mesh when it is behind the
-/// camera or not finite. The arrow is turned by `heading - bearing`.
+/// camera or not finite. The arrow is turned by `heading - bearing`, less what
+/// a tilted map leans beside the screen center: on a road drawn straight up
+/// the screen it points straight up.
 pub(crate) fn puck_mesh(camera: &Camera, p: Puck, fill: Rgba) -> TileMesh {
     let mut mesh = TileMesh::default();
     let Some(at) = camera.world_to_screen(p.pos) else {
@@ -165,7 +167,8 @@ pub(crate) fn puck_mesh(camera: &Camera, p: Puck, fill: Rgba) -> TileMesh {
     } else {
         0.0
     };
-    let turn = ((heading - camera.effective_bearing()).to_radians()) as f32;
+    let upright = camera.effective_bearing() + camera.upright_offset_deg(f64::from(at[0]));
+    let turn = ((heading - upright).to_radians()) as f32;
     let (s, c) = turn.sin_cos();
     let k = camera.effective_pixel_ratio() as f32;
     let pts = PUCK.map(|[x, y]| [at[0] + (x * c - y * s) * k, at[1] + (x * s + y * c) * k]);
@@ -262,10 +265,8 @@ mod tests {
     #[test]
     fn puck_turns_with_heading_minus_bearing() {
         let cam = camera(90.0, 40.0);
-        let pos = WorldPoint {
-            x: 0.5001,
-            y: 0.5002,
-        };
+        // On the screen's center line.
+        let pos = WorldPoint { x: 0.5001, y: 0.5 };
         let at = cam.world_to_screen(pos).unwrap();
         // Heading 90 under bearing 90: the arrow points up the screen.
         let up = puck_mesh(
@@ -306,6 +307,43 @@ mod tests {
             .fold(blue[0], |a, &p| if p[0] > a[0] { p } else { a });
         assert!((tip[1] - at[1]).abs() < 0.01);
         assert!((tip[0] - at[0] - 15.0).abs() < 0.01);
+    }
+
+    /// Beside the center of a tilted map, a road drawn straight up the screen
+    /// has an arrow that points straight up too.
+    #[test]
+    fn puck_beside_the_center_points_up_its_upright_road() {
+        let cam = camera(0.0, 50.0);
+        let pos = WorldPoint {
+            x: 0.500_005,
+            y: 0.500_005,
+        };
+        let at = cam.world_to_screen(pos).unwrap();
+        assert!(at[0] > 250.0 && at[0] < 400.0, "beside the center");
+        let heading = cam.upright_offset_deg(f64::from(at[0]));
+        assert!(heading > 2.0, "{heading}");
+        let (s, k) = heading.to_radians().sin_cos();
+        let ahead = cam
+            .world_to_screen(WorldPoint {
+                x: pos.x + 1e-5 * s,
+                y: pos.y - 1e-5 * k,
+            })
+            .unwrap();
+        assert!((ahead[0] - at[0]).abs() < 0.1 && ahead[1] < at[1] - 50.0);
+        let mesh = puck_mesh(
+            &cam,
+            Puck {
+                pos,
+                heading_deg: heading as f32,
+            },
+            NAV_VIOLET,
+        );
+        let blue = blue_vertices(&mesh);
+        let tip = blue
+            .iter()
+            .fold(blue[0], |a, &p| if p[1] < a[1] { p } else { a });
+        assert!((tip[0] - at[0]).abs() < 0.05, "off {}", tip[0] - at[0]);
+        assert!((at[1] - tip[1] - 15.0).abs() < 0.05);
     }
 
     #[test]
