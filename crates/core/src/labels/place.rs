@@ -159,15 +159,36 @@ struct Cand {
 #[derive(Clone, Copy)]
 struct Label {
     key: u64,
+    kind: LabelKind,
+    /// The anchor on the ground.
+    world: WorldPoint,
     anchor: [f32; 2],
     opacity: f32,
     flipped: bool,
     placed: bool,
-    /// Range in `Placer::boxes` (empty when fading out); read by tests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Range in `Placer::boxes` (empty when fading out).
     boxes: (u32, u32),
     /// Position in the frame's placement order.
     seq: u32,
+}
+
+/// A label under a tap (see [`Placer::hit`]).
+#[derive(Clone, Copy, PartialEq)]
+pub struct LabelHit {
+    pub key: u64,
+    pub kind: LabelKind,
+    /// The label's anchor on the ground.
+    pub world: WorldPoint,
+}
+
+impl fmt::Debug for LabelHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LabelHit")
+            .field("key", &self.key)
+            .field("kind", &self.kind)
+            .field("world", &"<hidden>")
+            .finish()
+    }
 }
 
 /// Places labels frame after frame, remembering what it showed.
@@ -558,6 +579,8 @@ impl Placer {
         let seq = self.next.len() as u32;
         self.next.push(Label {
             key: c.key,
+            kind: c.kind,
+            world: cand.world,
             anchor: cand.anchor,
             opacity,
             flipped,
@@ -574,6 +597,46 @@ impl Placer {
             .iter()
             .take_while(|k| k.0 == key)
             .any(|k| dist(k.1, a) < max_px)
+    }
+
+    /// The place name or POI of the last placed frame under `at` (screen
+    /// px), its box grown by `slop_px`: a place name first (drawn on top),
+    /// then the nearest box center. Fading labels, street names, road
+    /// numbers and house numbers are never hit.
+    pub fn hit(&self, at: [f32; 2], slop_px: f32) -> Option<LabelHit> {
+        let slop = if slop_px.is_finite() {
+            slop_px.max(0.0)
+        } else {
+            0.0
+        };
+        let under = |b: &[f32; 4]| {
+            at[0] >= b[0] - slop
+                && at[0] <= b[2] + slop
+                && at[1] >= b[1] - slop
+                && at[1] <= b[3] + slop
+        };
+        // (below the names, distance to the box center, label)
+        let mut best: Option<(bool, f32, &Label)> = None;
+        for l in self.labels.iter().filter(|l| l.placed) {
+            let below = match l.kind {
+                LabelKind::Street | LabelKind::RoadRef | LabelKind::HouseNumber => continue,
+                k => Layer::of(k) != Layer::Names,
+            };
+            for b in &self.boxes[l.boxes.0 as usize..l.boxes.1 as usize] {
+                if !under(b) {
+                    continue;
+                }
+                let d = dist(at, [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+                if best.is_none_or(|(bb, bd, _)| (below, d) < (bb, bd)) {
+                    best = Some((below, d, l));
+                }
+            }
+        }
+        best.map(|(_, _, l)| LabelHit {
+            key: l.key,
+            kind: l.kind,
+            world: l.world,
+        })
     }
 
     /// Some label is fading (opacity strictly between 0 and 1).

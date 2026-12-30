@@ -347,6 +347,52 @@ impl Camera {
         }
     }
 
+    /// The pose, north up and flat, that shows the box from `min` to `max`
+    /// inside `free` (screen px `[x0, y0, x1, y1]`) less `padding_px`
+    /// logical px on each side, the box's center at the center of `free`.
+    /// The zoom is at most `max_zoom`, which a single point gets. An empty
+    /// or non-finite `free` counts as the whole screen.
+    pub fn pose_to_fit(
+        &self,
+        min: WorldPoint,
+        max: WorldPoint,
+        free: [f32; 4],
+        padding_px: f64,
+        max_zoom: f64,
+    ) -> CameraPose {
+        let usable = free.iter().all(|v| v.is_finite()) && free[2] > free[0] && free[3] > free[1];
+        let [x0, y0, x1, y1] = if usable {
+            free.map(f64::from)
+        } else {
+            [0.0, 0.0, f64::from(self.width), f64::from(self.height)]
+        };
+        let pad = if padding_px.is_finite() {
+            padding_px.max(0.0) * self.effective_pixel_ratio()
+        } else {
+            0.0
+        };
+        let (ax, ay) = (clamp_unit(min.x), clamp_unit(min.y));
+        let (bx, by) = (clamp_unit(max.x), clamp_unit(max.y));
+        // World units to screen px at zoom 0, per axis: the tighter one
+        // sets the zoom. A zero-width box gives no limit (infinity).
+        let room = |free: f64, world: f64| (free - 2.0 * pad).max(1.0) / world;
+        let fit = room(x1 - x0, (bx - ax).abs()).min(room(y1 - y0, (by - ay).abs()));
+        let zoom = libm::log2(fit / (256.0 * self.effective_pixel_ratio()));
+        let center = WorldPoint {
+            x: (ax + bx) / 2.0,
+            y: (ay + by) / 2.0,
+        };
+        let mut c = *self;
+        c.set_pose(CameraPose {
+            center,
+            zoom: zoom.min(max_zoom),
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        });
+        c.center = c.center_for_f64(center, [(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+        c.pose()
+    }
+
     /// Column-major matrix taking local px `(x, y, 1)`, with local px =
     /// `(p - center) * scale` (not rotated), to clip space `(x, y, w)`:
     /// clip x and y over w give normalized device coordinates (y up).
@@ -613,6 +659,87 @@ mod tests {
         let w = c.screen_to_world([123.0, 456.0]).unwrap();
         let s = c.world_to_screen(w).unwrap();
         assert!((s[0] - 123.0).abs() < 1e-2 && (s[1] - 456.0).abs() < 1e-2);
+    }
+
+    fn phone() -> Camera {
+        Camera {
+            pixel_ratio: 2.75,
+            ..cam(12.0, 1080, 2340)
+        }
+    }
+
+    /// `phone` moved to the pose fitting `min`..`max` into `free`.
+    fn fitted(min: WorldPoint, max: WorldPoint, free: [f32; 4]) -> Camera {
+        let mut c = phone();
+        c.bearing_deg = 70.0;
+        c.pitch_deg = 45.0;
+        let pose = c.pose_to_fit(min, max, free, 24.0, 17.0);
+        c.set_pose(pose);
+        c
+    }
+
+    fn mid(a: WorldPoint, b: WorldPoint) -> WorldPoint {
+        WorldPoint {
+            x: (a.x + b.x) / 2.0,
+            y: (a.y + b.y) / 2.0,
+        }
+    }
+
+    #[test]
+    fn fit_puts_both_corners_inside_the_free_part() {
+        let free = [0.0, 600.0, 1080.0, 1500.0];
+        let pad = 24.0 * 2.75;
+        // A wide box and a tall one.
+        for (dx, dy) in [(0.004, 0.001), (0.001, 0.004)] {
+            let min = WorldPoint { x: 0.508, y: 0.353 };
+            let max = WorldPoint {
+                x: min.x + dx,
+                y: min.y + dy,
+            };
+            let c = fitted(min, max, free);
+            assert_eq!((c.bearing_deg, c.pitch_deg), (0.0, 0.0));
+            let a = c.world_to_screen(min).unwrap();
+            let b = c.world_to_screen(max).unwrap();
+            assert!(a[0] >= pad - 0.5 && a[1] >= 600.0 + pad - 0.5, "{a:?}");
+            assert!(b[0] <= 1080.0 - pad + 0.5 && b[1] <= 1500.0 - pad + 0.5);
+            // As close as it fits: one side touches the padding.
+            assert!((a[0] - pad).abs() < 1.0 || (a[1] - 600.0 - pad).abs() < 1.0);
+            let m = c.world_to_screen(mid(min, max)).unwrap();
+            assert!(
+                (m[0] - 540.0).abs() < 1.0 && (m[1] - 1050.0).abs() < 1.0,
+                "{m:?}"
+            );
+            // The corners in any order.
+            assert_eq!(fitted(max, min, free), c);
+        }
+    }
+
+    #[test]
+    fn fit_of_a_point_uses_the_zoom_cap() {
+        let p = WorldPoint { x: 0.508, y: 0.353 };
+        let c = fitted(p, p, [0.0, 600.0, 1080.0, 1500.0]);
+        assert_eq!(c.zoom, 17.0);
+        let s = c.world_to_screen(p).unwrap();
+        assert!((s[0] - 540.0).abs() < 1.0 && (s[1] - 1050.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn fit_without_a_free_part_uses_the_screen() {
+        let min = WorldPoint { x: 0.508, y: 0.353 };
+        let max = WorldPoint { x: 0.512, y: 0.354 };
+        let whole = fitted(min, max, [0.0, 0.0, 1080.0, 2340.0]);
+        for free in [
+            [0.0; 4],
+            [0.0, 900.0, 1080.0, 900.0],
+            [500.0, 0.0, 100.0, 2340.0],
+            [0.0, f32::NAN, 1080.0, 1500.0],
+            [0.0, 0.0, f32::INFINITY, 1500.0],
+        ] {
+            assert_eq!(fitted(min, max, free), whole, "{free:?}");
+        }
+        // Padding wider than the free part still gives a usable zoom.
+        let c = fitted(min, max, [500.0, 1000.0, 520.0, 1020.0]);
+        assert!(c.zoom >= 0.0 && c.zoom < whole.zoom);
     }
 
     #[test]

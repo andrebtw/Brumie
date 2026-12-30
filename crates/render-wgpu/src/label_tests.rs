@@ -3,7 +3,6 @@
 //! fades and continuity across zoom crossings and style switches.
 
 use super::*;
-use brumie_core::geo::WorldPoint;
 use brumie_core::labels::extract;
 use brumie_core::mvt::{
     Feature, GeomType, Geometry, Layer, Polygon, Tile, Value, encode, encode_geometry,
@@ -402,4 +401,72 @@ fn route_keepouts_use_casing_width() {
     });
     let halves: Vec<f32> = r.keepouts.iter().map(|k| k.half_width_px).collect();
     assert_eq!(halves, vec![8.5, 6.0]);
+}
+
+/// One fuel station east of the center.
+struct Station;
+
+impl TileSource for Station {
+    fn tile(&self, id: TileId) -> Option<Vec<u8>> {
+        let poi = Layer {
+            name: "poi".into(),
+            extent: 4096,
+            keys: vec![
+                "class".into(),
+                "name".into(),
+                "rank".into(),
+                "subclass".into(),
+            ],
+            values: vec![
+                Value::String("fuel".into()),
+                Value::String("Relais Jaude".into()),
+                Value::Int(1),
+            ],
+            features: vec![Feature {
+                id: Some(42),
+                kind: GeomType::Point,
+                tags: vec![0, 0, 1, 1, 2, 2, 3, 0],
+                geometry: encode_geometry(&Geometry::Points(vec![Streets::local(
+                    id,
+                    at(0.1, 0.0),
+                )])),
+            }],
+        };
+        Some(encode(&Tile { layers: vec![poi] }))
+    }
+    fn zoom_range(&self) -> (u8, u8) {
+        (13, 14)
+    }
+}
+
+#[test]
+fn label_at_gives_text_and_id() {
+    let cam = camera(14.0);
+    let made = with_headless_device(HeadlessBackend::Vulkan, |device, queue| {
+        let target = HeadlessTarget::new(device, &cam);
+        let mut r = MapRenderer::new(device, HeadlessTarget::FORMAT);
+        r.set_atlas(device, queue, atlas().unwrap());
+        let tap = cam.world_to_screen(at(0.1, 0.0)).unwrap();
+        assert!(r.label_at(tap, 8.0).is_none(), "nothing drawn yet");
+        let feed = TileFeed::Inline {
+            source: &Station,
+            max_new_tiles: usize::MAX,
+        };
+        r.render(device, queue, &target.view, &cam, &Style::day(), feed);
+        (r.label_at(tap, 8.0), r.label_at([5.0, 5.0], 8.0))
+    });
+    let Some((hit, miss)) = made else {
+        eprintln!("SKIPPED label_at_gives_text_and_id: no wgpu adapter available");
+        return;
+    };
+    assert!(miss.is_none());
+    let hit = hit.expect("the station");
+    assert_eq!(hit.kind, LabelKind::Poi(PoiClass::Fuel));
+    assert_eq!(hit.text, "Relais Jaude");
+    assert_eq!(hit.feature_id, Some(42));
+    let p = at(0.1, 0.0);
+    let t = tile_size(14) / 4096.0;
+    assert!((hit.pos.x - p.x).abs() <= t && (hit.pos.y - p.y).abs() <= t);
+    let shown = format!("{hit:?}");
+    assert!(shown.contains("<hidden>") && !shown.contains("Jaude"));
 }

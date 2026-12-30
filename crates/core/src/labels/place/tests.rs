@@ -1184,3 +1184,110 @@ fn fading_labels_are_drawn_first() {
         "the fading POI is drawn over the city"
     );
 }
+
+/// A POI as a tile would give it.
+fn poi(cam: &Camera, class: PoiClass, text: &str, id: u64, s: [f32; 2]) -> LabelCandidate {
+    let kind = LabelKind::Poi(class);
+    LabelCandidate {
+        feature_id: Some(id),
+        key: label_key(kind, text, Some(id)),
+        ..point(kind, 4, text, at(cam, s))
+    }
+}
+
+const SLOP: f32 = 8.0;
+
+#[test]
+fn hit_finds_the_icon_and_its_name() {
+    let cam = camera();
+    let c = poi(&cam, PoiClass::Pharmacy, "Delille", 9, [540.0, 1000.0]);
+    let mut p = Placer::new();
+    assert_eq!(p.hit([540.0, 1000.0], SLOP), None, "nothing placed yet");
+    frame(&mut p, &cam, &[core::slice::from_ref(&c)], &Opts::new());
+    let b = p.shown_boxes()[0];
+    let hit = p.hit([540.0, 1000.0], SLOP).expect("on the disc");
+    assert_eq!((hit.key, hit.kind), (c.key, c.kind));
+    assert_eq!(Some(hit.world), c.anchor());
+    let last_letter = [b[2] - LABEL_PADDING_PX * RATIO - 2.0, 1000.0];
+    assert!(
+        p.hit(last_letter, 0.0).is_some(),
+        "on the name's last letter"
+    );
+    assert!(p.hit([b[2] + 6.0, 1000.0], SLOP).is_some(), "6 px outside");
+    assert!(p.hit([540.0, b[3] + 6.0], SLOP).is_some(), "6 px below");
+    assert_eq!(p.hit([b[2] + 20.0, 1000.0], SLOP), None, "20 px outside");
+    assert_eq!(p.hit([540.0, b[1] - 20.0], SLOP), None, "20 px above");
+    assert_eq!(p.hit([f32::NAN, 1000.0], SLOP), None);
+    assert_eq!(p.hit([b[2] + 20.0, 1000.0], f32::INFINITY), None);
+    assert!(alloc::format!("{hit:?}").contains("<hidden>"));
+}
+
+#[test]
+fn hit_takes_the_nearest_of_two_icons() {
+    let cam = camera();
+    let a = poi(&cam, PoiClass::Pharmacy, "", 1, [480.0, 1000.0]);
+    let b = poi(&cam, PoiClass::Bakery, "", 2, [600.0, 1000.0]);
+    let tiles = [a.clone(), b.clone()];
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&tiles], &Opts::new());
+    assert!(placed(&p, a.key) && placed(&p, b.key));
+    // Both boxes are within the slop.
+    assert_eq!(p.hit([535.0, 1000.0], 60.0).unwrap().key, a.key);
+    assert_eq!(p.hit([545.0, 1000.0], 60.0).unwrap().key, b.key);
+}
+
+#[test]
+fn place_name_wins_over_an_icon_under_it() {
+    let cam = camera();
+    let c = poi(&cam, PoiClass::Pharmacy, "Psaltis", 9, [540.0, 1000.0]);
+    let hood = point(
+        LabelKind::Neighbourhood,
+        2,
+        "JAUDE",
+        at(&cam, [560.0, 1010.0]),
+    );
+    let tiles = [c.clone(), hood.clone()];
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&tiles], &Opts::new());
+    assert!(placed(&p, c.key) && placed(&p, hood.key));
+    // On the disc's center, under the name.
+    assert_eq!(p.hit([540.0, 1000.0], SLOP).unwrap().key, hood.key);
+}
+
+#[test]
+fn fading_label_is_not_hit() {
+    let cam = camera();
+    let c = poi(&cam, PoiClass::Pharmacy, "Delille", 9, [540.0, 1000.0]);
+    let tiles: [&[LabelCandidate]; 1] = [core::slice::from_ref(&c)];
+    let mut o = Opts::new();
+    o.fade_s = FADE;
+    let mut p = Placer::new();
+    for _ in 0..30 {
+        frame(&mut p, &cam, &tiles, &o);
+    }
+    assert!(p.hit([540.0, 1000.0], SLOP).is_some());
+    o.covered = vec![[300.0, 900.0, 780.0, 1100.0]];
+    frame(&mut p, &cam, &tiles, &o);
+    assert!(opacity(&p, c.key).is_some_and(|v| v > 0.0), "still drawn");
+    assert_eq!(p.hit([540.0, 1000.0], SLOP), None);
+}
+
+#[test]
+fn streets_and_house_numbers_are_not_hit() {
+    let mut cam = camera();
+    cam.zoom = 17.0;
+    let street = street_px(&cam, "Rue Blatin", [240.0, 600.0], [840.0, 600.0]);
+    let mut road = street_px(&cam, "D 2089", [240.0, 900.0], [840.0, 900.0]);
+    road.kind = LabelKind::RoadRef;
+    road.key = label_key(road.kind, &road.text, None);
+    let number = point(LabelKind::HouseNumber, 7, "12", at(&cam, [540.0, 1200.0]));
+    let tiles = [street.clone(), road.clone(), number.clone()];
+    let mut p = Placer::new();
+    frame(&mut p, &cam, &[&tiles], &Opts::new());
+    for c in &tiles {
+        assert!(placed(&p, c.key));
+    }
+    for y in [600.0, 900.0, 1200.0] {
+        assert_eq!(p.hit([540.0, y], SLOP), None);
+    }
+}

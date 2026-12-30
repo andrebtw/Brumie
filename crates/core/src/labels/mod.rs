@@ -15,7 +15,7 @@ mod layout;
 mod place;
 pub use extract::{extract, poi_class};
 pub use layout::{Shaped, Sprite, layout_line, layout_point, shape};
-pub use place::{Keepout, PlaceInput, Placer, PriceTags};
+pub use place::{Keepout, LabelHit, PlaceInput, Placer, PriceTags};
 
 pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_LINE_POINTS: usize = 256;

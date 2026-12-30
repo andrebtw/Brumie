@@ -17,7 +17,7 @@ pub use tessellate::{
 };
 
 use brumie_core::atlas::GlyphAtlas;
-use brumie_core::geo::{TileId, tile_origin, tile_size};
+use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
 use brumie_core::labels::{
     Detail, FADE_MS, Keepout, LabelCandidate, LabelKind, MAX_MARKERS, PlaceInput, Placer, PoiClass,
     PriceTags, Sprite,
@@ -332,6 +332,8 @@ pub struct MapRenderer {
     test_sprites: Vec<Sprite>,
     /// Places the labels of the drawn tiles every frame.
     placer: Placer,
+    /// The tiles of the last drawn frame, for [`MapRenderer::label_at`].
+    label_sources: Vec<LabelSource>,
     label_detail: Detail,
     prices: PriceTags,
     label_fade: Duration,
@@ -352,6 +354,27 @@ pub struct MapRenderer {
 /// Overlay markers (puck, pin) drawn by the renderer itself; the UI's boxes
 /// take the rest of [`MAX_MARKERS`].
 const DRAWN_MARKERS: usize = 2;
+/// The place name or POI under a tap (see [`MapRenderer::label_at`]).
+#[derive(Clone, PartialEq)]
+pub struct TappedLabel {
+    pub kind: LabelKind,
+    /// Empty for an unnamed fuel station or parking.
+    pub text: String,
+    pub pos: WorldPoint,
+    pub feature_id: Option<u64>,
+}
+
+impl std::fmt::Debug for TappedLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TappedLabel")
+            .field("kind", &self.kind)
+            .field("text", &"<hidden>")
+            .field("pos", &"<hidden>")
+            .field("feature_id", &self.feature_id)
+            .finish()
+    }
+}
+
 /// UI boxes over the map that labels keep clear of, at most.
 pub const MAX_COVERED_BOXES: usize = MAX_MARKERS - DRAWN_MARKERS;
 
@@ -530,6 +553,7 @@ impl MapRenderer {
             text: text::TextPass::new(device, format, SAMPLE_COUNT),
             test_sprites: Vec::new(),
             placer: Placer::new(),
+            label_sources: Vec::new(),
             label_detail: Detail::Browsing,
             prices: PriceTags::default(),
             label_fade: Duration::from_millis(u64::from(FADE_MS)),
@@ -601,6 +625,32 @@ impl MapRenderer {
         atlas: Arc<GlyphAtlas>,
     ) {
         self.text.set_atlas(device, queue, atlas);
+    }
+
+    /// The place name or POI drawn in the last frame under `at` (screen
+    /// px), within `slop_px` of its box; see [`Placer::hit`].
+    pub fn label_at(&self, at: [f32; 2], slop_px: f32) -> Option<TappedLabel> {
+        let hit = self.placer.hit(at, slop_px)?;
+        // The placer keeps no text: it is read back from the drawn tiles.
+        // Equal names share a key, so the nearest one is the label hit.
+        let off = |c: &LabelCandidate| {
+            c.anchor().map_or(f64::INFINITY, |p| {
+                (p.x - hit.world.x).abs() + (p.y - hit.world.y).abs()
+            })
+        };
+        let c = self
+            .label_sources
+            .iter()
+            .filter_map(|s| self.cache.peek(&s.mesh))
+            .flat_map(|t| &t.labels)
+            .filter(|c| c.key == hit.key && c.kind == hit.kind)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))?;
+        Some(TappedLabel {
+            kind: c.kind,
+            text: c.text.clone(),
+            pos: hit.world,
+            feature_id: c.feature_id,
+        })
     }
 
     /// Feature ids of the fuel stations among the cached tiles of the shown
@@ -1123,6 +1173,7 @@ impl MapRenderer {
             }
         }
         queue.submit([encoder.finish()]);
+        self.label_sources = label_sources;
         RenderOutcome {
             pending_tiles,
             uploaded_tiles,

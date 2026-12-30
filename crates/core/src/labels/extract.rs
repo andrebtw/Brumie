@@ -407,7 +407,7 @@ fn place(layer: &Layer, ctx: &Ctx, sink: &mut Sink) {
         };
         let rank = rank_tag(layer, f, 99);
         point_labels(ctx, f, sink, |g| {
-            candidate(kind, prio, text.clone(), g, rank, None)
+            candidate(kind, prio, text.clone(), g, rank, f.id)
         });
     }
 }
@@ -770,6 +770,19 @@ mod tests {
         );
         // Missing rank is 99.
         assert!(out.iter().all(|c| c.rank == 99));
+    }
+
+    #[test]
+    fn place_labels_carry_their_feature_id() {
+        let town = |id: Option<u64>| {
+            let mut f = point(named("town", "Riom"), [100, 100]);
+            f.id = id;
+            run(vec![layer("place", vec![f])]).remove(0)
+        };
+        let (with, without) = (town(Some(71)), town(None));
+        assert_eq!(with.feature_id, Some(71));
+        assert_eq!(without.feature_id, None);
+        assert_eq!(with.key, without.key, "places still match by name");
     }
 
     fn poi_feat(class: &str, sub: &str, name: &str) -> Feat {
