@@ -374,7 +374,8 @@ impl Ctx<'_> {
         while self.notified.try_recv().is_ok() {}
         while let Some(r) = self.workers.try_recv() {
             let wg = match &r {
-                JobResult::Choices { .. }
+                JobResult::Choice { .. }
+                | JobResult::ChoicesDone { .. }
                 | JobResult::Route { .. }
                 | JobResult::Superseded { .. } => None,
                 JobResult::Reroute { generation, .. }

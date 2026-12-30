@@ -388,6 +388,9 @@ impl App {
                 self.follow.camera.step(&mut self.camera, &input, dt);
                 follow_busy = !self.follow.camera.settled(&self.camera, &input);
             }
+        } else {
+            // The route lines are clipped and thinned for this camera.
+            g.map.set_overlay(self.route_ui.overlay(&self.camera));
         }
         let view = frame
             .texture
@@ -449,7 +452,7 @@ impl App {
         if let Some(g) = self.gfx.as_mut() {
             let overlay = match self.drive.as_mut() {
                 Some(d) => d.frame(&self.camera, self.is_night).0,
-                None => self.route_ui.overlay(),
+                None => self.route_ui.overlay(&self.camera),
             };
             g.map.set_overlay(overlay);
             g.window.request_redraw();
@@ -564,13 +567,17 @@ impl App {
         let mut drive_changed = false;
         while let Some(result) = self.workers.try_recv() {
             match result {
-                JobResult::Choices {
+                JobResult::Choice {
                     id,
-                    result,
+                    route_type,
+                    route,
                     search_ms,
                 } => {
-                    eprintln!("route choices: {search_ms} ms");
-                    changed |= self.route_ui.on_choices(id, result);
+                    eprintln!("route choice: {search_ms} ms");
+                    changed |= self.route_ui.on_choice(id, route_type, route);
+                }
+                JobResult::ChoicesDone { id, error } => {
+                    changed |= self.route_ui.on_choices_done(id, error);
                 }
                 // Plans and replaced requests are the phone's: not used here.
                 JobResult::Route { .. } | JobResult::Superseded { .. } => {}

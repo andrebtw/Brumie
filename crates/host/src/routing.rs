@@ -5,6 +5,11 @@
 //!   choices or a single route. A queued reroute goes ahead of the others;
 //!   a newer reroute replaces a queued one, and a newer `Choices` or `Route`
 //!   replaces a queued one of either (answered `Superseded`).
+//!   A `Choices` job sends each [`JobResult::Choice`] as soon as it is
+//!   found. After every route type it looks whether it was cancelled
+//!   ([`RoutingWorkers::cancel_choices`]) or a newer `Choices` or `Route`
+//!   waits, and then stops. Its one final answer is `ChoicesDone` or
+//!   `Superseded`.
 //! * **Background** (`brumie-route-bg`): a queue with the toll alternative
 //!   at the front (a newer one replaces a queued one) and junction jobs
 //!   (wrong exits) at the back (a newer one of the same generation replaces
@@ -17,11 +22,11 @@
 //! [`RoutingWorkers::set_generation`] is current: queued jobs of any other
 //! are dropped before they start, and the results of jobs that finish
 //! after the generation changed are not sent. A search is never cancelled
-//! once started.
+//! once started (a `Choices` job stops between its searches).
 //!
 //! After every job the thread shrinks its scratch to
-//! [`WorkerOptions::keep_labels`], sends the results and calls `notify` once
-//! per result. A job that panics is reported as `Err(RouteError::NoRoute)`,
+//! [`WorkerOptions::keep_labels`], sends the results (`Choice`s are sent
+//! during the job) and calls `notify` once per result. A job that panics is reported as `Err(RouteError::NoRoute)`,
 //! so the thread keeps running and every started job of the current
 //! generation is answered (a junction job: once per wrong exit it routed).
 //! `notify` runs only on routing threads, never with the state lock held
@@ -31,8 +36,8 @@
 use brumie_core::geo::LonLat;
 use brumie_core::nav::{Trip, wrong_exits};
 use brumie_core::routing::{
-    Graph, GraphId, MAX_LABELS, Route, RouteCard, RouteError, RouteOptions, RouteRequest,
-    RouteType, RoutingSection, SearchScratch, reroute, route, route_choices, route_from_edge,
+    Graph, GraphId, MAX_LABELS, Route, RouteError, RouteOptions, RouteRequest, RouteType,
+    RoutingSection, SearchScratch, reroute, route, route_choices_with, route_from_edge,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -119,7 +124,7 @@ impl Gate {
 #[derive(Clone)]
 pub enum Job {
     /// The route choices from `from` to `to` (urgent). A newer one
-    /// replaces a queued older one.
+    /// replaces a queued older one and stops a running older one.
     Choices {
         id: u64,
         from: LonLat,
@@ -250,21 +255,30 @@ impl fmt::Debug for Job {
 /// What a job gave. A `Junction` job gives one `Ready` per wrong exit.
 #[derive(Clone)]
 pub enum JobResult {
-    Choices {
+    /// One route type of a [`Job::Choices`], sent as soon as it is found;
+    /// `search_ms` counts from the start of the job. Fold them with
+    /// [`add_choice`](brumie_core::routing::add_choice).
+    Choice {
         id: u64,
-        result: Result<Vec<RouteCard>, RouteError>,
+        route_type: RouteType,
+        route: Route,
         search_ms: u32,
     },
+    /// The last answer to a [`Job::Choices`]. `error` only when no type
+    /// found a route.
+    ChoicesDone { id: u64, error: Option<RouteError> },
     /// The answer to a [`Job::Route`].
     Route {
         id: u64,
         result: Result<Route, RouteError>,
         search_ms: u32,
     },
-    /// A queued `Route` or `Choices` job `id` was replaced before it
-    /// started: it will not be answered otherwise. It is queued without a
-    /// `notify` of its own; the routing thread's next `notify` follows.
-    /// After the workers are dropped nothing is answered any more.
+    /// The `Route` or `Choices` job `id` will not be answered otherwise: it
+    /// was replaced before it started, or it is a `Choices` job that was
+    /// cancelled or stopped for a newer one (some of its `Choice`s may have
+    /// been sent). A replaced one is queued without a `notify` of its own;
+    /// the routing thread's next `notify` follows. After the workers are
+    /// dropped nothing is answered any more.
     Superseded { id: u64 },
     Reroute {
         generation: u32,
@@ -301,21 +315,23 @@ impl fmt::Debug for HiddenRoute<'_> {
 impl fmt::Debug for JobResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            JobResult::Choices {
+            JobResult::Choice {
                 id,
-                result,
+                route_type,
                 search_ms,
-            } => {
-                let cards = match result {
-                    Ok(c) => format!("Ok(<{} hidden cards>)", c.len()),
-                    Err(e) => format!("Err({e:?})"),
-                };
-                f.debug_struct("Choices")
-                    .field("id", id)
-                    .field("result", &format_args!("{cards}"))
-                    .field("search_ms", search_ms)
-                    .finish()
-            }
+                ..
+            } => f
+                .debug_struct("Choice")
+                .field("id", id)
+                .field("route_type", route_type)
+                .field("route", &format_args!("<hidden>"))
+                .field("search_ms", search_ms)
+                .finish(),
+            JobResult::ChoicesDone { id, error } => f
+                .debug_struct("ChoicesDone")
+                .field("id", id)
+                .field("error", error)
+                .finish(),
             JobResult::Route {
                 id,
                 result,
@@ -374,8 +390,12 @@ struct State {
     generation: u32,
     /// Urgent: the queued reroute, then the queued choices.
     reroute: Option<Job>,
-    /// The queued `Choices` or `Route` job (one slot).
-    choices: Option<Job>,
+    /// The queued `Choices` or `Route` job (one slot); true once a queued
+    /// `Choices` job was cancelled.
+    choices: Option<(Job, bool)>,
+    /// The `Choices` job the urgent thread is running: its id, and true
+    /// once cancelled.
+    running: Option<(u64, bool)>,
     background: VecDeque<Job>,
     results: VecDeque<JobResult>,
 }
@@ -385,14 +405,25 @@ impl State {
         job.generation().is_none_or(|g| g == self.generation)
     }
 
-    /// The next urgent job of the current generation, if any.
-    fn take_urgent(&mut self) -> Option<Job> {
+    /// The next urgent job of the current generation, if any, and whether
+    /// it was cancelled. A `Choices` job is the running one from here on.
+    fn take_urgent(&mut self) -> Option<(Job, bool)> {
         if let Some(job) = self.reroute.take()
             && self.current(&job)
         {
-            return Some(job);
+            return Some((job, false));
         }
-        self.choices.take()
+        let taken = self.choices.take();
+        if let Some((Job::Choices { id, .. }, cancelled)) = &taken {
+            self.running = Some((*id, *cancelled));
+        }
+        taken
+    }
+
+    /// True when the running `Choices` job is to stop: cancelled, a newer
+    /// `Choices` or `Route` waits, or the workers are shutting down.
+    fn choices_stopped(&self) -> bool {
+        self.shutdown || self.choices.is_some() || matches!(self.running, Some((_, true)))
     }
 
     /// The next background job of the current generation, if any; stale
@@ -475,6 +506,7 @@ impl RoutingWorkers {
                 generation: 0,
                 reroute: None,
                 choices: None,
+                running: None,
                 background: VecDeque::new(),
                 results: VecDeque::new(),
             }),
@@ -534,8 +566,8 @@ impl RoutingWorkers {
         let mut s = lock(&self.shared.state);
         let urgent = match job {
             Job::Choices { .. } | Job::Route { .. } => {
-                if let Some(Job::Choices { id, .. } | Job::Route { id, .. }) =
-                    s.choices.replace(job)
+                if let Some((Job::Choices { id, .. } | Job::Route { id, .. }, _)) =
+                    s.choices.replace((job, false))
                 {
                     // Delivered by a routing thread's next `notify`: a slot
                     // is only occupied while a worker is busy, woken or
@@ -567,6 +599,24 @@ impl RoutingWorkers {
             self.shared.urgent_cv.notify_one();
         } else {
             self.shared.bg_cv.notify_one();
+        }
+    }
+
+    /// Cancels the [`Job::Choices`] `id`, queued or running: the routing
+    /// thread answers it with [`JobResult::Superseded`] and no further
+    /// [`JobResult::Choice`] of it is sent (those already sent stay). A
+    /// running search finishes first. Nothing happens when the job was
+    /// already answered, or for another kind of job.
+    pub fn cancel_choices(&self, id: u64) {
+        let mut s = lock(&self.shared.state);
+        if let Some((Job::Choices { id: queued, .. }, cancelled)) = &mut s.choices
+            && *queued == id
+        {
+            *cancelled = true;
+        } else if let Some((running, cancelled)) = &mut s.running
+            && *running == id
+        {
+            *cancelled = true;
         }
     }
 
@@ -613,7 +663,8 @@ impl RoutingWorkers {
 }
 
 impl Drop for RoutingWorkers {
-    /// Stops both threads: a running search finishes, queued jobs are
+    /// Stops both threads: a running search finishes (a `Choices` job starts
+    /// no further one), queued jobs are
     /// dropped without an answer (not even `Superseded`) and results may
     /// stay undelivered: the owner must release anyone waiting. Returns once both have exited, except the current thread
     /// (the last `Arc` dropped inside `notify`): it only gets the shutdown
@@ -679,17 +730,20 @@ impl Worker {
                 if self.urgent {
                     s.take_urgent()
                 } else {
-                    s.take_background()
+                    s.take_background().map(|job| (job, false))
                 }
             };
-            let Some(job) = job else {
+            let Some((job, cancelled)) = job else {
                 continue;
             };
             #[cfg(test)]
             if !self.urgent {
                 self.shared.bg_started.fetch_add(1, Ordering::SeqCst);
             }
-            let results = self.run_job(section.as_ref(), &mut scratch, job);
+            let results = match job {
+                Job::Choices { id, .. } if cancelled => vec![JobResult::Superseded { id }],
+                job => self.run_job(section.as_ref(), &mut scratch, job),
+            };
             scratch.shrink_to(self.keep_labels);
             let capacity = if self.urgent {
                 &self.shared.urgent_capacity
@@ -700,11 +754,21 @@ impl Worker {
             let sent = {
                 let mut s = lock(&self.shared.state);
                 let mut sent = 0;
-                for r in results {
+                for mut r in results {
+                    // Decided with the push, so a cancel or a newer job
+                    // before it always wins.
+                    if let JobResult::ChoicesDone { id, .. } = r
+                        && s.choices_stopped()
+                    {
+                        r = JobResult::Superseded { id };
+                    }
                     if result_generation(&r).is_none_or(|g| g == s.generation) {
                         s.results.push_back(r);
                         sent += 1;
                     }
+                }
+                if self.urgent {
+                    s.running = None;
                 }
                 sent
             };
@@ -713,6 +777,23 @@ impl Worker {
                 self.shared.notify_one();
             }
         }
+    }
+
+    /// Sends `choice` during its job, unless the job is to stop; false when
+    /// it is.
+    fn send_choice(&self, choice: Option<JobResult>) -> bool {
+        {
+            let mut s = lock(&self.shared.state);
+            if s.choices_stopped() {
+                return false;
+            }
+            let Some(choice) = choice else {
+                return true;
+            };
+            s.results.push_back(choice);
+        }
+        self.shared.notify_one();
+        !lock(&self.shared.state).choices_stopped()
     }
 
     /// Runs `job`; a panic gives `Err(RouteError::NoRoute)`.
@@ -738,15 +819,33 @@ impl Worker {
                 to,
                 options,
             } => {
-                let mut result = Err(RouteError::NoRoute);
+                let mut found = false;
+                let mut first_err = None;
+                let mut ends = Ok(());
                 let _ = guarded(&mut |sec, sc| {
-                    result = route_choices(sec, from, to, options, sc);
+                    ends = route_choices_with(sec, from, to, options, sc, &mut |t, r| {
+                        let choice = match r {
+                            Ok(route) => {
+                                found = true;
+                                Some(JobResult::Choice {
+                                    id,
+                                    route_type: t,
+                                    route,
+                                    search_ms: ms(),
+                                })
+                            }
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                                None
+                            }
+                        };
+                        self.send_choice(choice)
+                    });
                 });
-                vec![JobResult::Choices {
-                    id,
-                    result,
-                    search_ms: ms(),
-                }]
+                // Without a route: the ends' error, else the first type's.
+                let error =
+                    (!found).then(|| ends.err().or(first_err).unwrap_or(RouteError::NoRoute));
+                vec![JobResult::ChoicesDone { id, error }]
             }
             Job::Route {
                 id,
@@ -870,7 +969,10 @@ fn reroute_trip(
 /// The generation of a navigation result; `None` for the others.
 fn result_generation(r: &JobResult) -> Option<u32> {
     match r {
-        JobResult::Choices { .. } | JobResult::Route { .. } | JobResult::Superseded { .. } => None,
+        JobResult::Choice { .. }
+        | JobResult::ChoicesDone { .. }
+        | JobResult::Route { .. }
+        | JobResult::Superseded { .. } => None,
         JobResult::Reroute { generation, .. }
         | JobResult::TollAlternative { generation, .. }
         | JobResult::Ready { generation, .. } => Some(*generation),
@@ -884,11 +986,11 @@ pub(crate) mod tests {
     use brumie_core::geo::LonLat;
     use brumie_core::nav::{Trip, is_decision, wrong_exits};
     use brumie_core::routing::{
-        Graph, GraphId, Route, RouteCard, RouteError, RouteOptions, RouteRequest, RouteType,
-        SearchScratch, route,
+        Graph, GraphId, Route, RouteError, RouteOptions, RouteRequest, RouteType, SearchScratch,
+        route,
     };
     use std::path::Path;
-    use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1041,7 +1143,8 @@ pub(crate) mod tests {
 
     fn kind(r: &JobResult) -> &'static str {
         match r {
-            JobResult::Choices { .. } => "Choices",
+            JobResult::Choice { .. } => "Choice",
+            JobResult::ChoicesDone { .. } => "ChoicesDone",
             JobResult::Reroute { .. } => "Reroute",
             JobResult::TollAlternative { .. } => "TollAlternative",
             JobResult::Ready { .. } => "Ready",
@@ -1050,18 +1153,290 @@ pub(crate) mod tests {
         }
     }
 
+    /// A worker pool whose first `notify` reports on the returned receiver
+    /// and then holds the routing thread until the sender is used (or
+    /// dropped), at most 10 s.
+    fn spawn_held(options: WorkerOptions) -> (RoutingWorkers, Arc<Notified>, Hold) {
+        let n = Arc::new(Notified::default());
+        let n2 = Arc::clone(&n);
+        let (held_tx, held) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let gate = Mutex::new(Some((held_tx, release_rx)));
+        let notify = Arc::new(move || {
+            *n2.count.lock().unwrap() += 1;
+            n2.cv.notify_all();
+            let first = lock(&gate).take();
+            if let Some((held, release)) = first {
+                let _ = held.send(());
+                let _ = release.recv_timeout(WAIT);
+            }
+        });
+        let w = RoutingWorkers::spawn_with(fixture(), notify, options);
+        (w, n, Hold { held, release })
+    }
+
+    struct Hold {
+        held: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Hold {
+        fn wait(&self) {
+            self.held
+                .recv_timeout(WAIT)
+                .expect("a first notify in 10 s");
+        }
+
+        fn release(&self) {
+            self.release.send(()).expect("the routing thread waits");
+        }
+    }
+
+    /// The results of choices job `id` up to its final answer: the types
+    /// found, and that answer.
+    fn choices_of(w: &RoutingWorkers, n: &Notified, id: u64) -> (Vec<RouteType>, JobResult) {
+        let mut types = Vec::new();
+        loop {
+            match next(w, n) {
+                JobResult::Choice {
+                    id: got,
+                    route_type,
+                    route,
+                    ..
+                } => {
+                    assert_eq!(got, id);
+                    assert_eq!(route.route_type, route_type);
+                    types.push(route_type);
+                }
+                last @ (JobResult::ChoicesDone { .. } | JobResult::Superseded { .. }) => {
+                    return (types, last);
+                }
+                other => panic!("unexpected {}", kind(&other)),
+            }
+        }
+    }
+
+    /// Answers a route job queued now, so every earlier urgent job was
+    /// answered in full, and checks that nothing else waits.
+    fn nothing_more(w: &RoutingWorkers, n: &Notified) {
+        w.submit(route_job(99));
+        let res = next(w, n);
+        assert!(
+            matches!(res, JobResult::Route { id: 99, .. }),
+            "unexpected {}",
+            kind(&res)
+        );
+        assert!(w.try_recv().is_none());
+    }
+
+    #[test]
+    fn choices_come_one_by_one() {
+        let (w, n, hold) = spawn_held(WorkerOptions::default());
+        w.submit(choices(7));
+        hold.wait();
+        // The routing thread is still in the job: one choice, no end yet.
+        let first = w.try_recv().expect("a first choice");
+        assert!(matches!(
+            first,
+            JobResult::Choice {
+                id: 7,
+                route_type: RouteType::Fastest,
+                ..
+            }
+        ));
+        assert!(w.try_recv().is_none());
+        hold.release();
+        let (types, last) = choices_of(&w, &n, 7);
+        assert_eq!(types, RouteType::ALL[1..]);
+        assert!(matches!(
+            last,
+            JobResult::ChoicesDone { id: 7, error: None }
+        ));
+        nothing_more(&w, &n);
+    }
+
+    #[test]
+    fn newer_choices_stop_a_running_one() {
+        for newer in [choices(2), route_job(2)] {
+            let is_choices = matches!(newer, Job::Choices { .. });
+            let (w, n, hold) = spawn_held(WorkerOptions::default());
+            w.submit(choices(1));
+            hold.wait();
+            assert!(matches!(
+                w.try_recv(),
+                Some(JobResult::Choice { id: 1, .. })
+            ));
+            w.submit(newer);
+            hold.release();
+            let (types, last) = choices_of(&w, &n, 1);
+            assert_eq!(types, [], "no further choice of the old job");
+            assert!(matches!(last, JobResult::Superseded { id: 1 }));
+            if is_choices {
+                let (types, last) = choices_of(&w, &n, 2);
+                assert_eq!(types, RouteType::ALL);
+                assert!(matches!(
+                    last,
+                    JobResult::ChoicesDone { id: 2, error: None }
+                ));
+            } else {
+                assert!(matches!(next(&w, &n), JobResult::Route { id: 2, .. }));
+            }
+            nothing_more(&w, &n);
+        }
+    }
+
+    #[test]
+    fn cancelled_choices_answer_superseded() {
+        // Queued: nothing is searched, and the answer still comes with a
+        // `notify`.
+        let gate = Gate::closed();
+        let (w, n) = spawn_counted(WorkerOptions {
+            urgent_gate: Some(Arc::clone(&gate)),
+            ..WorkerOptions::default()
+        });
+        w.submit(choices(1));
+        w.cancel_choices(1);
+        w.cancel_choices(1);
+        assert!(w.try_recv().is_none(), "answered by the routing thread");
+        gate.open();
+        wait_count(&n, 1);
+        assert!(matches!(
+            w.try_recv(),
+            Some(JobResult::Superseded { id: 1 })
+        ));
+        nothing_more(&w, &n);
+
+        // Running.
+        let (w, n, hold) = spawn_held(WorkerOptions::default());
+        w.submit(choices(2));
+        hold.wait();
+        assert!(matches!(
+            w.try_recv(),
+            Some(JobResult::Choice { id: 2, .. })
+        ));
+        w.cancel_choices(2);
+        hold.release();
+        let (types, last) = choices_of(&w, &n, 2);
+        assert_eq!(types, []);
+        assert!(matches!(last, JobResult::Superseded { id: 2 }));
+        nothing_more(&w, &n);
+    }
+
+    #[test]
+    fn cancel_of_another_id_or_a_route_does_nothing() {
+        let gate = Gate::closed();
+        let (w, n) = spawn_counted(WorkerOptions {
+            urgent_gate: Some(Arc::clone(&gate)),
+            ..WorkerOptions::default()
+        });
+        w.submit(route_job(1));
+        w.cancel_choices(1);
+        gate.open();
+        assert!(matches!(next(&w, &n), JobResult::Route { id: 1, .. }));
+        w.submit(choices(2));
+        w.cancel_choices(3);
+        let (types, last) = choices_of(&w, &n, 2);
+        assert_eq!(types, RouteType::ALL);
+        assert!(matches!(
+            last,
+            JobResult::ChoicesDone { id: 2, error: None }
+        ));
+        // Too late: the job was answered.
+        w.cancel_choices(2);
+        nothing_more(&w, &n);
+    }
+
+    #[test]
+    fn replaced_cancelled_choices_are_answered_once() {
+        let gate = Gate::closed();
+        let (w, n) = spawn_counted(WorkerOptions {
+            urgent_gate: Some(Arc::clone(&gate)),
+            ..WorkerOptions::default()
+        });
+        w.submit(choices(1));
+        w.cancel_choices(1);
+        w.submit(choices(2));
+        gate.open();
+        assert!(matches!(next(&w, &n), JobResult::Superseded { id: 1 }));
+        // The cancel was for job 1 alone.
+        let (types, last) = choices_of(&w, &n, 2);
+        assert_eq!(types, RouteType::ALL);
+        assert!(matches!(
+            last,
+            JobResult::ChoicesDone { id: 2, error: None }
+        ));
+        nothing_more(&w, &n);
+    }
+
+    #[test]
+    fn drop_stops_running_choices() {
+        let (w, _n, hold) = spawn_held(WorkerOptions::default());
+        w.submit(choices(1));
+        hold.wait();
+        let shared = Arc::clone(&w.shared);
+        let (done_tx, done) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(w);
+            let _ = done_tx.send(());
+        });
+        // The shutdown flag is up before the held thread goes on.
+        let deadline = Instant::now() + WAIT;
+        while !lock(&shared.state).shutdown {
+            assert!(Instant::now() < deadline, "no shutdown within 10 s");
+            thread::yield_now();
+        }
+        hold.release();
+        done.recv_timeout(WAIT).expect("dropped within 10 s");
+        dropper.join().unwrap();
+        let results: Vec<JobResult> = lock(&shared.state).results.drain(..).collect();
+        let kinds: Vec<&str> = results.iter().map(kind).collect();
+        assert_eq!(kinds, ["Choice", "Superseded"]);
+    }
+
+    #[test]
+    fn choices_without_a_road_say_why() {
+        let (w, n) = spawn_counted(WorkerOptions::default());
+        w.submit(Job::Choices {
+            id: 1,
+            from: JAUDE,
+            // Well outside the fixture's roads.
+            to: LonLat {
+                lon: 2.0,
+                lat: 45.0,
+            },
+            options: RouteOptions::ALLOW_ALL,
+        });
+        let (types, last) = choices_of(&w, &n, 1);
+        assert_eq!(types, []);
+        assert!(matches!(
+            last,
+            JobResult::ChoicesDone {
+                id: 1,
+                error: Some(RouteError::NoRoadNearDestination)
+            }
+        ));
+        nothing_more(&w, &n);
+    }
+
+    #[test]
+    fn scratch_shrinks_after_choices() {
+        let (w, n) = spawn_counted(WorkerOptions::default());
+        w.submit(choices(1));
+        let (_, last) = choices_of(&w, &n, 1);
+        assert!(matches!(last, JobResult::ChoicesDone { id: 1, .. }));
+        assert!(w.scratch_label_capacities().0 <= SCRATCH_KEEP_LABELS);
+    }
+
     #[test]
     fn choices_come_back_with_their_id() {
         let (w, n) = spawn_counted(WorkerOptions::default());
         w.submit(choices(7));
-        match next(&w, &n) {
-            JobResult::Choices { id, result, .. } => {
-                assert_eq!(id, 7);
-                let cards = result.expect("route choices");
-                assert!(!cards.is_empty());
-            }
-            other => panic!("expected Choices, got {}", kind(&other)),
-        }
+        let (types, last) = choices_of(&w, &n, 7);
+        assert_eq!(types, RouteType::ALL);
+        assert!(matches!(
+            last,
+            JobResult::ChoicesDone { id: 7, error: None }
+        ));
     }
 
     #[test]
@@ -1076,17 +1451,11 @@ pub(crate) mod tests {
         gate.open();
         // The replaced one is answered at once, so a waiter never hangs.
         assert!(matches!(next(&w, &n), JobResult::Superseded { id: 1 }));
-        let mut ids = Vec::new();
-        for _ in 0..2 {
-            if ids.len() == 1 {
-                w.submit(choices(3));
-            }
-            match next(&w, &n) {
-                JobResult::Choices { id, .. } => ids.push(id),
-                other => panic!("expected Choices, got {}", kind(&other)),
-            }
-        }
-        assert_eq!(ids, [2, 3]);
+        let (_, last) = choices_of(&w, &n, 2);
+        assert!(matches!(last, JobResult::ChoicesDone { id: 2, .. }));
+        w.submit(choices(3));
+        let (_, last) = choices_of(&w, &n, 3);
+        assert!(matches!(last, JobResult::ChoicesDone { id: 3, .. }));
         assert!(w.try_recv().is_none());
     }
 
@@ -1190,8 +1559,8 @@ pub(crate) mod tests {
             ..WorkerOptions::default()
         });
         w.submit(choices(1));
-        let res = next(&w, &n);
-        assert!(matches!(res, JobResult::Choices { id: 1, .. }));
+        let (_, last) = choices_of(&w, &n, 1);
+        assert!(matches!(last, JobResult::ChoicesDone { id: 1, .. }));
         let (urgent, _) = w.scratch_label_capacities();
         assert!(urgent <= 1024, "urgent keeps {urgent} labels");
     }
@@ -1202,12 +1571,13 @@ pub(crate) mod tests {
         w.submit(choices(1));
         w.submit(reroute_job(0, 0));
         w.submit(toll_job(0, 1));
-        wait_count(&n, 3);
+        // Four choices and their end, the reroute, the toll alternative.
+        wait_count(&n, 7);
         let mut received = 0;
         while w.try_recv().is_some() {
             received += 1;
         }
-        assert_eq!(received, 3);
+        assert_eq!(received, 7);
         assert_eq!(n.count(), received);
     }
 
@@ -1227,12 +1597,10 @@ pub(crate) mod tests {
             junction_job(0, 3, &r, 1),
         ];
         let results = [
-            JobResult::Choices {
+            JobResult::Choice {
                 id: 1,
-                result: Ok(vec![RouteCard {
-                    types: vec![RouteType::Fastest],
-                    route: (*r).clone(),
-                }]),
+                route_type: RouteType::Fastest,
+                route: (*r).clone(),
                 search_ms: 4,
             },
             JobResult::Reroute {
@@ -1426,16 +1794,11 @@ pub(crate) mod tests {
         w.submit(choices(3));
         assert_eq!(n.count(), 0, "submit notified");
         gate.open();
-        let mut seen = 0;
-        while seen < 3 {
-            if !matches!(
-                next(&w, &n),
-                JobResult::Superseded { .. } | JobResult::Choices { .. }
-            ) {
-                panic!("unexpected result");
-            }
-            seen += 1;
+        for id in [1, 2] {
+            assert!(matches!(next(&w, &n), JobResult::Superseded { id: got } if got == id));
         }
+        let (_, last) = choices_of(&w, &n, 3);
+        assert!(matches!(last, JobResult::ChoicesDone { id: 3, .. }));
         let ids = lock(&ids);
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|t| *t != me), "notify ran on the caller");

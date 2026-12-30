@@ -18,12 +18,14 @@ use std::path::Path;
 
 mod drive;
 mod nav;
+mod plan;
 mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
 
 pub use drive::{DriveView, ROUTE_CASING_PX, ROUTE_WIDTH_PX, TRAIL_WIDTH_PX, clip_runs};
 pub use nav::{NavDriver, RerouteTiming};
+pub use plan::PlanView;
 /// Test only (feature `test-gate`): holds a routing thread before its next job.
 #[cfg(feature = "test-gate")]
 pub use routing::Gate;

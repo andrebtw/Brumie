@@ -13,7 +13,7 @@ use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::routing::RouteType;
 use brumie_core::style::{
-    LabelPalette, NAV_VIOLET, NAV_VIOLET_NIGHT, OverlayColors, Rgba, Style, route_color,
+    LabelPalette, NAV_VIOLET, NAV_VIOLET_NIGHT, OverlayColors, Rgba, Style, route_color, route_ink,
 };
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
@@ -1319,11 +1319,7 @@ fn route_choices_map(name: &str, night: bool) {
         pos,
         text: text.into(),
         fill: route_color(t),
-        ink: if t == RouteType::Fastest {
-            Rgba([0x2B, 0x2F, 0x36, 0xFF])
-        } else {
-            Rgba([0xFF; 4])
-        },
+        ink: route_ink(t),
     };
     let gold = [at(-500, 100), at(-100, -500)];
     let eco = [at(-50, 250), at(100, -350)];

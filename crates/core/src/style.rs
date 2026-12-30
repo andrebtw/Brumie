@@ -232,6 +232,15 @@ impl OverlayColors {
     };
 }
 
+/// Text color on a fill of [`route_color`]: dark on gold, white on the
+/// others (docs/design/README.md).
+pub fn route_ink(t: crate::routing::RouteType) -> Rgba {
+    match t {
+        crate::routing::RouteType::Fastest => rgb(0x2B, 0x2F, 0x36),
+        _ => rgb(0xFF, 0xFF, 0xFF),
+    }
+}
+
 /// Fixed color of each route type (docs/design/README.md).
 pub fn route_color(t: crate::routing::RouteType) -> Rgba {
     use crate::routing::RouteType as T;
@@ -515,6 +524,15 @@ mod tests {
             for b in T::ALL.into_iter().skip(i + 1) {
                 assert_ne!(route_color(a), route_color(b), "{a:?} {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn route_ink_is_dark_on_gold_only() {
+        use crate::routing::RouteType as T;
+        assert_eq!(route_ink(T::Fastest), rgb(0x2B, 0x2F, 0x36));
+        for t in [T::Eco, T::Shortest, T::Simplest] {
+            assert_eq!(route_ink(t), rgb(0xFF, 0xFF, 0xFF));
         }
     }
 

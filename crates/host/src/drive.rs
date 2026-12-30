@@ -28,7 +28,7 @@ pub const TRAIL_WIDTH_PX: f32 = 14.0;
 
 /// The route is kept this far (a fraction of the view's larger side) around
 /// the view, on each side.
-const CLIP_MARGIN: f64 = 0.25;
+pub(crate) const CLIP_MARGIN: f64 = 0.25;
 /// A fix at or below this speed (m/s) is a standstill: GPS jitter must not
 /// move the puck by metres.
 const STANDSTILL_MPS: f32 = 0.5;
@@ -403,7 +403,7 @@ impl Seq<'_> {
 }
 
 /// The box around four points (min, max).
-fn bounds(quad: &[WorldPoint; 4]) -> (WorldPoint, WorldPoint) {
+pub(crate) fn bounds(quad: &[WorldPoint; 4]) -> (WorldPoint, WorldPoint) {
     let mut min = quad[0];
     let mut max = quad[0];
     for p in &quad[1..] {

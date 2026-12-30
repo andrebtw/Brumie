@@ -7,13 +7,11 @@
 
 use brumie_core::geo::{LonLat, WorldPoint, project, unproject};
 use brumie_core::nav::Trip;
-use brumie_core::routing::{Route, RouteCard, RouteError, RouteOptions, RouteType};
-use brumie_core::style::{Rgba, route_color};
-use brumie_render_wgpu::{MapOverlay, OverlayLine, RouteTag};
-
-/// Line width of the selected route and of the others, in pixels.
-const SELECTED_WIDTH_PX: f32 = 8.0;
-const OTHER_WIDTH_PX: f32 = 5.0;
+use brumie_core::routing::{Route, RouteCard, RouteError, RouteOptions, RouteType, add_choice};
+use brumie_core::style::route_color;
+use brumie_core::view::Camera;
+use brumie_host::PlanView;
+use brumie_render_wgpu::MapOverlay;
 
 /// A key the route screen reacts to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,10 +39,22 @@ enum Stage {
     Done { from: LonLat, to: LonLat },
 }
 
-type Choices = Result<Vec<RouteCard>, RouteError>;
+/// The result of one request so far: its cards and their lines.
+struct Choices {
+    cards: Result<Vec<RouteCard>, RouteError>,
+    view: PlanView,
+}
+
+impl Choices {
+    fn new(cards: Result<Vec<RouteCard>, RouteError>) -> Self {
+        let view = PlanView::new(cards.as_deref().unwrap_or_default());
+        Self { cards, view }
+    }
+}
 
 /// A request for the routing workers: the choices for these ends and toggles,
-/// answered later through [`RouteUi::on_choices`] with the same `id`.
+/// answered later through [`RouteUi::on_choice`] and
+/// [`RouteUi::on_choices_done`] with the same `id`.
 #[derive(Clone, Copy)]
 pub struct ChoicesRequest {
     pub id: u64,
@@ -94,29 +104,6 @@ fn type_name(t: RouteType) -> &'static str {
 /// A route card's travel time, in whole minutes.
 fn minutes(c: &RouteCard) -> u32 {
     (c.route.duration_s / 60.0).round() as u32
-}
-
-/// The point `share` (0 to 1) of the way along `shape`, by projected length.
-fn point_along(shape: &[LonLat], share: f64) -> Option<WorldPoint> {
-    let points = || shape.iter().map(|&p| project(p));
-    let step = |a: WorldPoint, b: WorldPoint| (b.x - a.x).hypot(b.y - a.y);
-    let total: f64 = points()
-        .zip(points().skip(1))
-        .map(|(a, b)| step(a, b))
-        .sum();
-    let mut left = total * share;
-    for (a, b) in points().zip(points().skip(1)) {
-        let len = step(a, b);
-        if left <= len && len > 0.0 {
-            let t = left / len;
-            return Some(WorldPoint {
-                x: a.x + (b.x - a.x) * t,
-                y: a.y + (b.y - a.y) * t,
-            });
-        }
-        left -= len;
-    }
-    shape.last().map(|&p| project(p))
 }
 
 fn card_color(c: &RouteCard) -> [u8; 3] {
@@ -199,6 +186,10 @@ impl RouteUi {
         let id = self.next_id;
         self.next_id += 1;
         self.selected = 0;
+        // The workers stop the older request: its cards so far are partial.
+        if let Some((_, slot)) = self.pending {
+            self.saved[slot] = None;
+        }
         self.pending = Some((id, self.slot()));
         ChoicesRequest {
             id,
@@ -208,26 +199,43 @@ impl RouteUi {
         }
     }
 
-    /// Takes the workers' answer. False when `id` is not the pending request
-    /// (a newer one replaced it): the result is dropped.
-    pub fn on_choices(&mut self, id: u64, result: Choices) -> bool {
-        let Some((pending, slot)) = self.pending else {
+    /// The slot of the pending request `id`; `None` when a newer one
+    /// replaced it, so its results are dropped.
+    fn pending_slot(&self, id: u64) -> Option<usize> {
+        self.pending.filter(|p| p.0 == id).map(|p| p.1)
+    }
+
+    /// Takes one route type the workers found. False when `id` is not the
+    /// pending request.
+    pub fn on_choice(&mut self, id: u64, route_type: RouteType, route: Route) -> bool {
+        let Some(slot) = self.pending_slot(id) else {
             return false;
         };
-        if pending != id {
+        let mut cards = self.saved[slot]
+            .take()
+            .and_then(|c| c.cards.ok())
+            .unwrap_or_default();
+        add_choice(&mut cards, route_type, route);
+        self.saved[slot] = Some(Choices::new(Ok(cards)));
+        true
+    }
+
+    /// Takes the workers' last answer. False when `id` is not the pending
+    /// request.
+    pub fn on_choices_done(&mut self, id: u64, error: Option<RouteError>) -> bool {
+        let Some(slot) = self.pending_slot(id) else {
             return false;
-        }
+        };
         self.pending = None;
-        if slot == self.slot() {
-            self.selected = 0;
+        if let Some(e) = error {
+            self.saved[slot] = Some(Choices::new(Err(e)));
         }
-        self.saved[slot] = Some(result);
         true
     }
 
     /// True while the choices for the current toggles are being computed.
     fn computing(&self) -> bool {
-        matches!(self.pending, Some((_, s)) if s == self.slot()) && self.current().is_none()
+        matches!(self.pending, Some((_, s)) if s == self.slot())
     }
 
     /// The selected route, if choices are shown.
@@ -275,7 +283,7 @@ impl RouteUi {
 
     fn current_cards(&self) -> &[RouteCard] {
         match self.current() {
-            Some(Ok(cards)) => cards,
+            Some(Choices { cards: Ok(c), .. }) => c,
             _ => &[],
         }
     }
@@ -331,7 +339,7 @@ impl RouteUi {
         if self.computing() {
             out.push(line("Computing routes…"));
         }
-        if let Some(Err(e)) = self.current() {
+        if let Some(Choices { cards: Err(e), .. }) = self.current() {
             let o = self.options;
             out.push(line(match (e, o.tolls_allowed, o.highways_allowed) {
                 (RouteError::NoRoute, false, false) => "No route without tolls or highways",
@@ -342,12 +350,12 @@ impl RouteUi {
         }
         for (i, c) in self.current_cards().iter().enumerate() {
             let names: Vec<&str> = c.types.iter().map(|&t| type_name(t)).collect();
-            let mut detail = format!("{} min · {:.1} km", minutes(c), c.route.length_m / 1000.0);
+            let mut detail = format!("{} min, {:.1} km", minutes(c), c.route.length_m / 1000.0);
             if c.route.uses_tolls {
-                detail.push_str(" · tolls");
+                detail.push_str(", tolls");
             }
             out.push(CardView {
-                text: format!("{} {}\n{detail}", i + 1, names.join(" · ")),
+                text: format!("{} {}\n{detail}", i + 1, names.join(", ")),
                 swatch: Some(card_color(c)),
                 selected: i == self.selected,
             });
@@ -360,72 +368,26 @@ impl RouteUi {
         self.cards().into_iter().map(|c| c.text).collect()
     }
 
-    /// The overlay lines: unselected routes first, the selected one last and
-    /// thicker, each in its type color.
-    pub fn lines(&self) -> Vec<OverlayLine> {
-        let shown = self.current_cards();
-        let line = |c: &RouteCard, width_px: f32| OverlayLine {
-            points: c.route.shape.iter().map(|&p| project(p)).collect(),
-            color: route_color(c.types.first().copied().unwrap_or(c.route.route_type)),
-            width_px,
-            casing: None,
-            avoid_labels: true,
-        };
-        let mut out: Vec<OverlayLine> = shown
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != self.selected)
-            .map(|(_, c)| line(c, OTHER_WIDTH_PX))
-            .collect();
-        if let Some(c) = shown.get(self.selected) {
-            out.push(line(c, SELECTED_WIDTH_PX));
-        }
-        out
-    }
-
-    /// A time tag per route, in its type color, the selected one last (on
-    /// top). Each sits at a different share of its route's length, so routes
-    /// that run together do not stack their tags.
-    fn tags(&self) -> Vec<RouteTag> {
-        let shown = self.current_cards();
-        let tag = |i: usize, c: &RouteCard| {
-            let t = c.types.first().copied().unwrap_or(c.route.route_type);
-            let share = (i + 1) as f64 / (shown.len() + 1) as f64;
-            Some(RouteTag {
-                pos: point_along(&c.route.shape, share)?,
-                text: format!("{} min", minutes(c)),
-                fill: route_color(t),
-                // Dark text on gold, white on the others.
-                ink: if t == RouteType::Fastest {
-                    Rgba([0x2B, 0x2F, 0x36, 0xFF])
-                } else {
-                    Rgba([0xFF; 4])
-                },
-            })
-        };
-        let selected = shown.get(self.selected).map(|c| (self.selected, c));
-        shown
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != self.selected)
-            .chain(selected)
-            .filter_map(|(i, c)| tag(i, c))
-            .collect()
-    }
-
-    /// The lines, their time tags and the pin at the selected route's
-    /// destination.
-    pub fn overlay(&self) -> MapOverlay {
+    /// The lines and time tags of the route choices as `camera` shows them,
+    /// and the pin at the selected route's destination.
+    pub fn overlay(&self, camera: &Camera) -> MapOverlay {
         let pin = self
-            .current_cards()
-            .get(self.selected)
-            .and_then(|c| c.route.shape.last())
+            .selected_route()
+            .and_then(|r| r.shape.last())
             .map(|&p| project(p));
+        let times: Vec<String> = self
+            .current_cards()
+            .iter()
+            .map(|c| format!("{} min", minutes(c)))
+            .collect();
+        let (lines, tags) = self.current().map_or_else(Default::default, |c| {
+            c.view.overlay(self.selected, &times, camera)
+        });
         MapOverlay {
-            lines: self.lines(),
+            lines,
             puck: None,
             pin,
-            tags: self.tags(),
+            tags,
             ..MapOverlay::default()
         }
     }
@@ -436,9 +398,11 @@ mod tests {
     use super::*;
     use brumie_core::routing::testgraph::{TestGraph, offset};
     use brumie_core::routing::{
-        RoadClass, RoutingSection, RoutingSource, SearchScratch, route_choices,
+        RoadClass, RouteRequest, RoutingSection, RoutingSource, SearchScratch, route,
+        route_choices_with,
     };
     use brumie_host::{load_pack, read_public_key};
+    use brumie_render_wgpu::OverlayLine;
     use std::path::{Path, PathBuf};
 
     const JAUDE: LonLat = LonLat {
@@ -462,12 +426,57 @@ mod tests {
         (pack, RouteUi::new())
     }
 
+    /// A camera that sees every route of `ui`.
+    fn camera(ui: &RouteUi) -> Camera {
+        let (min, max) = ui
+            .current()
+            .and_then(|c| c.view.bounds())
+            .unwrap_or((project(at(0.0, 0.0)), project(at(0.0, 0.0))));
+        Camera {
+            center: WorldPoint {
+                x: (min.x + max.x) / 2.0,
+                y: (min.y + max.y) / 2.0,
+            },
+            zoom: 13.0,
+            width: 800,
+            height: 600,
+            pixel_ratio: 1.0,
+            bearing_deg: 0.0,
+            pitch_deg: 0.0,
+        }
+    }
+
+    fn lines_of(ui: &RouteUi) -> Vec<OverlayLine> {
+        ui.overlay(&camera(ui)).lines
+    }
+
     /// Answers a request the way a routing worker would, at once.
     fn settle(ui: &mut RouteUi, src: &dyn RoutingSource, req: Option<ChoicesRequest>) {
         if let Some(r) = req {
             let mut scratch = SearchScratch::new();
-            let result = route_choices(src, r.from, r.to, r.options, &mut scratch);
-            assert!(ui.on_choices(r.id, result), "pending id is accepted");
+            let mut found = false;
+            let mut first_err = None;
+            let ends = route_choices_with(
+                src,
+                r.from,
+                r.to,
+                r.options,
+                &mut scratch,
+                &mut |t, route| {
+                    match route {
+                        Ok(route) => {
+                            found = true;
+                            assert!(ui.on_choice(r.id, t, route), "pending id is accepted");
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                    true
+                },
+            );
+            let error = (!found).then(|| ends.err().or(first_err).unwrap_or(RouteError::NoRoute));
+            assert!(ui.on_choices_done(r.id, error), "pending id is accepted");
         }
     }
 
@@ -488,16 +497,16 @@ mod tests {
         let (pack, mut ui) = fixture_ui();
         let src = pack.routing().expect("routing");
         click(&mut ui, &src, JAUDE);
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
         click(&mut ui, &src, STATION);
         let text = ui.cards_text();
         assert!(!text.is_empty());
         assert!(text[2].starts_with("1 "), "first card is numbered 1");
-        assert!(text[2].contains(" min · "));
+        assert!(text[2].contains(" min, "));
         assert!(text[2].contains(" km"));
-        assert!(!ui.lines().is_empty());
-        assert_eq!(ui.lines().len(), text.len() - 2);
-        assert!(ui.lines().iter().all(|l| l.avoid_labels));
+        assert!(!lines_of(&ui).is_empty());
+        assert_eq!(lines_of(&ui).len(), text.len() - 2);
+        assert!(lines_of(&ui).iter().all(|l| l.avoid_labels));
     }
 
     #[test]
@@ -509,7 +518,7 @@ mod tests {
         settle(&mut ui, &src, Some(req));
         let text = ui.cards_text();
         assert!(text[2].starts_with("1 "));
-        assert!(!ui.lines().is_empty());
+        assert!(!lines_of(&ui).is_empty());
         assert_eq!(ui.pending_start(), None);
     }
 
@@ -533,11 +542,11 @@ mod tests {
         click(&mut ui, &src, STATION);
         click(&mut ui, &src, JAUDE);
         assert_eq!(ui.cards_text(), ON);
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
         // The fourth click starts over.
         click(&mut ui, &src, JAUDE);
         click(&mut ui, &src, STATION);
-        assert!(!ui.lines().is_empty());
+        assert!(!lines_of(&ui).is_empty());
     }
 
     fn at(east_m: f64, north_m: f64) -> LonLat {
@@ -584,7 +593,7 @@ mod tests {
     const ON: [&str; 2] = ["Tolls on · T to change", HIGHWAYS_ON];
     const HIGHWAYS_ON: &str = "Highways on · H to change";
 
-    const ALL_TYPES: &str = "Fastest · Eco · Shortest · Simplest";
+    const ALL_TYPES: &str = "Fastest, Eco, Shortest, Simplest";
 
     /// The only road is a toll road.
     fn toll_only_graph() -> Vec<u8> {
@@ -634,22 +643,22 @@ mod tests {
         click(&mut ui, &src, at(2300.0, 5.0));
         let on = ui.cards_text();
         assert_eq!(on.len(), 4);
-        assert!(on[2].contains("Fastest") && on[2].contains(" · tolls"));
-        assert!(on[3].starts_with("2 Eco · Shortest · Simplest\n") && !on[3].contains(" · tolls"));
-        assert_eq!(ui.lines().len(), 2);
+        assert!(on[2].contains("Fastest") && on[2].contains(", tolls"));
+        assert!(on[3].starts_with("2 Eco, Shortest, Simplest\n") && !on[3].contains(", tolls"));
+        assert_eq!(lines_of(&ui).len(), 2);
 
         assert!(key(&mut ui, &src, UiKey::Tolls));
         let off = ui.cards_text();
         assert_eq!(off.len(), 3);
         assert_eq!(off[..2], ["Tolls off · T to change", HIGHWAYS_ON]);
         assert!(off[2].starts_with(&format!("1 {ALL_TYPES}\n")));
-        assert!(!off[2].contains(" · tolls"));
-        assert_eq!(ui.lines().len(), 1);
+        assert!(!off[2].contains(", tolls"));
+        assert_eq!(lines_of(&ui).len(), 1);
 
         // No source: the saved tolls-on result is shown.
         assert!(ui.on_key(false, UiKey::Tolls).0);
         assert_eq!(ui.cards_text(), on);
-        assert_eq!(ui.lines().len(), 2);
+        assert_eq!(lines_of(&ui).len(), 2);
     }
 
     #[test]
@@ -659,7 +668,7 @@ mod tests {
         let mut ui = RouteUi::new();
         click(&mut ui, &src, at(100.0, 5.0));
         assert!(key(&mut ui, &src, UiKey::Tolls));
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
         click(&mut ui, &src, at(2300.0, 5.0));
         let text = ui.cards_text();
         assert_eq!(text.len(), 3);
@@ -677,7 +686,7 @@ mod tests {
         let text = ui.cards_text();
         assert_eq!(text.len(), 3);
         assert!(text[2].starts_with(&format!("1 {ALL_TYPES}\n")));
-        assert!(text[2].contains(" · tolls"));
+        assert!(text[2].contains(", tolls"));
 
         assert!(key(&mut ui, &src, UiKey::Tolls));
         assert_eq!(
@@ -688,7 +697,7 @@ mod tests {
                 "No route without tolls"
             ]
         );
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
     }
 
     #[test]
@@ -734,26 +743,16 @@ mod tests {
         let src = RoutingSection::open(&bytes).unwrap();
         let mut ui = RouteUi::new();
         click(&mut ui, &src, at(100.0, 5.0));
-        assert!(ui.overlay().tags.is_empty());
+        assert!(ui.overlay(&camera(&ui)).tags.is_empty());
         click(&mut ui, &src, at(2300.0, 5.0));
         let cards = ui.current_cards().len();
         assert!(cards > 1);
-        let overlay = ui.overlay();
+        let overlay = ui.overlay(&camera(&ui));
         assert_eq!(overlay.tags.len(), cards);
         assert!(overlay.tags.iter().all(|t| t.text.ends_with(" min")));
         // The selected card's tag comes last (on top), like its line.
         let fill = overlay.lines.last().unwrap().color;
         assert_eq!(overlay.tags.last().unwrap().fill, fill);
-    }
-
-    #[test]
-    fn point_along_walks_the_shape() {
-        let shape = [at(0.0, 0.0), at(100.0, 0.0), at(100.0, 300.0)];
-        let p = point_along(&shape, 0.5).unwrap();
-        let want = project(at(100.0, 100.0));
-        assert!((p.x - want.x).abs() < 1e-8 && (p.y - want.y).abs() < 1e-8);
-        assert_eq!(point_along(&shape[..1], 0.5), Some(project(shape[0])));
-        assert_eq!(point_along(&[], 0.5), None);
     }
 
     #[test]
@@ -768,9 +767,9 @@ mod tests {
         key(&mut ui, &src, UiKey::Tolls);
         assert!(ui.cards()[2].selected);
         assert!(!key(&mut ui, &src, UiKey::Digit(2)));
-        let lines = ui.lines();
+        let lines = lines_of(&ui);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].width_px, 8.0);
+        assert_eq!(lines[0].width_px, 10.0);
     }
 
     #[test]
@@ -798,19 +797,19 @@ mod tests {
         let fastest = route_color(RouteType::Fastest);
         let eco = route_color(RouteType::Eco);
 
-        let lines = ui.lines();
+        let lines = lines_of(&ui);
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].width_px, 5.0);
+        assert_eq!(lines[0].width_px, 7.0);
         assert_eq!(lines[0].color, eco);
-        assert_eq!(lines[1].width_px, 8.0);
+        assert_eq!(lines[1].width_px, 10.0);
         assert_eq!(lines[1].color, fastest);
 
         assert!(key(&mut ui, &src, UiKey::Digit(2)));
-        let lines = ui.lines();
+        let lines = lines_of(&ui);
         assert_eq!(lines[0].color, fastest);
-        assert_eq!(lines[0].width_px, 5.0);
+        assert_eq!(lines[0].width_px, 7.0);
         assert_eq!(lines[1].color, eco);
-        assert_eq!(lines[1].width_px, 8.0);
+        assert_eq!(lines[1].width_px, 10.0);
         // Keys past the last card do nothing.
         assert!(!key(&mut ui, &src, UiKey::Digit(6)));
         assert!(!key(&mut ui, &src, UiKey::Digit(0)));
@@ -843,7 +842,7 @@ mod tests {
                 "No road within 500 m of the start"
             ]
         );
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
     }
 
     /// The only road is a free motorway.
@@ -865,8 +864,8 @@ mod tests {
         let on = ui.cards_text();
         assert_eq!(on.len(), 4);
         assert!(on[2].starts_with("1 Fastest"));
-        assert!(on[3].starts_with("2 Eco · Shortest · Simplest\n"));
-        assert_eq!(ui.lines().len(), 2);
+        assert!(on[3].starts_with("2 Eco, Shortest, Simplest\n"));
+        assert_eq!(lines_of(&ui).len(), 2);
 
         assert!(key(&mut ui, &src, UiKey::Highways));
         let off = ui.cards_text();
@@ -876,7 +875,7 @@ mod tests {
             ["Tolls on · T to change", "Highways off · H to change"]
         );
         assert!(off[2].starts_with(&format!("1 {ALL_TYPES}\n")));
-        assert_eq!(ui.lines().len(), 1);
+        assert_eq!(lines_of(&ui).len(), 1);
 
         // No source: the saved highways-on result is shown.
         assert!(ui.on_key(false, UiKey::Highways).0);
@@ -923,7 +922,7 @@ mod tests {
         );
         key(&mut ui, &src, UiKey::Tolls);
         assert_eq!(ui.cards_text()[2], "No route without tolls or highways");
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
     }
 
     #[test]
@@ -952,7 +951,7 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         let req = ui.on_right_click(true, project(at(2300.0, 5.0)));
         assert_eq!(ui.cards_text()[2..], ["Computing routes…"]);
-        assert!(ui.lines().is_empty());
+        assert!(lines_of(&ui).is_empty());
         settle(&mut ui, &src, req);
         assert!(ui.cards_text()[2].starts_with("1 "));
     }
@@ -965,12 +964,58 @@ mod tests {
         let first = ui.set_route(at(100.0, 5.0), at(2300.0, 5.0));
         let second = ui.set_route(at(100.0, 5.0), at(2300.0, 30_000.0));
         assert!(first.id != second.id);
-        let mut scratch = SearchScratch::new();
-        let old = route_choices(&src, first.from, first.to, first.options, &mut scratch);
-        assert!(!ui.on_choices(first.id, old), "stale id");
+        let found = a_route(&src);
+        assert!(
+            !ui.on_choice(first.id, RouteType::Fastest, found),
+            "stale id"
+        );
+        assert!(!ui.on_choices_done(first.id, None), "stale id");
         assert_eq!(ui.cards_text()[2..], ["Computing routes…"]);
         settle(&mut ui, &src, Some(second));
         assert_eq!(ui.cards_text()[2], "No road within 500 m of the end");
+    }
+
+    /// The toll graph's fastest route.
+    fn a_route(src: &dyn RoutingSource) -> Route {
+        let req = RouteRequest {
+            origin: at(100.0, 5.0),
+            destination: at(2300.0, 5.0),
+            route_type: RouteType::Fastest,
+            options: RouteOptions::ALLOW_ALL,
+        };
+        route(src, &req, &mut SearchScratch::new()).expect("a route")
+    }
+
+    #[test]
+    fn cards_show_as_they_come() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        let req = ui.set_route(at(100.0, 5.0), at(2300.0, 5.0));
+        assert!(ui.on_choice(req.id, RouteType::Fastest, a_route(&src)));
+        let text = ui.cards_text();
+        assert_eq!(text[2], "Computing routes…");
+        assert!(text[3].starts_with("1 Fastest\n"));
+        assert_eq!(lines_of(&ui).len(), 1);
+        assert!(ui.on_choices_done(req.id, None));
+        assert_eq!(ui.cards_text().len(), 3);
+    }
+
+    #[test]
+    fn a_replaced_request_leaves_no_partial_cards() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        let first = ui.set_route(at(100.0, 5.0), at(2300.0, 5.0));
+        assert!(ui.on_choice(first.id, RouteType::Fastest, a_route(&src)));
+        // Tolls off stops the first request; tolls on asks again.
+        let (_, second) = ui.on_key(true, UiKey::Tolls);
+        assert!(second.is_some());
+        let (_, third) = ui.on_key(true, UiKey::Tolls);
+        let third = third.expect("the partial result is not kept");
+        assert_eq!(ui.cards_text()[2..], ["Computing routes…"]);
+        settle(&mut ui, &src, Some(third));
+        assert_eq!(ui.cards_text().len(), 4);
     }
 
     #[test]
