@@ -8,8 +8,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.contentcapture.ContentCaptureManager
 import org.brumie.app.ui.BrumieApp
@@ -19,18 +17,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         keepTextOnDevice()
-        setContent {
-            val dark = isSystemInDarkTheme()
-            // Here and not once in onCreate: a switch between day and night keeps the activity.
-            LaunchedEffect(dark) { matchSystemBars(dark) }
-            BrumieTheme { BrumieApp() }
-        }
-    }
-
-    /** The app draws behind the system bars; their icons are dark by day and light by night. */
-    private fun matchSystemBars(dark: Boolean) {
-        val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
-        enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        // System bar icons: dark by day, light by night. The style is kept and applied again on
+        // every configuration change, so it must read day or night itself, not be told here.
+        val bars = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+        setContent { BrumieTheme { BrumieApp() } }
     }
 
     /**
