@@ -620,8 +620,8 @@ OK; two asks, fixed in f16da0d:
 Built on branch `plan-4-4a-first-drive` (Tasks 1-10, subagent-driven, every
 task reviewed, then a final review and its fix pass, rulings R7-R9). Checked on
 the phone in two parts on 2026-12-29: real GPS on a924c2a, then the simulated
-drive and the measurements on bfda9d5. The drive works. Three bugs, none
-blocking, are open below, and a short list is still to check.
+drive and the measurements on bfda9d5. The drive works. Three bugs were
+found (fixed since, see below), and a short list is still to check.
 
 Real GPS and permission, over wireless adb (debug build of a924c2a, lifted
 Puy-de-Dôme pack, night, portrait):
@@ -691,21 +691,26 @@ night, portrait, follow mode with labels; "late" = over 1.5 vsync):
   the proof is the window's `KEEP_SCREEN_ON` flag, set during a trip and gone
   after End.
 
-Bugs found, not fixed:
-- Day: the status bar's icons stay white on the light map and can hardly be
-  read. Minor. Seen in a trip after switching from night to day; nothing in
-  `MainActivity` or the manifest's theme asks for dark icons, so other light
-  screens should have it too.
-- Landscape: the puck touches the left edge of the trip panel, and the toll
-  switch and the speed disc cover the road just ahead of it. Minor, a layout
-  choice to revisit (`DrivingScreen.kt`).
-- Debug simulator: after a wrong turn the car can stop for good on the route,
-  with "Waiting for GPS position" (seen once at ×16, GPS poor, 4.1 km before
-  the end). Likely cause, from the code: the wrong road is 3 km long and had
-  come back onto the route, so no new route came, and `tick` in
-  `ffi/src/sim.rs` only follows a new one. Release builds have no simulator.
+Bugs found, fixed on 2026-12-30 (branch `fix-plan-4-4a-bugs`):
+- Day: the status bar's icons stayed white on the light map. `enableEdgeToEdge`
+  now runs once in `onCreate` with a style that reads day or night itself: the
+  library keeps the first style and applies it again on every configuration
+  change. Checked on the phone: day and night, live switches, both landscapes.
+  Not checked: Android 14 and older, where the app now also draws behind the
+  system bars.
+- Landscape: the panels share a column on the left and the car sits in the
+  middle of the map beside it (owner's choice). `FollowCamera::set_puck_x`
+  places it and turns the view a little, so the road ahead still goes straight
+  up; the arrow follows. Speed, limit and attribution are at the bottom of the
+  map, the badges are left out, and the road is one line when lanes show.
+  Checked on the phone by day, with and without lanes.
+- Debug simulator: after a wrong turn that came back onto the route, no new
+  route came and the car stopped for good. It now goes on along its route, in
+  the viewer too. Desktop test only.
 
 Still to check on the phone:
+- Landscape at night, and a wrong turn in the simulated drive after the fixes
+  above.
 - The refresh rate request while standing still with live fixes, also near a
   turn (see the carry-over on jitter): needs real GPS. And its return on a
   touch.
