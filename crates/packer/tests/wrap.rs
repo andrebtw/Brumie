@@ -89,7 +89,7 @@ fn keygen_then_wrap_roundtrip() {
     assert_eq!(pack.manifest().ban_date, 0);
     assert_eq!(
         pack.manifest().attribution,
-        "© OpenStreetMap contributors · © OpenMapTiles"
+        "© OpenStreetMap contributors, © OpenMapTiles"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -277,7 +277,7 @@ fn committed_fixture_verifies_with_dev_key() {
     assert_eq!(pack.manifest().pack_id, "clermont");
     assert_eq!(
         pack.manifest().attribution,
-        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
+        "© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale"
     );
     assert!(pack.section(SectionKind::MapTiles).is_some());
     assert!(pack.section(SectionKind::Routing).is_some());
@@ -452,7 +452,7 @@ fn add_search_keeps_other_sections() {
     assert_eq!(m.ban_date, 20261220);
     assert_eq!(
         m.attribution,
-        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
+        "© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale"
     );
 
     // Running it again on the new pack replaces the Search section.
@@ -541,7 +541,7 @@ fn wrap_search_sets_ban_attribution() {
     assert_eq!(pack.manifest().ban_date, 20261220);
     assert_eq!(
         pack.manifest().attribution,
-        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
+        "© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -580,4 +580,30 @@ fn ban_and_ban_date_go_together() {
     args.extend(["--ban", "a.csv.gz", "b.csv.gz", "--ban-date", "20261220"]);
     let err = String::from_utf8_lossy(&packer(&args).stderr).into_owned();
     assert!(err.contains("missing.secret"), "{err}");
+}
+
+#[test]
+fn no_middle_dot_in_the_section_or_attribution() {
+    use brumie_core::search::SearchIndex;
+    let dir = temp_dir("nodot");
+    let (secret, pubkey, pack_in, search) = add_search_inputs(&dir);
+    let out_path = dir.join("with-search.brumiepack");
+    assert!(
+        add_search(&pack_in, &search, &secret, &out_path)
+            .status
+            .success()
+    );
+    let bytes = std::fs::read(&out_path).unwrap();
+    let pack = Pack::open(&bytes, &[(0, PublicKey(pubkey))]).expect("open");
+    let section = pack.section(SectionKind::Search).unwrap();
+    let index = SearchIndex::open(section).expect("search section opens");
+    assert!(index.entry_count() >= 2, "commune and street");
+    for id in 0..index.entry_count() {
+        let e = index.entry(id).expect("entry");
+        for text in [e.name, e.detail, e.street] {
+            assert!(!text.contains('·'), "entry {id}");
+        }
+    }
+    assert!(!pack.manifest().attribution.contains('·'));
+    let _ = std::fs::remove_dir_all(&dir);
 }

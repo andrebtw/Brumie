@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! 0   [u8;4]  magic "BRSX"
-//! 4   u16     version (1)
+//! 4   u16     version (2)
 //! 6   u16     reserved
 //! 8   u32     entry count        (<= 1 << 24)
 //! 12  u32     token count        (<= 1 << 22)
@@ -27,26 +27,32 @@
 //! 44  u32     strings length
 //! 48  u32     numbers offset
 //! 52  u32     numbers length
-//! 56  8 bytes reserved
+//! 56  u32     features offset
+//! 60  u32     feature count      (<= 1 << 24)
 //! 64  tables, in the order the writer emits them:
-//!       entries, block index, dictionary, postings, strings, numbers
+//!       entries, block index, dictionary, postings, strings, numbers,
+//!       features
 //! ```
 //!
 //! Each table must lie inside the section. The entry table is
-//! `entry count x 28` bytes and the block index `blocks x 4` bytes.
+//! `entry count x 36` bytes, the block index `blocks x 4` bytes and the
+//! features table `feature count x 12` bytes.
 //!
-//! # Entry record (28 bytes)
+//! # Entry record (36 bytes)
 //!
 //! ```text
 //! 0  u8   kind (1 commune, 2 street, 3 locality, 4 place)
-//! 1  u8   flags (zero)
+//! 1  u8   house suffix code (see "House numbers")
 //! 2  u16  category id (0 none)
 //! 4  u32  commune entry id, or u32::MAX
 //! 8  i32  lon e7
 //! 12 i32  lat e7
 //! 16 u32  name offset (into the string pool)
-//! 20 u32  context offset (into the string pool)
+//! 20 u32  detail offset (into the string pool), or u32::MAX (empty)
 //! 24 u32  numbers offset (into the numbers table), or u32::MAX
+//! 28 u32  street offset (into the string pool), or u32::MAX (empty)
+//! 32 u16  house number (0 none)
+//! 34 u16  reserved
 //! ```
 //!
 //! # String pool
@@ -77,19 +83,28 @@
 //! varint `lat` delta (e7, from the entry position). Sorted by (number,
 //! suffix). Suffix codes: 0 none, 1 bis, 2 ter, 3 quater, 4 quinquies, 10..=35
 //! letters a..z.
+//!
+//! # Features
+//!
+//! Map feature id to entry: `u64` feature id then `u32` entry id, the ids
+//! strictly ascending. The order is not checked at open (that would not be
+//! O(1)): an unsorted table only makes lookups miss.
 use alloc::string::String;
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::geo::LonLat;
 
 pub(crate) const MAGIC: &[u8; 4] = b"BRSX";
-pub(crate) const VERSION: u16 = 1;
+pub(crate) const VERSION: u16 = 2;
 pub(crate) const HEADER: usize = 64;
-pub(crate) const ENTRY_SIZE: usize = 28;
+pub(crate) const ENTRY_SIZE: usize = 36;
+pub(crate) const FEATURE_SIZE: usize = 12;
 pub(crate) const BLOCK: usize = 16;
 pub(crate) const NONE: u32 = u32::MAX;
 pub(crate) const MAX_ENTRIES: u32 = 1 << 24;
 pub(crate) const MAX_TOKENS: u32 = 1 << 22;
+pub(crate) const MAX_FEATURES: u32 = 1 << 24;
 pub(crate) const MAX_STRING: usize = 255;
 pub(crate) const MAX_NUMBERS: usize = 4096;
 const LON_LIMIT_E7: i64 = 1_800_000_000;
@@ -146,7 +161,7 @@ pub struct HouseNumber {
     pub pos: LonLat,
 }
 
-fn valid_suffix(s: u8) -> bool {
+pub(crate) fn valid_suffix(s: u8) -> bool {
     s <= 4 || (10..=35).contains(&s)
 }
 
@@ -200,7 +215,12 @@ pub struct Entry<'a> {
     pub commune: Option<u32>,
     pub pos: LonLat,
     pub name: &'a str,
-    pub context: &'a str,
+    /// A commune's département, a street's postcode; empty otherwise.
+    pub detail: &'a str,
+    /// A place's street, empty when unknown.
+    pub street: &'a str,
+    /// A place's house number and suffix code.
+    pub house: Option<(u16, u8)>,
 }
 
 /// A posting list: where it starts in the postings table and its length.
@@ -219,6 +239,7 @@ pub struct SearchIndex<'a> {
     postings: &'a [u8],
     strings: &'a [u8],
     numbers: &'a [u8],
+    features: &'a [u8],
     entry_count: u32,
     token_count: u32,
 }
@@ -303,6 +324,10 @@ impl<'a> SearchIndex<'a> {
         if entry_count > MAX_ENTRIES || token_count > MAX_TOKENS {
             return Err(SearchError::BadHeader);
         }
+        let feature_count = h(60)?;
+        if feature_count > MAX_FEATURES {
+            return Err(SearchError::BadHeader);
+        }
         let blocks = u64::from(token_count).div_ceil(BLOCK as u64);
         Ok(SearchIndex {
             entries: region(bytes, h(16)?, u64::from(entry_count) * ENTRY_SIZE as u64)?,
@@ -311,6 +336,11 @@ impl<'a> SearchIndex<'a> {
             postings: region(bytes, h(32)?, u64::from(h(36)?))?,
             strings: region(bytes, h(40)?, u64::from(h(44)?))?,
             numbers: region(bytes, h(48)?, u64::from(h(52)?))?,
+            features: region(
+                bytes,
+                h(56)?,
+                u64::from(feature_count) * FEATURE_SIZE as u64,
+            )?,
             entry_count,
             token_count,
         })
@@ -355,6 +385,15 @@ impl<'a> SearchIndex<'a> {
         core::str::from_utf8(bytes).ok()
     }
 
+    /// A string offset where `u32::MAX` means the empty string.
+    fn optional_string(&self, off: u32) -> Option<&'a str> {
+        if off == NONE {
+            Some("")
+        } else {
+            self.string(off)
+        }
+    }
+
     /// Entry `id`, or `None` if out of range or any field is invalid.
     pub fn entry(&self, id: u32) -> Option<Entry<'a>> {
         let r = self.record(id)?;
@@ -366,14 +405,38 @@ impl<'a> SearchIndex<'a> {
             _ => return None,
         };
         let pos = from_e7(i64::from(i32_at(r, 8)?), i64::from(i32_at(r, 12)?))?;
+        let suffix = r[1];
+        if !valid_suffix(suffix) {
+            return None;
+        }
+        let number = u16::from_le_bytes([r[32], r[33]]);
         Some(Entry {
             kind,
             category,
             commune,
             pos,
             name: self.string(u32_at(r, 16)?)?,
-            context: self.string(u32_at(r, 20)?)?,
+            detail: self.optional_string(u32_at(r, 20)?)?,
+            street: self.optional_string(u32_at(r, 28)?)?,
+            house: (number != 0).then_some((number, suffix)),
         })
+    }
+
+    /// The entry holding the map feature `feature_id`. O(log n).
+    pub fn entry_of_feature(&self, feature_id: u64) -> Option<u32> {
+        let (mut lo, mut hi) = (0, self.features.len() / FEATURE_SIZE);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * FEATURE_SIZE;
+            let r = self.features.get(at..at.checked_add(FEATURE_SIZE)?)?;
+            let id = u64::from_le_bytes(r.get(..8)?.try_into().ok()?);
+            match id.cmp(&feature_id) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return u32_at(r, 8).filter(|&e| e < self.entry_count),
+            }
+        }
+        None
     }
 
     /// House numbers of entry `id`. Empty for an unknown or invalid entry;
@@ -628,14 +691,17 @@ mod tests {
         }
     }
 
-    fn entry(kind: EntryKind, name: &str, ctx: &str, sc: &[&str]) -> BuildEntry {
+    fn entry(kind: EntryKind, name: &str, detail: &str, sc: &[&str]) -> BuildEntry {
         BuildEntry {
             kind,
             category: 0,
             commune: None,
             pos: ll(3.0870, 45.7772),
             name: name.to_string(),
-            context: ctx.to_string(),
+            detail: detail.to_string(),
+            street: String::new(),
+            house: None,
+            features: Vec::new(),
             search_context: sc.iter().map(|s| s.to_string()).collect(),
             numbers: Vec::new(),
         }
@@ -668,18 +734,16 @@ mod tests {
         let mut l = entry(EntryKind::Locality, "Montferrand", "Clermont-Ferrand", &[]);
         l.commune = Some(0);
         assert_eq!(b.add(l), 2);
-        let mut p = entry(
-            EntryKind::Place,
-            "",
-            "Boulangerie, Clermont-Ferrand",
-            &["Clermont-Ferrand"],
-        );
+        let mut p = entry(EntryKind::Place, "", "", &["Clermont-Ferrand"]);
         p.category = crate::search::CATEGORIES
             .iter()
             .find(|c| c.words.contains(&"boulangerie"))
             .unwrap()
             .id;
         p.commune = Some(0);
+        p.street = "Rue Jaude".to_string();
+        p.house = Some((3, 1));
+        p.features = vec![31, 11];
         assert_eq!(b.add(p), 3);
         b.finish()
     }
@@ -738,17 +802,17 @@ mod tests {
                 Some(0),
                 ll(3.0870, 45.7772),
                 "",
-                "Boulangerie, Clermont-Ferrand",
+                "",
             ),
         ];
-        for (i, (kind, cat, commune, pos, name, ctx)) in expect.into_iter().enumerate() {
+        for (i, (kind, cat, commune, pos, name, detail)) in expect.into_iter().enumerate() {
             let e = ix.entry(i as u32).unwrap();
             assert_eq!(e.kind, kind, "entry {i}");
             assert_eq!(e.category, cat, "entry {i}");
             assert_eq!(e.commune, commune, "entry {i}");
             assert!(near(e.pos, pos), "entry {i} position");
             assert_eq!(e.name, name, "entry {i}");
-            assert_eq!(e.context, ctx, "entry {i}");
+            assert_eq!(e.detail, detail, "entry {i}");
         }
         assert!(ix.entry(4).is_none());
 
@@ -844,6 +908,9 @@ mod tests {
             let _ = ix.entry(i);
             let _ = ix.house_numbers(i).count();
         }
+        for id in [0, 11, 21, 31, u64::MAX] {
+            assert!(ix.entry_of_feature(id).is_none_or(|e| e < ix.entry_count()));
+        }
         let mut it = ix.dict();
         let mut n = 0;
         while let Some((t, p)) = it.next() {
@@ -899,6 +966,132 @@ mod tests {
         );
         h[0] = b'X';
         assert_eq!(SearchIndex::open(&h).err(), Some(SearchError::BadMagic));
+    }
+
+    /// One place with every new field set, then one with none.
+    fn two_places() -> Vec<u8> {
+        let mut b = IndexBuilder::new();
+        let mut p = entry(EntryKind::Place, "Chez Test", "63000", &[]);
+        p.street = "Rue Blatin".to_string();
+        p.house = Some((18, 1));
+        b.add(p);
+        let mut q = entry(EntryKind::Place, "", "", &[]);
+        // House number 0 is no house number.
+        q.house = Some((0, 1));
+        b.add(q);
+        b.finish()
+    }
+
+    fn entries_at(bytes: &[u8]) -> usize {
+        u32_at(bytes, 16).unwrap() as usize
+    }
+
+    #[test]
+    fn entry_round_trips_the_new_fields() {
+        let bytes = two_places();
+        let ix = SearchIndex::open(&bytes).unwrap();
+        let e = ix.entry(0).unwrap();
+        assert_eq!(
+            (e.name, e.detail, e.street, e.house),
+            ("Chez Test", "63000", "Rue Blatin", Some((18, 1)))
+        );
+        let e = ix.entry(1).unwrap();
+        assert_eq!((e.name, e.detail, e.street, e.house), ("", "", "", None));
+        // An empty detail or street is stored as u32::MAX.
+        let r = entries_at(&bytes) + ENTRY_SIZE;
+        assert_eq!(u32_at(&bytes, r + 20), Some(NONE));
+        assert_eq!(u32_at(&bytes, r + 28), Some(NONE));
+    }
+
+    #[test]
+    fn version_1_is_unsupported() {
+        let mut bytes = sample();
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            SearchIndex::open(&bytes).err(),
+            Some(SearchError::UnsupportedVersion(1))
+        );
+    }
+
+    #[test]
+    fn bad_street_offset_or_suffix_gives_none() {
+        let good = two_places();
+        let r = entries_at(&good);
+        let strings_len = u32_at(&good, 44).unwrap();
+        for at in [20, 28] {
+            let mut bytes = good.clone();
+            bytes[r + at..r + at + 4].copy_from_slice(&strings_len.to_le_bytes());
+            assert_eq!(SearchIndex::open(&bytes).unwrap().entry(0), None, "{at}");
+        }
+        let mut bytes = good.clone();
+        bytes[r + 1] = 7;
+        assert_eq!(SearchIndex::open(&bytes).unwrap().entry(0), None);
+    }
+
+    #[test]
+    fn entry_of_feature_finds_every_id() {
+        let mut b = IndexBuilder::new();
+        for i in 0..100u64 {
+            let mut e = entry(EntryKind::Place, "x", "", &[]);
+            // Ten ids per entry (10, 20, .. 10 000), interleaved across entries.
+            e.features = (0..10).map(|k| (k * 100 + i + 1) * 10).collect();
+            b.add(e);
+        }
+        // An id claimed twice stays with the first entry.
+        let mut again = entry(EntryKind::Place, "y", "", &[]);
+        again.features = vec![10, 10_000];
+        b.add(again);
+        let bytes = b.finish();
+        let ix = SearchIndex::open(&bytes).unwrap();
+        for n in 1..=1000u64 {
+            assert_eq!(
+                ix.entry_of_feature(n * 10),
+                Some(((n - 1) % 100) as u32),
+                "{n}"
+            );
+            assert_eq!(ix.entry_of_feature(n * 10 + 1), None, "{n}");
+        }
+        for missing in [0, 9, 10_010, u64::MAX] {
+            assert_eq!(ix.entry_of_feature(missing), None, "{missing}");
+        }
+        let empty = IndexBuilder::new().finish();
+        assert_eq!(
+            SearchIndex::open(&empty).unwrap().entry_of_feature(10),
+            None
+        );
+    }
+
+    #[test]
+    fn hostile_feature_table_never_panics() {
+        let good = sample();
+        let at = u32_at(&good, 56).unwrap() as usize;
+        assert_eq!(u32_at(&good, 60), Some(2));
+        assert_eq!(at + 2 * FEATURE_SIZE, good.len(), "written last");
+
+        // Unsorted ids.
+        let mut bytes = good.clone();
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        exercise(&bytes);
+
+        // An entry id past the entry table.
+        let mut bytes = good.clone();
+        bytes[at + 8..at + 12].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            SearchIndex::open(&bytes).unwrap().entry_of_feature(11),
+            None
+        );
+
+        // A table past the section, or too large.
+        for (offset, value) in [
+            (56, good.len() as u32),
+            (56, u32::MAX),
+            (60, 3),
+            (60, MAX_FEATURES + 1),
+        ] {
+            let mut bytes = good.clone();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(SearchIndex::open(&bytes).is_err(), "{offset} {value}");
+        }
     }
 
     #[test]

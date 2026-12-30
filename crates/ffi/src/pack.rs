@@ -152,27 +152,45 @@ impl PackHandle {
     /// The fixture's map tiles alone (no Routing, Search or Atlas section),
     /// re-signed by a test key with id 7.
     pub(crate) fn tiles_only_fixture() -> Arc<PackHandle> {
+        Self::resigned_fixture(&[brumie_core::pack::SectionKind::MapTiles], |_, _| {})
+    }
+
+    /// The fixture's `kinds` sections, each passed to `edit`, re-signed by a
+    /// test key with id 7.
+    pub(crate) fn resigned_fixture(
+        kinds: &[brumie_core::pack::SectionKind],
+        edit: impl Fn(brumie_core::pack::SectionKind, &mut Vec<u8>),
+    ) -> Arc<PackHandle> {
         use brumie_core::pack::{Pack, PackInfo, SectionKind, write_pack};
         use ed25519_dalek::SigningKey;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
         let bytes = std::fs::read(dir.join("clermont.brumiepack")).expect("fixture");
         let fixture = Pack::open(&bytes, &[TEST_DEV_KEY]).expect("fixture opens");
-        let tiles = fixture.section(SectionKind::MapTiles).expect("tiles");
+        let sections: Vec<(SectionKind, Vec<u8>)> = kinds
+            .iter()
+            .map(|&kind| {
+                let mut data = fixture.section(kind).expect("section").to_vec();
+                edit(kind, &mut data);
+                (kind, data)
+            })
+            .collect();
+        let sections: Vec<(SectionKind, &[u8])> =
+            sections.iter().map(|(k, d)| (*k, d.as_slice())).collect();
         let key = SigningKey::from_bytes(&[7; 32]);
         let out = write_pack(
             &PackInfo {
-                pack_id: "tiles-only".into(),
+                pack_id: "resigned".into(),
                 build_date: 20261228,
                 osm_date: 20261220,
                 ban_date: 0,
                 attribution: "© OpenStreetMap contributors".into(),
             },
-            &[(SectionKind::MapTiles, tiles)],
+            &sections,
             7,
             &key,
         );
         let tmp = std::env::temp_dir().join(format!(
-            "brumie-ffi-tiles-only-{}-{:?}",
+            "brumie-ffi-resigned-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

@@ -65,7 +65,7 @@ fn fixture_credits_ban() {
     let m = pack.manifest();
     assert_eq!(
         m.attribution,
-        "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
+        "© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale"
     );
     assert_ne!(m.ban_date, 0, "fixture has a BAN date");
 }
@@ -194,12 +194,23 @@ fn missing_accent() {
     });
 }
 
-/// True when two results show the same row (kind, name and context).
+/// True when two results show the same row (every field a row is made of).
 fn has_repeated_rows(r: &[SearchResult<'_>]) -> bool {
     r.iter().enumerate().any(|(k, a)| {
         r[..k].iter().any(|b| {
-            (a.entry.kind, a.entry.name, a.entry.context, a.house)
-                == (b.entry.kind, b.entry.name, b.entry.context, b.house)
+            let row = |r: &SearchResult<'_>| {
+                let e = r.entry;
+                (
+                    e.kind,
+                    e.category,
+                    e.commune,
+                    e.name.to_string(),
+                    e.detail.to_string(),
+                )
+            };
+            row(a) == row(b)
+                && (a.entry.street, a.entry.house, a.house)
+                    == (b.entry.street, b.entry.house, b.house)
         })
     })
 }

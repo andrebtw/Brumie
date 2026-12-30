@@ -6,11 +6,39 @@
 //! or a position (project rule 1).
 
 use brumie_core::geo::LonLat;
-use brumie_core::search::{self, MAX_QUERY_BYTES, SearchIndex, format_house};
+use brumie_core::search::{
+    self, Entry, EntryKind, MAX_QUERY_BYTES, SearchIndex, category, format_house,
+};
 use std::time::Instant;
 
 /// Most rows shown.
 const MAX_ROWS: usize = 8;
+
+/// The name (the category's French label for an unnamed place), then the
+/// line built from the entry's fields.
+fn row_text(idx: &SearchIndex, e: &Entry) -> String {
+    let label = category(e.category).map_or("", |c| c.label);
+    let commune = e
+        .commune
+        .and_then(|id| idx.entry(id))
+        .map_or("", |c| c.name);
+    let mut street = String::new();
+    if let Some((n, s)) = e.house {
+        format_house(n, s, &mut street);
+        street.push(' ');
+    }
+    street.push_str(e.street);
+    let postcode_commune = format!("{} {commune}", e.detail);
+    let (name, parts) = match e.kind {
+        EntryKind::Commune => (e.name, vec![e.detail]),
+        EntryKind::Street => (e.name, vec![postcode_commune.trim()]),
+        EntryKind::Locality => (e.name, vec![commune]),
+        EntryKind::Place if e.name.is_empty() => (label, vec![street.as_str(), commune]),
+        EntryKind::Place => (e.name, vec![label, street.as_str(), commune]),
+    };
+    let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+    format!("{name}  {}", parts.join(", "))
+}
 
 /// A key the search box reacts to (text goes through `on_text`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,9 +142,7 @@ impl SearchUi {
                 format_house(n, s, &mut text);
                 text.push(' ');
             }
-            text.push_str(r.entry.name);
-            text.push_str("  ");
-            text.push_str(r.entry.context);
+            text.push_str(&row_text(idx, &r.entry));
             if !r.number_found {
                 text.push_str(" (n° introuvable)");
             }
@@ -216,14 +242,17 @@ mod tests {
         lat: 45.78,
     };
 
-    fn entry(kind: EntryKind, name: &str, context: &str, lon: f64) -> BuildEntry {
+    fn entry(kind: EntryKind, name: &str, detail: &str, lon: f64) -> BuildEntry {
         BuildEntry {
             kind,
             category: 0,
             commune: None,
             pos: LonLat { lon, lat: 45.78 },
             name: name.into(),
-            context: context.into(),
+            detail: detail.into(),
+            street: String::new(),
+            house: None,
+            features: vec![],
             search_context: vec![],
             numbers: vec![],
         }
@@ -231,24 +260,19 @@ mod tests {
 
     fn index_bytes() -> Vec<u8> {
         let mut b = IndexBuilder::new();
-        b.add(entry(
-            EntryKind::Street,
-            "Rue Blatin",
-            "63000 Clermont-Ferrand",
-            3.10,
+        let commune = b.add(entry(
+            EntryKind::Commune,
+            "Clermont-Ferrand",
+            "Puy-de-Dôme",
+            3.08,
         ));
-        b.add(entry(
-            EntryKind::Street,
-            "Rue Blatin Haute",
-            "63000 Clermont-Ferrand",
-            3.11,
-        ));
-        let mut s = entry(
-            EntryKind::Street,
-            "Rue Pascal",
-            "63000 Clermont-Ferrand",
-            3.12,
-        );
+        let street = |name, lon| BuildEntry {
+            commune: Some(commune),
+            ..entry(EntryKind::Street, name, "63000", lon)
+        };
+        b.add(street("Rue Blatin", 3.10));
+        b.add(street("Rue Blatin Haute", 3.11));
+        let mut s = street("Rue Pascal", 3.12);
         s.numbers = vec![
             HouseNumber {
                 number: 10,
@@ -460,6 +484,32 @@ mod tests {
             v.rows[0].0
         );
         assert!(v.rows[0].0.ends_with(" (n° introuvable)"));
+    }
+
+    #[test]
+    fn rows_are_built_from_the_fields() {
+        let mut b = IndexBuilder::new();
+        let commune = b.add(entry(EntryKind::Commune, "Chamalières", "Puy-de-Dôme", 3.0));
+        let parking = brumie_core::search::CATEGORIES
+            .iter()
+            .find(|c| c.words.contains(&"parking"))
+            .unwrap()
+            .id;
+        let place = |name, street: &str, house| BuildEntry {
+            category: parking,
+            commune: Some(commune),
+            street: street.into(),
+            house,
+            ..entry(EntryKind::Place, name, "", 3.0)
+        };
+        b.add(place("Jaude", "Rue Blatin", Some((18, 1))));
+        b.add(place("", "", None));
+        let bytes = b.finish();
+        let idx = SearchIndex::open(&bytes).unwrap();
+        let row = |id| row_text(&idx, &idx.entry(id).unwrap());
+        assert_eq!(row(0), "Chamalières  Puy-de-Dôme");
+        assert_eq!(row(1), "Jaude  Parking, 18 bis Rue Blatin, Chamalières");
+        assert_eq!(row(2), "Parking  Chamalières");
     }
 
     #[test]

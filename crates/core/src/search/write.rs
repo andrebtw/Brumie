@@ -18,7 +18,13 @@ pub struct BuildEntry {
     pub commune: Option<u32>,
     pub pos: LonLat,
     pub name: String,
-    pub context: String,
+    pub detail: String,
+    pub street: String,
+    /// House number and suffix code; number 0 is none.
+    pub house: Option<(u16, u8)>,
+    /// Map feature ids that lead to this entry. An id another entry already
+    /// claimed stays with that one.
+    pub features: Vec<u64>,
     /// Strings whose tokens are indexed as context tokens (commune name,
     /// postcode).
     pub search_context: Vec<String>,
@@ -69,6 +75,8 @@ pub struct IndexBuilder {
     /// token -> `(id << 1) | context`, ascending by id.
     tokens: BTreeMap<String, Vec<u32>>,
     count: u32,
+    /// Feature id -> entry id.
+    features: BTreeMap<u64, u32>,
     scratch: Vec<String>,
 }
 
@@ -89,6 +97,11 @@ impl IndexBuilder {
         o
     }
 
+    /// The string's offset, or `NONE` for the empty string.
+    fn intern_optional(&mut self, s: &str) -> u32 {
+        if s.is_empty() { NONE } else { self.intern(s) }
+    }
+
     /// Adds an entry and returns its id.
     pub fn add(&mut self, e: BuildEntry) -> u32 {
         let id = self.count;
@@ -96,7 +109,13 @@ impl IndexBuilder {
         self.count += 1;
 
         let name = self.intern(&e.name);
-        let context = self.intern(&e.context);
+        let detail = self.intern_optional(&e.detail);
+        let street = self.intern_optional(&e.street);
+        let (number, suffix) = e.house.filter(|h| h.0 != 0).unwrap_or((0, 0));
+        assert!(valid_suffix(suffix), "bad suffix code");
+        for f in e.features {
+            self.features.entry(f).or_insert(id);
+        }
         let (lon, lat) = (e7(e.pos.lon), e7(e.pos.lat));
 
         let mut nums = e.numbers;
@@ -108,10 +127,7 @@ impl IndexBuilder {
             let off = u32_len(self.numbers.len());
             put_varint(&mut self.numbers, nums.len() as u64);
             for n in &nums {
-                assert!(
-                    n.suffix <= 4 || (10..=35).contains(&n.suffix),
-                    "bad suffix code"
-                );
+                assert!(valid_suffix(n.suffix), "bad suffix code");
                 put_varint(&mut self.numbers, u64::from(n.number));
                 self.numbers.push(n.suffix);
                 put_zigzag(&mut self.numbers, e7(n.pos.lon) - lon);
@@ -121,15 +137,18 @@ impl IndexBuilder {
         };
 
         self.entries.push(e.kind as u8);
-        self.entries.push(0);
+        self.entries.push(suffix);
         self.entries.extend_from_slice(&e.category.to_le_bytes());
         self.entries
             .extend_from_slice(&e.commune.unwrap_or(NONE).to_le_bytes());
         self.entries.extend_from_slice(&(lon as i32).to_le_bytes());
         self.entries.extend_from_slice(&(lat as i32).to_le_bytes());
         self.entries.extend_from_slice(&name.to_le_bytes());
-        self.entries.extend_from_slice(&context.to_le_bytes());
+        self.entries.extend_from_slice(&detail.to_le_bytes());
         self.entries.extend_from_slice(&numbers.to_le_bytes());
+        self.entries.extend_from_slice(&street.to_le_bytes());
+        self.entries.extend_from_slice(&number.to_le_bytes());
+        self.entries.extend_from_slice(&[0; 2]);
 
         // Tokens of this entry; a token that is also a name token stays 0.
         let mut mine: BTreeMap<String, bool> = BTreeMap::new();
@@ -195,16 +214,25 @@ impl IndexBuilder {
             prev = t;
         }
 
+        let feature_count = u32_len(self.features.len());
+        assert!(feature_count <= MAX_FEATURES, "too many search features");
+        let mut features = Vec::with_capacity(self.features.len() * FEATURE_SIZE);
+        for (feature, id) in &self.features {
+            features.extend_from_slice(&feature.to_le_bytes());
+            features.extend_from_slice(&id.to_le_bytes());
+        }
+
         let mut out = alloc::vec![0u8; HEADER];
-        let parts: [&[u8]; 6] = [
+        let parts: [&[u8]; 7] = [
             &self.entries,
             &blocks,
             &dict,
             &postings,
             &self.strings,
             &self.numbers,
+            &features,
         ];
-        let mut offs = [0u32; 6];
+        let mut offs = [0u32; 7];
         for (k, part) in parts.iter().enumerate() {
             offs[k] = u32_len(out.len());
             out.extend_from_slice(part);
@@ -222,6 +250,8 @@ impl IndexBuilder {
             out[at..at + 4].copy_from_slice(&offs[k].to_le_bytes());
             out[at + 4..at + 8].copy_from_slice(&u32_len(parts[k].len()).to_le_bytes());
         }
+        out[56..60].copy_from_slice(&offs[6].to_le_bytes());
+        out[60..64].copy_from_slice(&feature_count.to_le_bytes());
         out
     }
 }

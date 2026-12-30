@@ -224,7 +224,10 @@ mod tests {
                 lat: 45.0,
             },
             name: name.to_string(),
-            context: String::new(),
+            detail: String::new(),
+            street: String::new(),
+            house: None,
+            features: vec![],
             search_context: sc.iter().map(|s| s.to_string()).collect(),
             numbers: vec![],
         }

@@ -36,6 +36,14 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    // Feature ids from the input.
+    for chunk in data.rchunks_exact(8).take(64) {
+        let id = u64::from_le_bytes(chunk.try_into().unwrap());
+        assert!(
+            ix.entry_of_feature(id)
+                .is_none_or(|e| e < ix.entry_count())
+        );
+    }
     let _ = ix.block_start(0);
     let _ = ix.block_start(u32::MAX);
 

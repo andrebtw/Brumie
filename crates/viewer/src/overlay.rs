@@ -677,11 +677,11 @@ mod tests {
     fn attribution_falls_back_when_empty() {
         assert_eq!(
             attribution_text(&manifest("")),
-            "© OpenStreetMap contributors · © OpenMapTiles"
+            "© OpenStreetMap contributors, © OpenMapTiles"
         );
         assert_eq!(
             attribution_text(&manifest("  ")),
-            "© OpenStreetMap contributors · © OpenMapTiles"
+            "© OpenStreetMap contributors, © OpenMapTiles"
         );
         assert_eq!(attribution_text(&manifest("© OSM x")), "© OSM x");
     }

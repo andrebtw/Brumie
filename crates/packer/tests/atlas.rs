@@ -148,8 +148,7 @@ fn add_atlas_keeps_other_sections() {
         build_date: 20261227,
         osm_date: 20261220,
         ban_date: 20261225,
-        attribution: "© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale"
-            .into(),
+        attribution: "© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale".into(),
     };
     let input = dir.join("in.brumiepack");
     std::fs::write(&input, write_pack(&info, &sections, 5, &key)).unwrap();

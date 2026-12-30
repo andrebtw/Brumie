@@ -6,7 +6,9 @@
 //!
 //! Search entries come in four kinds: commune, street, locality and place
 //! (an OSM point of interest). Each has a display name in its original
-//! spelling, a context line, a position and a set of tokens. The tokens of an
+//! spelling, a detail (département or postcode), for places a street and house
+//! number, a position and a set of tokens. A table maps map feature ids to
+//! entries. The tokens of an
 //! entry are its name tokens, plus (for streets and places) the tokens and
 //! postcode of its commune, plus (for places) the words of its category.
 //! Commune tokens and postcodes are context tokens: they match but score

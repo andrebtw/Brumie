@@ -49,7 +49,7 @@ pub struct LoadedPack {
 
 /// Attribution shown when a pack's manifest leaves it blank: the ODbL credit
 /// must be on every map screen (CLAUDE.md rule 6).
-pub const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors · © OpenMapTiles";
+pub const FALLBACK_ATTRIBUTION: &str = "© OpenStreetMap contributors, © OpenMapTiles";
 
 /// The manifest's attribution, or [`FALLBACK_ATTRIBUTION`] when it is blank.
 pub fn attribution_text(manifest: &Manifest) -> &str {

@@ -12,7 +12,8 @@ Adresses: Base Adresse Nationale, Licence Ouverte 2.0.
   cargo run -p brumie-packer --release -- add-search --pack testdata/clermont.brumiepack --search data/tmp/clermont.search --ban-date 20261225 --key keys/dev.secret --key-id 0 --out testdata/clermont.brumiepack.new
   mv testdata/clermont.brumiepack.new testdata/clermont.brumiepack
   ```
-  The manifest attribution is `© OpenStreetMap contributors · © OpenMapTiles · Base Adresse Nationale`; re-running `add-search` is also how the fixture is re-signed after an attribution change.
+  Result (2026-12-30, search format 2): section 434 436 bytes, pack 2 724 100 bytes (7 communes, 1397 streets, 53 localities, 2321 places).
+  The manifest attribution is `© OpenStreetMap contributors, © OpenMapTiles, Base Adresse Nationale`; re-running `add-search` is also how the fixture is re-signed after an attribution change.
 - Atlas section (glyph atlas: Figtree SemiBold and Bold SDF glyphs for every label character in the tiles plus a fixed set, kerning pairs, and Maki POI icons): added with `add-atlas`, which builds it from the pack's own map tiles, copies every other section byte for byte and re-signs the pack (manifest unchanged but the build date):
   ```sh
   cargo run -p brumie-packer --release -- add-atlas --pack testdata/clermont.brumiepack --key keys/dev.secret --key-id 0 --out testdata/clermont.brumiepack.new

@@ -1338,6 +1338,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn version_1_search_section_only_loses_search() {
+        use brumie_core::pack::SectionKind;
+        let pack = PackHandle::resigned_fixture(
+            &[
+                SectionKind::MapTiles,
+                SectionKind::Routing,
+                SectionKind::Search,
+            ],
+            |kind, data| {
+                if kind == SectionKind::Search {
+                    data[4..6].copy_from_slice(&1u16.to_le_bytes());
+                }
+            },
+        );
+        assert!(!pack.info().attribution.is_empty(), "map opens");
+        let n = Navigator::new(pack);
+        assert!(n.search("jaude".into(), JAUDE, 20).is_empty());
+        assert!(n.has_routing());
+        let n2 = n.clone();
+        let r = bounded(move || n2.plan_fastest(Some(JAUDE), STATION));
+        assert!(r.is_ok(), "{:?}", r.err());
+        n.close();
+    }
+
+    #[test]
     fn real_trip_follows_fixes() {
         let n = nav();
         let route = bounded({

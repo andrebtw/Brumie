@@ -4,7 +4,7 @@
 
 use brumie_core::geo::LonLat;
 use brumie_core::search::{
-    CATEGORIES, Entry, EntryKind, HouseNumber, SearchIndex, SearchScratch, category, search,
+    CATEGORIES, Entry, EntryKind, HouseNumber, SearchIndex, SearchScratch, search,
 };
 use brumie_packer::ban::BanRow;
 use brumie_packer::osm::places::{OsmAddress, OsmPlace, OsmPoi, OsmRoad, OsmSearchData};
@@ -124,12 +124,12 @@ fn ban_groups_streets() {
 
     let communes = named(&idx, EntryKind::Commune, "Clermont-Ferrand");
     assert_eq!(communes.len(), 1, "one commune");
-    assert_eq!(communes[0].1.context, "63000 · Puy-de-Dôme");
+    assert_eq!(communes[0].1.detail, "Puy-de-Dôme");
 
     let streets = named(&idx, EntryKind::Street, "Rue Blatin");
     assert_eq!(streets.len(), 1, "one Rue Blatin");
     let (id, e) = streets[0];
-    assert_eq!(e.context, "63000 Clermont-Ferrand");
+    assert_eq!(e.detail, "63000");
     assert_eq!(e.commune, Some(communes[0].0));
     let nums: Vec<(u16, u8)> = numbers(&idx, id)
         .iter()
@@ -209,7 +209,7 @@ fn osm_road_added_only_without_ban_twin() {
         "longest way's point"
     );
     assert_eq!(commune_name(&idx, &europe[0].1), "Clermont-Ferrand");
-    assert_eq!(europe[0].1.context, "63000 Clermont-Ferrand");
+    assert_eq!(europe[0].1.detail, "63000");
     assert_eq!(stats.osm_roads, 1);
 }
 
@@ -322,12 +322,12 @@ fn osm_town_without_ban_commune() {
     let riom = named(&idx, EntryKind::Commune, "Riom");
     assert_eq!(riom.len(), 1, "OSM-only commune");
     assert!(close(riom[0].1.pos, town), "town position");
-    assert_eq!(riom[0].1.context, "Puy-de-Dôme", "département of nearest");
+    assert_eq!(riom[0].1.detail, "Puy-de-Dôme", "département of nearest");
     assert_eq!(riom[0].1.commune, None);
 
     let suburb = named(&idx, EntryKind::Locality, "Montferrand");
     assert_eq!(suburb.len(), 1, "locality");
-    assert_eq!(suburb[0].1.context, "Clermont-Ferrand");
+    assert_eq!(suburb[0].1.detail, "");
     assert_eq!(commune_name(&idx, &suburb[0].1), "Clermont-Ferrand");
     assert_eq!(stats.communes, 3);
     assert_eq!(stats.osm_communes, 2);
@@ -370,12 +370,13 @@ fn places_get_nearest_commune() {
     assert_eq!(ph.len(), 1, "named place");
     assert_eq!(ph[0].1.category, pharmacy);
     assert_eq!(commune_name(&idx, &ph[0].1), "Chamalières");
-    let label = category(pharmacy).unwrap().label;
-    assert_eq!(ph[0].1.context, format!("{label} · Chamalières"));
+    assert_eq!(ph[0].1.detail, "");
+    // The nearest BAN row is 400 m away: no street.
+    assert_eq!((ph[0].1.street, ph[0].1.house), ("", None));
 
-    let fuel_label = category(fuel).unwrap().label;
-    let st = named(&idx, EntryKind::Place, fuel_label);
-    assert_eq!(st.len(), 1, "unnamed place named by its category");
+    let st = named(&idx, EntryKind::Place, "");
+    assert_eq!(st.len(), 1, "unnamed place has no name");
+    assert_eq!(st[0].1.category, fuel);
     assert_eq!(commune_name(&idx, &st[0].1), "Clermont-Ferrand");
     assert_eq!(stats.places, 2);
 }
@@ -436,7 +437,7 @@ fn no_commune_at_all() {
     let ph = named(&idx, EntryKind::Place, "Pharmacie du Centre");
     assert_eq!(ph.len(), 1, "place kept");
     assert_eq!(ph[0].1.commune, None);
-    assert_eq!(ph[0].1.context, category(pharmacy).unwrap().label);
+    assert_eq!(ph[0].1.detail, "");
     assert_eq!(stats.localities, 1);
     assert_eq!(stats.streets, 0);
 }
@@ -612,7 +613,7 @@ fn nom_ld_becomes_lieu_dit() {
         close(granges[0].1.pos, north(P, 1010.0)),
         "row nearest the mean"
     );
-    assert_eq!(granges[0].1.context, "63000 Clermont-Ferrand");
+    assert_eq!(granges[0].1.detail, "63000");
     assert_eq!(named(&idx, EntryKind::Street, "Le Bourg").len(), 1);
     assert_eq!(named(&idx, EntryKind::Street, "Route de Royat").len(), 1);
     assert_eq!(stats.nom_ld_streets, 1);
@@ -687,4 +688,107 @@ fn same_named_places_within_300m_merge() {
         .filter(|r| r.entry.category == bus && r.entry.name == "Gare Routière")
         .collect();
     assert_eq!(near.len(), 3, "one row per merged stop");
+}
+
+/// A POI with this feature id.
+fn tagged(name: Option<&str>, category: u16, pos: LonLat, feature: u64) -> OsmPoi {
+    OsmPoi {
+        name: name.map(Into::into),
+        category,
+        pos,
+        feature_id: Some(feature),
+        street: None,
+        housenumber: None,
+    }
+}
+
+#[test]
+fn merged_places_keep_every_feature_id() {
+    let bus = category_id("bus");
+    let osm = OsmSearchData {
+        pois: vec![
+            tagged(Some("Gare Routière"), bus, P, 11),
+            tagged(Some("Jaude"), bus, north(P, 2000.0), 21),
+            tagged(Some("gare routiere"), bus, north(P, 100.0), 31),
+        ],
+        ..OsmSearchData::default()
+    };
+    let (bytes, stats) = build_search(&[], &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    assert_eq!(stats.places_merged, 1);
+    let stop = named(&idx, EntryKind::Place, "Gare Routière");
+    assert_eq!(stop.len(), 1, "one entry");
+    assert_eq!(idx.entry_of_feature(11), Some(stop[0].0));
+    assert_eq!(idx.entry_of_feature(31), Some(stop[0].0));
+    let other = named(&idx, EntryKind::Place, "Jaude");
+    assert_eq!(idx.entry_of_feature(21), Some(other[0].0));
+}
+
+#[test]
+fn unnamed_place_has_no_name() {
+    let parking = category_id("parking");
+    let osm = OsmSearchData {
+        pois: vec![tagged(None, parking, P, 12)],
+        ..OsmSearchData::default()
+    };
+    let (bytes, _) = build_search(&[], &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    let id = idx.entry_of_feature(12).expect("by feature");
+    assert_eq!(idx.entry(id).expect("entry").name, "");
+    let mut scratch = SearchScratch::new();
+    let r = search(&idx, "parking", P, &mut scratch, 8);
+    assert_eq!(r.first().map(|r| r.id), Some(id), "found by its category");
+}
+
+#[test]
+fn places_carry_street_and_number() {
+    let pharmacy = category_id("pharmacie");
+    let mut own = tagged(Some("Own Address"), pharmacy, north(P, 500.0), 11);
+    own.street = Some("Rue Neuve".into());
+    own.housenumber = Some("4 bis".into());
+    let osm = OsmSearchData {
+        pois: vec![own, tagged(Some("Near BAN"), pharmacy, north(P, 5.0), 21)],
+        ..OsmSearchData::default()
+    };
+    let ban = vec![clermont(10, "", "Rue Blatin", P)];
+    let (bytes, _) = build_search(&ban, &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    for (feature, want) in [
+        (11, ("Rue Neuve", Some((4, 1)))),
+        (21, ("Rue Blatin", Some((10, 0)))),
+    ] {
+        let e = idx.entry(idx.entry_of_feature(feature).unwrap()).unwrap();
+        assert_eq!((e.street, e.house), want, "{feature}");
+    }
+    // The street is display only: no new token finds the place.
+    let mut scratch = SearchScratch::new();
+    let r = search(&idx, "neuve", P, &mut scratch, 8);
+    assert!(r.iter().all(|r| r.entry.kind != EntryKind::Place));
+}
+
+#[test]
+fn commune_carries_its_town_feature() {
+    let town = |name: &str, kind: &str, at, feature| OsmPlace {
+        feature_id: Some(feature),
+        ..place(name, kind, at)
+    };
+    let osm = OsmSearchData {
+        places: vec![
+            town("Clermont-Ferrand", "city", north(P, 2000.0), 11),
+            town("Riom", "town", north(P, 40_000.0), 21),
+            town("Montferrand", "suburb", north(P, 1500.0), 31),
+        ],
+        ..OsmSearchData::default()
+    };
+    let ban = vec![clermont(10, "", "Rue Blatin", P)];
+    let (bytes, _) = build_search(&ban, &osm);
+    let idx = SearchIndex::open(&bytes).expect("open");
+    for (feature, kind, name) in [
+        (11, EntryKind::Commune, "Clermont-Ferrand"),
+        (21, EntryKind::Commune, "Riom"),
+        (31, EntryKind::Locality, "Montferrand"),
+    ] {
+        let found = named(&idx, kind, name);
+        assert_eq!(idx.entry_of_feature(feature), Some(found[0].0), "{name}");
+    }
 }

@@ -671,6 +671,7 @@ impl Ctx<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::format::ENTRY_SIZE;
     use crate::search::{BuildEntry, EntryKind, HouseNumber, IndexBuilder};
     use alloc::string::{String, ToString};
     use alloc::vec;
@@ -746,7 +747,10 @@ mod tests {
             commune,
             pos,
             name: name.to_string(),
-            context: context.to_string(),
+            detail: context.to_string(),
+            street: String::new(),
+            house: None,
+            features: vec![],
             search_context: sc.iter().map(|s| s.to_string()).collect(),
             numbers,
         })
@@ -766,7 +770,10 @@ mod tests {
                 commune: None,
                 pos,
                 name: name.to_string(),
-                context: alloc::format!("{cp} · Puy-de-Dôme"),
+                detail: "Puy-de-Dôme".to_string(),
+                street: String::new(),
+                house: None,
+                features: vec![],
                 search_context: vec![cp.to_string()],
                 numbers: vec![],
             })
@@ -1123,7 +1130,7 @@ mod tests {
     fn corrupt_entry_skipped() {
         let mut b = fixture();
         // Entry records start right after the 64-byte header; byte 0 is the kind.
-        b[64 + JAURES_CF as usize * 28] = 9;
+        b[64 + JAURES_CF as usize * ENTRY_SIZE] = 9;
         assert_eq!(ids(&b, "jaures", JAURES_CF_POS), [JAURES_CH]);
     }
 
@@ -1140,7 +1147,10 @@ mod tests {
                 commune: None,
                 pos,
                 name: alloc::format!("Rue N{i}"),
-                context: String::new(),
+                detail: String::new(),
+                street: String::new(),
+                house: None,
+                features: vec![],
                 search_context: vec![],
                 numbers: vec![],
             });

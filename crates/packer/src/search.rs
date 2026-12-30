@@ -11,7 +11,9 @@
 //! OSM roads and addresses are skipped and localities and places have no
 //! commune. Named places with the same category and normalized name within
 //! 300 m of a kept one are merged into it (the first object, in input
-//! order). Stats carry counts only, never names or positions.
+//! order). Communes, localities and places keep the map feature ids of their
+//! OSM objects, so a tap on the map finds them. Stats carry counts only,
+//! never names or positions.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -43,10 +45,8 @@ const BAN_ROW_NEAR_M: f64 = 1_000.0;
 const ROW_CELL_DEG: f64 = 0.002;
 /// A place with no `addr:street` takes the street of the nearest numbered BAN
 /// row within this.
-#[cfg_attr(not(test), expect(dead_code))]
 const PLACE_STREET_NEAR_M: f64 = 50.0;
 /// It takes that row's house number too within this.
-#[cfg_attr(not(test), expect(dead_code))]
 const PLACE_HOUSE_NEAR_M: f64 = 15.0;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
@@ -150,16 +150,6 @@ fn distance_m(a: LonLat, b: LonLat) -> f64 {
     let x = (b.lon - a.lon).to_radians() * ((a.lat + b.lat) / 2.0).to_radians().cos();
     let y = (b.lat - a.lat).to_radians();
     EARTH_RADIUS_M * x.hypot(y)
-}
-
-/// Joins the non-empty parts with `sep`.
-fn join_parts(parts: &[&str], sep: &str) -> String {
-    parts
-        .iter()
-        .filter(|p| !p.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(sep)
 }
 
 /// Parses an OSM `addr:housenumber` ("12", "12bis", "12 B"). Ranges and
@@ -269,6 +259,8 @@ impl Grid {
 }
 
 struct Commune {
+    /// Of the OSM town that names or positions it.
+    feature_id: Option<u64>,
     name: String,
     postcodes: Vec<String>,
     dep: &'static str,
@@ -532,17 +524,27 @@ impl<'a> Locator<'a> {
 }
 
 /// Street and number of a place.
-#[cfg_attr(not(test), expect(dead_code))]
 struct PlaceAddress {
     /// Empty when unknown.
     street: String,
     house: Option<(u16, u8)>,
 }
 
+/// The normalized street name of a BAN row; `None` when it has no usable one.
+fn street_key(r: &BanRow) -> Option<String> {
+    Some(normalized(&r.nom_voie)).filter(|n| !n.is_empty())
+}
+
+/// The house number and suffix code of a BAN row; `None` when the number is
+/// too large for the format. An unknown suffix is dropped.
+fn ban_house(r: &BanRow) -> Option<(u16, u8)> {
+    let number = u16::try_from(r.numero).ok()?;
+    Some((number, parse_suffix(r.rep.trim()).unwrap_or(0)))
+}
+
 /// The place's own `addr:street` (with its `addr:housenumber` when it is a
 /// single number), else the street of the nearest numbered BAN row within
 /// 50 m, and that row's number within 15 m. `rows` indexes `ban`.
-#[cfg_attr(not(test), expect(dead_code))]
 fn place_address(poi: &OsmPoi, rows: &Locator, ban: &[BanRow]) -> PlaceAddress {
     if let Some(street) = &poi.street {
         return PlaceAddress {
@@ -552,7 +554,7 @@ fn place_address(poi: &OsmPoi, rows: &Locator, ban: &[BanRow]) -> PlaceAddress {
     }
     let numbered = |_, row: u32| {
         let r = &ban[row as usize];
-        (r.numero != LIEU_DIT && !r.nom_voie.trim().is_empty()).then_some(row)
+        (r.numero != LIEU_DIT && street_key(r).is_some()).then_some(row)
     };
     let Some((d, row)) = rows.nearest_by(poi.pos, PLACE_STREET_NEAR_M, numbered) else {
         return PlaceAddress {
@@ -561,12 +563,9 @@ fn place_address(poi: &OsmPoi, rows: &Locator, ban: &[BanRow]) -> PlaceAddress {
         };
     };
     let r = &ban[row as usize];
-    let number = u16::try_from(r.numero)
-        .ok()
-        .filter(|_| d <= PLACE_HOUSE_NEAR_M);
     PlaceAddress {
         street: capitalize_first(&r.nom_voie),
-        house: number.map(|n| (n, parse_suffix(r.rep.trim()).unwrap_or(0))),
+        house: ban_house(r).filter(|_| d <= PLACE_HOUSE_NEAR_M),
     }
 }
 
@@ -586,14 +585,16 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
         .list
         .iter()
         .map(|c| {
-            let postcodes = c.postcodes.join(", ");
             b.add(BuildEntry {
                 kind: EntryKind::Commune,
                 category: 0,
                 commune: None,
                 pos: c.pos,
                 name: c.name.clone(),
-                context: join_parts(&[&postcodes, c.dep], " · "),
+                detail: c.dep.to_string(),
+                street: String::new(),
+                house: None,
+                features: c.feature_id.into_iter().collect(),
                 search_context: c.postcodes.clone(),
                 numbers: Vec::new(),
             })
@@ -621,7 +622,10 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
             commune: Some(ids[s.commune]),
             pos,
             name: s.name,
-            context: join_parts(&[first, &c.name], " "),
+            detail: first.to_string(),
+            street: String::new(),
+            house: None,
+            features: Vec::new(),
             search_context,
             numbers: s.numbers,
         });
@@ -640,40 +644,31 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
             commune: ci.map(|i| ids[i]),
             pos: p.pos,
             name: p.name.clone(),
-            context: c.map_or_else(String::new, |c| c.name.clone()),
+            detail: String::new(),
+            street: String::new(),
+            house: None,
+            features: p.feature_id.into_iter().collect(),
             search_context: c.map_or_else(Vec::new, Commune::search_context),
             numbers: Vec::new(),
         });
         stats.localities += 1;
     }
 
-    // Kept positions of named places by (category, normalized name).
-    let mut kept: HashMap<(u16, String), Vec<LonLat>> = HashMap::new();
-    for poi in &osm.pois {
-        let Some(cat) = category(poi.category) else {
-            continue;
-        };
-        if let Some(name) = &poi.name {
-            let norm = normalized(name);
-            if !norm.is_empty() {
-                let seen = kept.entry((poi.category, norm)).or_default();
-                if seen.iter().any(|&q| distance_m(q, poi.pos) <= SAME_PLACE_M) {
-                    stats.places_merged += 1;
-                    continue;
-                }
-                seen.push(poi.pos);
-            }
-        }
+    for (poi, features) in merge_places(&osm.pois, &mut stats) {
         let ci = locator.commune(poi.pos);
         let c = ci.map(|i| &communes.list[i]);
+        let address = place_address(poi, &locator, ban);
         b.add(BuildEntry {
             kind: EntryKind::Place,
             category: poi.category,
             commune: ci.map(|i| ids[i]),
             pos: poi.pos,
-            // An unnamed place (findable-without-a-name category) shows its label.
-            name: poi.name.clone().unwrap_or_else(|| cat.label.to_string()),
-            context: join_parts(&[cat.label, c.map_or("", |c| c.name.as_str())], " · "),
+            // Empty when unnamed: the app shows the category label.
+            name: poi.name.clone().unwrap_or_default(),
+            detail: String::new(),
+            street: address.street,
+            house: address.house,
+            features,
             search_context: c.map_or_else(Vec::new, Commune::search_context),
             numbers: Vec::new(),
         });
@@ -681,6 +676,34 @@ pub fn build_search(ban: &[BanRow], osm: &OsmSearchData) -> (Vec<u8>, SearchStat
     }
 
     (b.finish(), stats)
+}
+
+/// The places to index, in input order, each with its own feature id and those
+/// of the places merged into it. POIs of an unknown category are left out.
+fn merge_places<'a>(pois: &'a [OsmPoi], stats: &mut SearchStats) -> Vec<(&'a OsmPoi, Vec<u64>)> {
+    let mut places: Vec<(&OsmPoi, Vec<u64>)> = Vec::new();
+    // Indices into `places` of named ones, by (category, normalized name).
+    let mut kept: HashMap<(u16, String), Vec<usize>> = HashMap::new();
+    for poi in pois {
+        if category(poi.category).is_none() {
+            continue;
+        }
+        if let Some(name) = &poi.name {
+            let norm = normalized(name);
+            if !norm.is_empty() {
+                let seen = kept.entry((poi.category, norm)).or_default();
+                let near = |i: &&usize| distance_m(places[**i].0.pos, poi.pos) <= SAME_PLACE_M;
+                if let Some(&i) = seen.iter().find(near) {
+                    places[i].1.extend(poi.feature_id);
+                    stats.places_merged += 1;
+                    continue;
+                }
+                seen.push(places.len());
+            }
+        }
+        places.push((poi, poi.feature_id.into_iter().collect()));
+    }
+    places
 }
 
 /// Communes from BAN (one per INSEE code), placed on a same-named OSM town
@@ -710,6 +733,7 @@ fn communes<'a>(
         let i = *by_insee.entry(&r.code_insee).or_insert_with(|| {
             acc.push((
                 Commune {
+                    feature_id: None,
                     name: r.nom_commune.clone(),
                     postcodes: Vec::new(),
                     dep: departement(&r.code_insee),
@@ -736,14 +760,16 @@ fn communes<'a>(
             lat: lat / n,
         };
         let norm = normalized(&c.name);
-        c.pos = towns_by_name
+        let town = towns_by_name
             .get(norm.as_str())
             .into_iter()
             .flatten()
             .map(|&t| (distance_m(mean, towns[t].1.pos), t))
             .filter(|&(d, _)| d <= SAME_COMMUNE_M)
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map_or(mean, |(_, t)| towns[t].1.pos);
+            .map(|(_, t)| towns[t].1);
+        c.pos = town.map_or(mean, |t| t.pos);
+        c.feature_id = town.and_then(|t| t.feature_id);
         out.push(c, norm);
     }
 
@@ -754,6 +780,7 @@ fn communes<'a>(
         let dep = out.grid.nearest(t.pos).map_or("", |i| out.list[i].dep);
         out.push(
             Commune {
+                feature_id: t.feature_id,
                 name: t.name.clone(),
                 postcodes: Vec::new(),
                 dep,
@@ -780,10 +807,9 @@ fn ban_streets(
 ) -> Twins {
     let mut twins = Twins::new();
     for r in ban.iter().filter(|r| r.numero != LIEU_DIT) {
-        let norm = normalized(&r.nom_voie);
-        if norm.is_empty() {
+        let Some(norm) = street_key(r) else {
             continue;
-        }
+        };
         let ci = by_insee[r.code_insee.as_str()];
         let pos = LonLat {
             lon: r.lon,
@@ -798,9 +824,8 @@ fn ban_streets(
         };
         let s = &mut streets.list[si];
         add_postcode(&mut s.postcodes, &r.code_postal);
-        match u16::try_from(r.numero) {
-            Ok(number) => {
-                let suffix = parse_suffix(r.rep.trim()).unwrap_or(0);
+        match ban_house(r) {
+            Some((number, suffix)) => {
                 s.numbers.push(HouseNumber {
                     number,
                     suffix,
@@ -809,7 +834,7 @@ fn ban_streets(
                 twins.entry((norm, number)).or_default().push(pos);
             }
             // A number the format cannot hold: the street still exists.
-            Err(_) => {
+            None => {
                 s.pos.get_or_insert(pos);
             }
         }
@@ -1220,6 +1245,31 @@ mod tests {
         );
         // The numbered row behind it is used.
         let ban = [lieu_dit, ban_row(4, "", "Rue Blatin", north(HERE, 30.0))];
+        assert_eq!(found(None, None, &ban), ("Rue Blatin".into(), None));
+    }
+
+    #[test]
+    fn rows_without_a_usable_street_name_are_skipped() {
+        for voie in ["", "  ", "--", "'"] {
+            let blank = ban_row(2, "", voie, north(HERE, 5.0));
+            assert_eq!(
+                found(None, None, std::slice::from_ref(&blank)),
+                (String::new(), None),
+                "{voie:?}"
+            );
+            // The usable row behind it is used.
+            let ban = [blank, ban_row(4, "", "Rue Blatin", north(HERE, 30.0))];
+            assert_eq!(
+                found(None, None, &ban),
+                ("Rue Blatin".into(), None),
+                "{voie:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn number_too_large_keeps_the_street_only() {
+        let ban = [ban_row(70_000, "", "Rue Blatin", north(HERE, 5.0))];
         assert_eq!(found(None, None, &ban), ("Rue Blatin".into(), None));
     }
 
