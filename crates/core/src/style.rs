@@ -236,11 +236,9 @@ impl OverlayColors {
 pub fn route_color(t: crate::routing::RouteType) -> Rgba {
     use crate::routing::RouteType as T;
     match t {
-        T::Fastest => rgb(0x8B, 0x5C, 0xF6),
+        T::Fastest => rgb(0xE3, 0xB5, 0x05),
         T::Eco => rgb(0x1F, 0xA4, 0x63),
         T::Shortest => rgb(0x0F, 0xB5, 0xC9),
-        T::NoTolls => rgb(0xE3, 0xB5, 0x05),
-        T::NoHighways => rgb(0xE8, 0x43, 0x93),
         T::Simplest => rgb(0x8C, 0x97, 0xA6),
     }
 }
@@ -510,14 +508,23 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn fastest_is_gold() {
+        use crate::routing::RouteType as T;
+        assert_eq!(route_color(T::Fastest), rgb(0xE3, 0xB5, 0x05));
+        for (i, a) in T::ALL.into_iter().enumerate() {
+            for b in T::ALL.into_iter().skip(i + 1) {
+                assert_ne!(route_color(a), route_color(b), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
     fn route_colors_exact() {
         use crate::routing::RouteType as T;
         let want = [
-            (T::Fastest, 0x8B5CF6),
+            (T::Fastest, 0xE3B505),
             (T::Eco, 0x1FA463),
             (T::Shortest, 0x0FB5C9),
-            (T::NoTolls, 0xE3B505),
-            (T::NoHighways, 0xE84393),
             (T::Simplest, 0x8C97A6),
         ];
         let police = rgb(0x33, 0x46, 0xC9);

@@ -45,7 +45,8 @@ pub use costing::{
 pub use graph_builder::{BuildEdge, BuildNode, BuildRestriction, GraphBuilder, Oneway};
 pub use maneuver::{Lane, Maneuver, ManeuverKind};
 pub use route::{
-    Route, RouteCard, RouteRequest, SpeedLimitSpan, reroute, route, route_choices, route_from_edge,
+    Route, RouteCard, RouteRequest, SAME_ROUTE_SHARE, SpeedLimitSpan, add_choice, reroute, route,
+    route_choices, route_choices_with, route_from_edge,
 };
 pub(crate) use search::first_bearing;
 pub use search::{MAX_LABELS, Path, RouteError, SearchScratch, find_path};

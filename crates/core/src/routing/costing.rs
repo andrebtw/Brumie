@@ -34,24 +34,21 @@ const TURN_PENALTY_L: f32 = 0.01;
 /// [`Costing::snap_penalty`] per metre, as a multiple of the heuristic.
 pub const SNAP_PENALTY_FACTOR: f32 = 70.0;
 
-/// The six route types of v0.1.
+/// The four route types of v0.1. Tolls and highways are options
+/// ([`RouteOptions`]), not types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteType {
     Fastest,
     Eco,
     Shortest,
-    NoTolls,
-    NoHighways,
     Simplest,
 }
 
 impl RouteType {
-    pub const ALL: [RouteType; 6] = [
+    pub const ALL: [RouteType; 4] = [
         RouteType::Fastest,
         RouteType::Eco,
         RouteType::Shortest,
-        RouteType::NoTolls,
-        RouteType::NoHighways,
         RouteType::Simplest,
     ];
 }
@@ -144,10 +141,9 @@ pub fn fuel_penalty_l(turn: Turn, signals: bool) -> f32 {
 /// The route choice screen's toggles, applied to every route type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteOptions {
-    /// The toll toggle. `NoTolls` forbids tolls whatever it says.
+    /// The toll toggle.
     pub tolls_allowed: bool,
-    /// The highway toggle: motorways and their links. `NoHighways` forbids
-    /// them whatever it says.
+    /// The highway toggle: motorways and their links.
     pub highways_allowed: bool,
 }
 
@@ -176,8 +172,8 @@ impl Costing {
     pub fn new(t: RouteType, options: RouteOptions) -> Self {
         Costing {
             route_type: t,
-            tolls_allowed: options.tolls_allowed && t != RouteType::NoTolls,
-            highways_allowed: options.highways_allowed && t != RouteType::NoHighways,
+            tolls_allowed: options.tolls_allowed,
+            highways_allowed: options.highways_allowed,
         }
     }
 
@@ -265,6 +261,12 @@ impl Costing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn there_are_four_route_types() {
+        use RouteType::{Eco, Fastest, Shortest, Simplest};
+        assert_eq!(RouteType::ALL, [Fastest, Eco, Shortest, Simplest]);
+    }
 
     #[test]
     fn snap_penalty_scale() {
@@ -372,21 +374,13 @@ mod tests {
     };
 
     #[test]
-    fn no_tolls_forbids_toll_edges() {
-        let mut e = edge(RoadClass::Motorway, 130, 100.0);
-        e.toll = true;
-        assert!(!Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL).allowed(&e));
-        assert!(!Costing::new(RouteType::NoTolls, TOLLS_OFF).allowed(&e));
-        e.toll = false;
-        assert!(Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL).allowed(&e));
-    }
-
-    #[test]
     fn fastest_forbids_tolls_when_toggle_off() {
         let mut e = edge(RoadClass::Motorway, 130, 100.0);
         e.toll = true;
         assert!(Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL).allowed(&e));
         assert!(!Costing::new(RouteType::Fastest, TOLLS_OFF).allowed(&e));
+        e.toll = false;
+        assert!(Costing::new(RouteType::Fastest, TOLLS_OFF).allowed(&e));
     }
 
     #[test]
@@ -406,18 +400,6 @@ mod tests {
             assert!(c.allowed(&trunk), "{t:?}");
         }
         assert!(Costing::new(RouteType::Fastest, RouteOptions::ALLOW_ALL).allowed(&m));
-        assert!(!Costing::new(RouteType::NoHighways, RouteOptions::ALLOW_ALL).allowed(&m));
-    }
-
-    #[test]
-    fn no_highways_forbids_motorway_and_links_allows_trunk() {
-        let c = Costing::new(RouteType::NoHighways, RouteOptions::ALLOW_ALL);
-        let m = edge(RoadClass::Motorway, 130, 100.0);
-        let mut link = m;
-        link.link = true;
-        assert!(!c.allowed(&m));
-        assert!(!c.allowed(&link));
-        assert!(c.allowed(&edge(RoadClass::Trunk, 110, 100.0)));
     }
 
     #[test]

@@ -182,16 +182,24 @@ fn puy_de_dome_corner_to_corner() {
                 continue;
             }
             found += 1;
-            for t in [
-                RouteType::NoHighways,
-                RouteType::NoTolls,
-                RouteType::Fastest,
+            let no_highways = RouteOptions {
+                highways_allowed: false,
+                ..RouteOptions::ALLOW_ALL
+            };
+            let no_tolls = RouteOptions {
+                tolls_allowed: false,
+                ..RouteOptions::ALLOW_ALL
+            };
+            for (name, options) in [
+                ("highways off", no_highways),
+                ("tolls off", no_tolls),
+                ("all allowed", RouteOptions::ALLOW_ALL),
             ] {
                 let req = RouteRequest {
                     origin: o,
                     destination: dest,
-                    route_type: t,
-                    options: RouteOptions::ALLOW_ALL,
+                    route_type: RouteType::Fastest,
+                    options,
                 };
                 let start = Instant::now();
                 let r = route(&section, &req, &mut scratch);
@@ -202,7 +210,7 @@ fn puy_de_dome_corner_to_corner() {
                     .and_then(|e| g.edge(e))
                     .map(|e| e.class);
                 println!(
-                    "motorway dest #{found} {t:?}: {:?} in {:?}, arrives on {last_class:?}",
+                    "motorway dest #{found} {name}: {:?} in {:?}, arrives on {last_class:?}",
                     r.as_ref().map(|_| ()).map_err(|e| *e),
                     start.elapsed()
                 );

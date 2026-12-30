@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Route assembly: from a searched [`Path`] to a [`Route`] with totals, shape,
 //! maneuvers and speed limits, plus the route choice cards.
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -61,10 +62,9 @@ pub struct RouteCard {
 /// No road within [`SNAP_RADIUS_M`](super::snap::SNAP_RADIUS_M) of an end
 /// gives [`RouteError::NoRoadNearOrigin`] or
 /// [`RouteError::NoRoadNearDestination`]. Roads near the destination that
-/// the route type may not use (tolls for No tolls, motorways for No
-/// highways) give [`RouteError::NoRoute`] at once, without a search; an
-/// origin on such a road is left by its first allowed exit (see
-/// [`Nearby::origin`]).
+/// the options forbid (tolls, motorways) give [`RouteError::NoRoute`] at once,
+/// without a search; an origin on such a road is left by its first allowed
+/// exit (see [`Nearby::origin`]).
 pub fn route(
     src: &dyn RoutingSource,
     req: &RouteRequest,
@@ -96,8 +96,8 @@ pub fn reroute(
 
 /// A route that starts at the very start (fraction 0) of `edge`: the search
 /// is seeded with that edge only. Pre-computed reroutes use it for the
-/// wrong exits at a junction. An edge the route type forbids (a toll link
-/// with No tolls) is escaped to its first allowed exit, as for an origin on
+/// wrong exits at a junction. An edge the options forbid (a toll link
+/// with tolls off) is escaped to its first allowed exit, as for an origin on
 /// a forbidden road.
 pub fn route_from_edge(
     src: &dyn RoutingSource,
@@ -164,11 +164,93 @@ fn route_snapped(
     assemble(g, &path, t)
 }
 
-/// Routes of all six types with the toggles in `options` (No tolls always
-/// forbids tolls, No highways always forbids motorways). Types that give the
-/// same edge sequence share one card; cards come in the order their first
-/// type has in [`RouteType::ALL`], and so do the types on a card. A type that finds no route is left out; the error (the
-/// first type's) only comes back when every type fails.
+/// Two routes are one choice when the edges both drive cover at least this
+/// share of the longer one's length.
+pub const SAME_ROUTE_SHARE: f64 = 0.95;
+
+/// Adds `route` as a card of its own, or `t` to the first card it nearly
+/// repeats ([`SAME_ROUTE_SHARE`], and both use tolls or neither does). The
+/// card keeps its first route.
+pub fn add_choice(cards: &mut Vec<RouteCard>, t: RouteType, route: Route) {
+    match cards.iter_mut().find(|c| nearly_same(&c.route, &route)) {
+        Some(c) => c.types.push(t),
+        None => cards.push(RouteCard {
+            types: vec![t],
+            route,
+        }),
+    }
+}
+
+fn nearly_same(a: &Route, b: &Route) -> bool {
+    if a.uses_tolls != b.uses_tolls {
+        return false;
+    }
+    let (la, lb) = (driven_m(a), driven_m(b));
+    let total = |l: &[f64]| l.iter().sum::<f64>();
+    let (long, long_m, short, short_m) = if total(&la) >= total(&lb) {
+        (a, &la, b, &lb)
+    } else {
+        (b, &lb, a, &la)
+    };
+    let mut on_short: BTreeMap<GraphId, f64> = BTreeMap::new();
+    for (&e, &m) in short.edges.iter().zip(short_m) {
+        *on_short.entry(e).or_default() += m;
+    }
+    // An edge both drive counts for no more than the shorter route drives of
+    // it: one may end part way along an edge the other passes through.
+    let shared: f64 = long
+        .edges
+        .iter()
+        .zip(long_m)
+        .filter_map(|(e, &m)| on_short.get(e).map(|&s| m.min(s)))
+        .sum();
+    shared >= SAME_ROUTE_SHARE * total(long_m)
+}
+
+/// Metres of `shape` driven on each edge of `edges`.
+fn driven_m(r: &Route) -> Vec<f64> {
+    let last = r.shape.len().saturating_sub(1);
+    let at = |k: usize| {
+        r.edge_shape_index
+            .get(k)
+            .map_or(last, |&i| (i as usize).min(last))
+    };
+    (0..r.edges.len())
+        .map(|k| {
+            r.shape
+                .get(at(k)..=at(k + 1))
+                .map_or(0.0, |s| s.windows(2).map(|w| haversine_m(w[0], w[1])).sum())
+        })
+        .collect()
+}
+
+/// Routes type by type in [`RouteType::ALL`] order, all with the toggles in
+/// `options`, each handed to `on` as it is found; stops when `on` returns
+/// false. `Err` only when an end has no road near it: a type that finds no
+/// route hands its error to `on`.
+pub fn route_choices_with(
+    src: &dyn RoutingSource,
+    origin: LonLat,
+    destination: LonLat,
+    options: RouteOptions,
+    scratch: &mut SearchScratch,
+    on: &mut dyn FnMut(RouteType, Result<Route, RouteError>) -> bool,
+) -> Result<(), RouteError> {
+    let mut g = Graph::new(src);
+    let (o, d) = snap_ends(&mut g, origin, destination)?;
+    for t in RouteType::ALL {
+        let found = route_snapped(&mut g, &o, None, &d, t, options, scratch);
+        if !on(t, found) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The cards of [`route_choices_with`], folded with [`add_choice`]: cards
+/// come in the order their first type has in [`RouteType::ALL`], and so do
+/// the types on a card. A type that finds no route is left out; the error
+/// (the first type's) only comes back when every type fails.
 pub fn route_choices(
     src: &dyn RoutingSource,
     origin: LonLat,
@@ -176,24 +258,24 @@ pub fn route_choices(
     options: RouteOptions,
     scratch: &mut SearchScratch,
 ) -> Result<Vec<RouteCard>, RouteError> {
-    let mut g = Graph::new(src);
-    let (o, d) = snap_ends(&mut g, origin, destination)?;
     let mut cards: Vec<RouteCard> = Vec::with_capacity(RouteType::ALL.len());
     let mut first_err = None;
-    for t in RouteType::ALL {
-        match route_snapped(&mut g, &o, None, &d, t, options, scratch) {
-            Ok(r) => match cards.iter_mut().find(|c| c.route.edges == r.edges) {
-                Some(c) => c.types.push(t),
-                None => cards.push(RouteCard {
-                    types: vec![t],
-                    route: r,
-                }),
-            },
-            Err(e) => {
-                first_err.get_or_insert(e);
+    route_choices_with(
+        src,
+        origin,
+        destination,
+        options,
+        scratch,
+        &mut |t, found| {
+            match found {
+                Ok(r) => add_choice(&mut cards, t, r),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
-        }
-    }
+            true
+        },
+    )?;
     if cards.is_empty() {
         Err(first_err.unwrap_or(RouteError::NoRoute))
     } else {
@@ -1079,11 +1161,9 @@ mod tests {
     #[test]
     fn tolls_on_keeps_toll_route() {
         let cards = choices(&toll_graph(), at(100.0, 5.0), at(2300.0, 5.0), ALL);
-        assert_eq!(cards.len(), 2);
-        assert!(cards[0].types.contains(&RouteType::Fastest));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].types, RouteType::ALL);
         assert!(cards[0].route.uses_tolls);
-        assert_eq!(cards[1].types, [RouteType::NoTolls]);
-        assert!(!cards[1].route.uses_tolls);
     }
 
     #[test]
@@ -1098,12 +1178,9 @@ mod tests {
     #[test]
     fn highways_on_keeps_motorway_route() {
         let cards = choices(&motorway_graph(), at(100.0, 5.0), at(2300.0, 5.0), ALL);
-        assert_eq!(cards.len(), 2);
-        assert!(cards[0].types.contains(&RouteType::Fastest));
-        assert!(cards[0].types.contains(&RouteType::NoTolls));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].types, RouteType::ALL);
         assert!(cards[0].route.uses_motorway);
-        assert_eq!(cards[1].types, [RouteType::NoHighways]);
-        assert!(!cards[1].route.uses_motorway);
     }
 
     #[test]
@@ -1124,34 +1201,175 @@ mod tests {
             at(2300.0, 5.0),
             TOLLS_OFF,
         );
-        assert_eq!(cards.len(), 2);
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].route.uses_motorway);
     }
 
     #[test]
     fn choices_skip_failed_types() {
-        // The only road is a toll road: every type but NoTolls finds it.
-        let mut t = TestGraph::new();
-        let a = t.node_at(at(0.0, 0.0));
-        let b = t.node_at(at(600.0, 0.0));
-        let e = t.way_class(a, b, RoadClass::Primary);
-        t.edge_mut(e).toll = true;
-        let bytes = t.build();
-        let cards = choices(&bytes, at(100.0, 5.0), at(500.0, 5.0), ALL);
-        assert_eq!(cards.len(), 1);
-        assert!(!cards[0].types.contains(&RouteType::NoTolls));
-        assert_eq!(cards[0].types.len(), 5);
-
+        // Every type has the same toggles, so only the search limit can fail
+        // one type and not another: find a cap that does.
+        let bytes = grid();
         let sec = RoutingSection::open(&bytes).unwrap();
-        assert_eq!(
-            route_choices(
-                &sec,
-                at(100.0, 5.0),
-                at(500.0, 5.0),
-                TOLLS_OFF,
-                &mut SearchScratch::new()
-            ),
-            Err(RouteError::NoRoute)
+        let (o, d) = (at(0.0, 140.0), at(800.0, 140.0));
+        let mut errors = Vec::new();
+        let cap = (1..200)
+            .find(|&cap| {
+                errors.clear();
+                route_choices_with(
+                    &sec,
+                    o,
+                    d,
+                    ALL,
+                    &mut SearchScratch::with_cap(cap),
+                    &mut |t, r| {
+                        if r.is_err() {
+                            errors.push(t);
+                        }
+                        true
+                    },
+                )
+                .expect("both ends have a road");
+                !errors.is_empty() && errors.len() < RouteType::ALL.len()
+            })
+            .expect("a cap where only some types fail");
+        let cards = route_choices(&sec, o, d, ALL, &mut SearchScratch::with_cap(cap))
+            .expect("the other types");
+        let found: usize = cards.iter().map(|c| c.types.len()).sum();
+        assert_eq!(found, RouteType::ALL.len() - errors.len());
+        assert!(
+            cards
+                .iter()
+                .all(|c| !c.types.iter().any(|t| errors.contains(t)))
         );
+        // The error comes back only when every type fails.
+        assert_eq!(
+            route_choices(&sec, o, d, ALL, &mut SearchScratch::with_cap(0)),
+            Err(RouteError::SearchLimit)
+        );
+    }
+
+    /// A route of one edge per `(id, metres)`, heading east.
+    fn fake(edges: &[(u32, f64)], uses_tolls: bool) -> Route {
+        let mut shape = vec![at(0.0, 0.0)];
+        let mut east = 0.0;
+        for &(_, m) in edges {
+            east += m;
+            shape.push(at(east, 0.0));
+        }
+        Route {
+            route_type: RouteType::Fastest,
+            edges: edges
+                .iter()
+                .map(|&(index, _)| GraphId {
+                    level: 2,
+                    tile: 0,
+                    index,
+                })
+                .collect(),
+            edge_shape_index: (0..edges.len()).map(index).collect(),
+            shape,
+            length_m: east,
+            duration_s: 0.0,
+            fuel_l: 0.0,
+            uses_tolls,
+            uses_motorway: false,
+            maneuvers: Vec::new(),
+            speed_limits: Vec::new(),
+        }
+    }
+
+    /// Two 20-edge, 4 km routes that differ only in edge 10, `detour_m` long.
+    fn pair(detour_m: f64, second_tolls: bool) -> (Route, Route) {
+        let other_m = (4000.0 - detour_m) / 19.0;
+        let edges = |detour: u32| -> Vec<(u32, f64)> {
+            (0..20)
+                .map(|i| {
+                    if i == 10 {
+                        (detour, detour_m)
+                    } else {
+                        (i, other_m)
+                    }
+                })
+                .collect()
+        };
+        (fake(&edges(10), false), fake(&edges(100), second_tolls))
+    }
+
+    fn folded(a: &Route, b: &Route) -> Vec<RouteCard> {
+        let mut cards = Vec::new();
+        add_choice(&mut cards, RouteType::Fastest, a.clone());
+        add_choice(&mut cards, RouteType::Eco, b.clone());
+        cards
+    }
+
+    #[test]
+    fn routes_sharing_95_percent_merge() {
+        let (a, b) = pair(100.0, false);
+        let cards = folded(&a, &b);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].types, [RouteType::Fastest, RouteType::Eco]);
+        assert_eq!(cards[0].route, a);
+    }
+
+    #[test]
+    fn routes_sharing_90_percent_stay_apart() {
+        let (a, b) = pair(400.0, false);
+        assert_eq!(folded(&a, &b).len(), 2);
+    }
+
+    #[test]
+    fn the_share_is_of_the_longer_route() {
+        let long = fake(&[(0, 1000.0), (1, 200.0)], false);
+        let short = fake(&[(0, 1000.0)], false);
+        assert_eq!(folded(&long, &short).len(), 2);
+        assert_eq!(folded(&short, &long).len(), 2);
+    }
+
+    #[test]
+    fn a_toll_route_never_merges_with_a_free_one() {
+        let (a, b) = pair(100.0, true);
+        let cards = folded(&a, &b);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1].types, [RouteType::Eco]);
+    }
+
+    #[test]
+    fn choices_stop_when_told() {
+        let bytes = grid();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let mut seen = Vec::new();
+        route_choices_with(
+            &sec,
+            at(0.0, 140.0),
+            at(800.0, 140.0),
+            ALL,
+            &mut SearchScratch::new(),
+            &mut |t, _| {
+                seen.push(t);
+                false
+            },
+        )
+        .expect("both ends have a road");
+        assert_eq!(seen, [RouteType::Fastest]);
+    }
+
+    #[test]
+    fn choices_with_gives_what_choices_gives() {
+        let bytes = grid();
+        let sec = RoutingSection::open(&bytes).unwrap();
+        let (o, d) = (at(0.0, 140.0), at(800.0, 140.0));
+        let mut seen = Vec::new();
+        let mut cards = Vec::new();
+        route_choices_with(&sec, o, d, ALL, &mut SearchScratch::new(), &mut |t, r| {
+            seen.push(t);
+            add_choice(&mut cards, t, r.expect("a route"));
+            true
+        })
+        .expect("choices");
+        assert_eq!(seen, RouteType::ALL);
+        assert!(cards.len() > 1);
+        assert_eq!(cards, choices(&bytes, o, d, ALL));
     }
 
     fn grid() -> Vec<u8> {
@@ -1217,13 +1435,18 @@ mod tests {
         n
     }
 
-    fn route_of(bytes: &[u8], o: LonLat, d: LonLat, t: RouteType) -> Result<Route, RouteError> {
+    fn route_of(
+        bytes: &[u8],
+        o: LonLat,
+        d: LonLat,
+        route_type: RouteType,
+        options: RouteOptions,
+    ) -> Result<Route, RouteError> {
         let sec = RoutingSection::open(bytes).unwrap();
         let req = RouteRequest {
-            origin: o,
-            destination: d,
-            route_type: t,
-            options: RouteOptions::ALLOW_ALL,
+            route_type,
+            options,
+            ..req(o, d)
         };
         route(&sec, &req, &mut SearchScratch::new())
     }
@@ -1255,12 +1478,13 @@ mod tests {
         }
         let bytes = t.build();
         let (o, d) = (at(-500.0, 5.0), at(1100.0, 40.0));
-        for ty in [RouteType::NoHighways, RouteType::Fastest] {
-            let r = route_of(&bytes, o, d, ty).unwrap_or_else(|e| panic!("{ty:?}: {e:?}"));
+        for options in [HIGHWAYS_OFF, ALL] {
+            let r = route_of(&bytes, o, d, RouteType::Fastest, options)
+                .unwrap_or_else(|e| panic!("{options:?}: {e:?}"));
             assert_eq!(
                 last_edge(&bytes, &r).class,
                 RoadClass::Residential,
-                "{ty:?}"
+                "{options:?}"
             );
         }
     }
@@ -1278,13 +1502,8 @@ mod tests {
         t.way(s[0], a);
         t.way(s[20], b);
         let bytes = t.build();
-        let r = route_of(
-            &bytes,
-            at(-500.0, 5.0),
-            at(1100.0, 20.0),
-            RouteType::NoTolls,
-        )
-        .expect("a route");
+        let (o, d) = (at(-500.0, 5.0), at(1100.0, 20.0));
+        let r = route_of(&bytes, o, d, RouteType::Fastest, TOLLS_OFF).expect("a route");
         assert!(!r.uses_tolls);
         assert!(!last_edge(&bytes, &r).toll);
     }
@@ -1302,27 +1521,21 @@ mod tests {
         t.edge_mut(e).toll = true;
         let bytes = t.build();
         let sec = RoutingSection::open(&bytes).unwrap();
-        let req = |route_type| RouteRequest {
-            origin: at(-500.0, 5.0),
-            destination: at(6000.0, 10.0),
-            route_type,
-            options: RouteOptions::ALLOW_ALL,
+        let req = |options| RouteRequest {
+            options,
+            ..req(at(-500.0, 5.0), at(6000.0, 10.0))
         };
         // A scratch with room for nothing: any search would hit its limit.
         let mut none = SearchScratch::with_cap(0);
         assert_eq!(
-            route(&sec, &req(RouteType::NoTolls), &mut none),
+            route(&sec, &req(TOLLS_OFF), &mut none),
             Err(RouteError::NoRoute)
         );
         assert_eq!(
-            route(&sec, &req(RouteType::Fastest), &mut none),
+            route(&sec, &req(ALL), &mut none),
             Err(RouteError::SearchLimit),
             "the check above proves nothing"
         );
-        // Same with the toll toggle off.
-        let mut off = req(RouteType::Fastest);
-        off.options.tolls_allowed = false;
-        assert_eq!(route(&sec, &off, &mut none), Err(RouteError::NoRoute));
     }
 
     #[test]
@@ -1342,6 +1555,7 @@ mod tests {
             at(-500.0, 5.0),
             at(1000.0, 30.0),
             RouteType::Fastest,
+            ALL,
         )
         .expect("a route");
         // Arrives on a two-way road, not on the stub.
@@ -1410,7 +1624,7 @@ mod tests {
         t.way(k, l);
         let bytes = t.build();
         for ty in [RouteType::Fastest, RouteType::Shortest, RouteType::Eco] {
-            let r = route_of(&bytes, at(-500.0, 5.0), at(1000.0, 35.0), ty)
+            let r = route_of(&bytes, at(-500.0, 5.0), at(1000.0, 35.0), ty, ALL)
                 .unwrap_or_else(|e| panic!("{ty:?}: {e:?}"));
             assert_eq!(
                 last_edge(&bytes, &r).class,
@@ -1478,7 +1692,7 @@ mod tests {
     fn origin_on_a_forbidden_road_escapes_it_then_uses_only_the_street() {
         // Ruling R9: the car is on the motorway. A street 200 m away is not
         // where it is, so it never stands in for the origin. Until Plan 4.2
-        // No highways failed here (NoRoute, without a search); R9 is now
+        // highways off failed here (NoRoute, without a search); R9 is now
         // reversed: the route starts on the motorway and escapes it at its
         // first allowed exit (its east end, onto the joining street).
         let bytes = motorway_and_street(200.0);
@@ -1486,8 +1700,8 @@ mod tests {
         let req = RouteRequest {
             origin: at(0.0, 5.0),
             destination: at(-500.0, 195.0),
-            route_type: RouteType::NoHighways,
-            options: RouteOptions::ALLOW_ALL,
+            route_type: RouteType::Fastest,
+            options: HIGHWAYS_OFF,
         };
         let r = route(&sec, &req, &mut SearchScratch::new()).expect("a route off the motorway");
         let mut g = Graph::new(&sec);
@@ -1503,7 +1717,8 @@ mod tests {
             &bytes,
             at(0.0, 5.0),
             at(-500.0, 30.0),
-            RouteType::NoHighways,
+            RouteType::Fastest,
+            HIGHWAYS_OFF,
         )
         .expect("a route from the street alongside");
         let sec = RoutingSection::open(&bytes).unwrap();
@@ -1573,7 +1788,7 @@ mod tests {
         t.build()
     }
 
-    /// Checks a No tolls route from the toll motorway: it starts on toll
+    /// Checks a tolls-off route from the toll motorway: it starts on toll
     /// edges, leaves them by the exit link at M1 and never takes a toll edge
     /// again.
     fn assert_leaves_at_first_exit(bytes: &[u8], r: &Route) {
@@ -1619,8 +1834,8 @@ mod tests {
                 o,
                 bearing,
                 d,
-                RouteType::NoTolls,
-                ALL,
+                RouteType::Fastest,
+                TOLLS_OFF,
                 &mut SearchScratch::new(),
             )
             .unwrap_or_else(|e| panic!("{bearing:?}: {e:?}"));
@@ -1632,7 +1847,7 @@ mod tests {
             &RouteRequest {
                 origin: o,
                 destination: d,
-                route_type: RouteType::Fastest,
+                route_type: RouteType::Shortest,
                 options: TOLLS_OFF,
             },
             &mut SearchScratch::new(),
@@ -1652,8 +1867,8 @@ mod tests {
             at(-500.0, 5.0),
             Some(90.0),
             at(4000.0, -105.0),
-            RouteType::NoTolls,
-            ALL,
+            RouteType::Fastest,
+            TOLLS_OFF,
             &mut SearchScratch::new(),
         )
         .expect("a route");

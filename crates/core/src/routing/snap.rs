@@ -245,7 +245,7 @@ impl Nearby {
     /// edge.
     ///
     /// When `costing` forbids the nearest edge (the car is on a toll road
-    /// with No tolls, say), only roads within [`DEST_WINDOW_M`] of it may
+    /// with tolls off, say), only roads within [`DEST_WINDOW_M`] of it may
     /// stand in: a road farther away is not where the car is. Without one,
     /// the nearest road itself is the origin, both directions: the search
     /// escapes it to its first allowed exit (ruling R9, reversed in Plan

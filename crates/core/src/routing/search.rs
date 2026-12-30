@@ -25,7 +25,7 @@
 //!   is not a usable edge for that rule, so the U-turn stays possible at a
 //!   pack border.
 //! * **Escaping a forbidden origin road.** An origin candidate on an edge the
-//!   costing forbids (the car is on a toll road with No tolls) seeds an
+//!   costing forbids (the car is on a toll road with tolls off) seeds an
 //!   *escaping* label. From an escaping label, forbidden moves are allowed
 //!   and stay escaping; an allowed move gives a normal label; a normal label
 //!   never takes a forbidden edge. So a forbidden edge is only ever reached
@@ -997,7 +997,13 @@ mod tests {
 
     #[test]
     fn no_tolls_avoids_toll_bridge() {
-        let no_tolls = Costing::new(RouteType::NoTolls, RouteOptions::ALLOW_ALL);
+        let no_tolls = Costing::new(
+            RouteType::Fastest,
+            RouteOptions {
+                tolls_allowed: false,
+                highways_allowed: true,
+            },
+        );
         assert_eq!(toll_route(&toll_bridge(true), &fastest()), Ok((3, true)));
         assert_eq!(toll_route(&toll_bridge(true), &no_tolls), Ok((5, false)));
         assert_eq!(

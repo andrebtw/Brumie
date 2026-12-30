@@ -87,8 +87,6 @@ fn type_name(t: RouteType) -> &'static str {
         RouteType::Fastest => "Fastest",
         RouteType::Eco => "Eco",
         RouteType::Shortest => "Shortest",
-        RouteType::NoTolls => "No tolls",
-        RouteType::NoHighways => "No highways",
         RouteType::Simplest => "Simplest",
     }
 }
@@ -494,9 +492,9 @@ mod tests {
         )
     }
 
-    /// A fast 110 km/h shortcut of `class` (a toll road when `toll`) and a
-    /// slow free detour (as in core's route tests).
-    fn shortcut_graph(class: RoadClass, toll: bool) -> Vec<u8> {
+    /// A short, slow free road and a longer 110 km/h bypass of `class` (a toll
+    /// road when `toll`): Fastest takes the bypass, the other types the road.
+    fn bypass_graph(class: RoadClass, toll: bool) -> Vec<u8> {
         let mut t = TestGraph::new();
         let o = t.node_at(at(0.0, 0.0));
         let a = t.node_at(at(200.0, 0.0));
@@ -505,29 +503,29 @@ mod tests {
         let c = t.node_at(at(200.0, 400.0));
         let d = t.node_at(at(2200.0, 400.0));
         t.way(o, a);
-        let fast = t.way_class(a, b, class);
-        t.edge_mut(fast).toll = toll;
-        t.edge_mut(fast).speed_kmh = [110, 110];
-        t.way(a, c);
-        t.way(c, d);
-        t.way(d, b);
+        t.way(a, b);
+        for (from, to) in [(a, c), (c, d), (d, b)] {
+            let fast = t.way_class(from, to, class);
+            t.edge_mut(fast).toll = toll;
+            t.edge_mut(fast).speed_kmh = [110, 110];
+        }
         t.way(b, e);
         t.build()
     }
 
     fn toll_graph() -> Vec<u8> {
-        shortcut_graph(RoadClass::Primary, true)
+        bypass_graph(RoadClass::Primary, true)
     }
 
     fn motorway_graph() -> Vec<u8> {
-        shortcut_graph(RoadClass::Motorway, false)
+        bypass_graph(RoadClass::Motorway, false)
     }
 
     /// The toggle lines with both toggles on.
     const ON: [&str; 2] = ["Tolls on · T to change", HIGHWAYS_ON];
     const HIGHWAYS_ON: &str = "Highways on · H to change";
 
-    const ALL_TYPES: &str = "Fastest · Eco · Shortest · No tolls · No highways · Simplest";
+    const ALL_TYPES: &str = "Fastest · Eco · Shortest · Simplest";
 
     /// The only road is a toll road.
     fn toll_only_graph() -> Vec<u8> {
@@ -578,7 +576,7 @@ mod tests {
         let on = ui.cards_text();
         assert_eq!(on.len(), 4);
         assert!(on[2].contains("Fastest") && on[2].contains(" · tolls"));
-        assert!(on[3].starts_with("2 No tolls") && !on[3].contains(" · tolls"));
+        assert!(on[3].starts_with("2 Eco · Shortest · Simplest\n") && !on[3].contains(" · tolls"));
         assert_eq!(ui.lines().len(), 2);
 
         assert!(key(&mut ui, &src, UiKey::Tolls));
@@ -619,8 +617,7 @@ mod tests {
         click(&mut ui, &src, at(500.0, 5.0));
         let text = ui.cards_text();
         assert_eq!(text.len(), 3);
-        // No tolls cannot route here, so the card has the other five types.
-        assert!(text[2].starts_with("1 Fastest · Eco · Shortest · No highways · Simplest\n"));
+        assert!(text[2].starts_with(&format!("1 {ALL_TYPES}\n")));
         assert!(text[2].contains(" · tolls"));
 
         assert!(key(&mut ui, &src, UiKey::Tolls));
@@ -712,12 +709,12 @@ mod tests {
         click(&mut ui, &src, at(100.0, 5.0));
         click(&mut ui, &src, at(2300.0, 5.0));
         let fastest = route_color(RouteType::Fastest);
-        let no_tolls = route_color(RouteType::NoTolls);
+        let eco = route_color(RouteType::Eco);
 
         let lines = ui.lines();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].width_px, 5.0);
-        assert_eq!(lines[0].color, no_tolls);
+        assert_eq!(lines[0].color, eco);
         assert_eq!(lines[1].width_px, 8.0);
         assert_eq!(lines[1].color, fastest);
 
@@ -725,7 +722,7 @@ mod tests {
         let lines = ui.lines();
         assert_eq!(lines[0].color, fastest);
         assert_eq!(lines[0].width_px, 5.0);
-        assert_eq!(lines[1].color, no_tolls);
+        assert_eq!(lines[1].color, eco);
         assert_eq!(lines[1].width_px, 8.0);
         // Keys past the last card do nothing.
         assert!(!key(&mut ui, &src, UiKey::Digit(6)));
@@ -781,7 +778,7 @@ mod tests {
         let on = ui.cards_text();
         assert_eq!(on.len(), 4);
         assert!(on[2].starts_with("1 Fastest"));
-        assert!(on[3].starts_with("2 No highways\n"));
+        assert!(on[3].starts_with("2 Eco · Shortest · Simplest\n"));
         assert_eq!(ui.lines().len(), 2);
 
         assert!(key(&mut ui, &src, UiKey::Highways));
@@ -903,7 +900,7 @@ mod tests {
         assert!(t.options.tolls_allowed && t.options.highways_allowed);
         assert!(ui.selected_route().is_some());
         assert!(key(&mut ui, &src, UiKey::Digit(2)));
-        assert_eq!(ui.trip().unwrap().route_type, RouteType::NoTolls);
+        assert_eq!(ui.trip().unwrap().route_type, RouteType::Eco);
         key(&mut ui, &src, UiKey::Highways);
         let t = ui.trip().unwrap();
         assert!(t.options.tolls_allowed && !t.options.highways_allowed);
