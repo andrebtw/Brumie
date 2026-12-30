@@ -11,12 +11,15 @@ use brumie_core::mvt::{
 };
 use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::{LabelPalette, OverlayColors, Rgba, Style};
+use brumie_core::routing::RouteType;
+use brumie_core::style::{
+    LabelPalette, NAV_VIOLET, NAV_VIOLET_NIGHT, OverlayColors, Rgba, Style, route_color,
+};
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
-    Casing, HeadlessBackend, MapOverlay, OverlayLine, Puck, TileSource, render_to_rgba,
-    render_to_rgba_on, render_to_rgba_with_covered_labels, render_to_rgba_with_labels,
-    render_to_rgba_with_overlay, render_to_rgba_with_sprites,
+    Casing, HeadlessBackend, MapOverlay, OverlayLine, PlacePin, PositionDot, Puck, RouteTag,
+    TileSource, render_to_rgba, render_to_rgba_on, render_to_rgba_with_covered_labels,
+    render_to_rgba_with_labels, render_to_rgba_with_overlay, render_to_rgba_with_sprites,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -619,6 +622,7 @@ fn driving(name: &str, night: bool) {
         }),
         pin: Some(end),
         nav_color: colors.route,
+        ..MapOverlay::default()
     };
     let style = if night { Style::night() } else { Style::day() };
     check_with(name, &camera, &style, &Synthetic::new(), overlay);
@@ -1173,6 +1177,7 @@ fn labels_driving(name: &str, night: bool) {
         }),
         pin: Some(tile_point(LABEL_PIN)),
         nav_color: colors.route,
+        ..MapOverlay::default()
     };
     let style = if night { Style::night() } else { Style::day() };
     check_labels(name, &camera, &style, overlay, Detail::Driving);
@@ -1206,4 +1211,153 @@ fn labels_rotated_tilted() {
         MapOverlay::default(),
         Detail::Browsing,
     );
+}
+
+/// The browsing map with the user's position: flat by day, tilted by night,
+/// where the accuracy disc lies on the ground.
+fn browsing_position(name: &str, night: bool) {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 16.5,
+        width: 480,
+        height: 720,
+        pixel_ratio: 1.5,
+        bearing_deg: 0.0,
+        pitch_deg: if night { 50.0 } else { 0.0 },
+    };
+    let overlay = MapOverlay {
+        position: Some(PositionDot {
+            pos: tile_point(SCENE_CENTER),
+            accuracy_m: 60.0,
+            fresh: true,
+        }),
+        nav_color: if night { NAV_VIOLET_NIGHT } else { NAV_VIOLET },
+        ..MapOverlay::default()
+    };
+    let style = if night { Style::night() } else { Style::day() };
+    check_labels(name, &camera, &style, overlay, Detail::Browsing);
+}
+
+#[test]
+fn browsing_position_day() {
+    browsing_position("browsing_position_day.png", false);
+}
+
+#[test]
+fn browsing_position_night() {
+    browsing_position("browsing_position_night.png", true);
+}
+
+/// Every category pin color, two of them overlapping (the first on top), the
+/// position under a pin and the bigger destination pin for scale.
+#[test]
+fn category_pins() {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 16.5,
+        width: 480,
+        height: 720,
+        pixel_ratio: 1.5,
+        bearing_deg: 0.0,
+        pitch_deg: 0.0,
+    };
+    let at = |dx: i32, dy: i32| tile_point([SCENE_CENTER[0] + dx, SCENE_CENTER[1] + dy]);
+    let pin = |pos, hex: [u8; 3]| PlacePin {
+        pos,
+        color: Rgba([hex[0], hex[1], hex[2], 0xFF]),
+    };
+    let overlay = MapOverlay {
+        position: Some(PositionDot {
+            pos: at(0, 0),
+            accuracy_m: 25.0,
+            fresh: false,
+        }),
+        pins: vec![
+            // Pharmacy over parking.
+            pin(at(-280, -220), [0x2E, 0x8B, 0x57]),
+            pin(at(-240, -200), [0x3D, 0x63, 0xC9]),
+            // Fuel, grocery, restaurant, other.
+            pin(at(260, -260), [0x5B, 0x64, 0x72]),
+            pin(at(300, 120), [0x7A, 0x6A, 0x9E]),
+            pin(at(-300, 250), [0x9A, 0x7B, 0x4F]),
+            pin(at(0, 0), [0x7D, 0x85, 0x90]),
+        ],
+        pin: Some(at(80, 320)),
+        ..MapOverlay::default()
+    };
+    check_labels(
+        "category_pins.png",
+        &camera,
+        &Style::day(),
+        overlay,
+        Detail::Browsing,
+    );
+}
+
+/// The route selector's map: three routes in their colors with time tags, the
+/// gold one selected (wider, drawn last, its tag on top).
+fn route_choices_map(name: &str, night: bool) {
+    let camera = Camera {
+        center: tile_point(SCENE_CENTER),
+        zoom: 15.8,
+        width: 480,
+        height: 720,
+        pixel_ratio: 1.5,
+        bearing_deg: 0.0,
+        pitch_deg: 0.0,
+    };
+    let at = |dx: i32, dy: i32| tile_point([SCENE_CENTER[0] + dx, SCENE_CENTER[1] + dy]);
+    let (start, end) = (at(-450, 800), at(450, -800));
+    let line = |via: [WorldPoint; 2], t, width_px| OverlayLine {
+        points: vec![start, via[0], via[1], end],
+        color: route_color(t),
+        width_px,
+        casing: None,
+        avoid_labels: true,
+    };
+    let tag = |pos, text: &str, t| RouteTag {
+        pos,
+        text: text.into(),
+        fill: route_color(t),
+        ink: if t == RouteType::Fastest {
+            Rgba([0x2B, 0x2F, 0x36, 0xFF])
+        } else {
+            Rgba([0xFF; 4])
+        },
+    };
+    let gold = [at(-500, 100), at(-100, -500)];
+    let eco = [at(-50, 250), at(100, -350)];
+    let cyan = [at(150, 650), at(550, 0)];
+    let overlay = MapOverlay {
+        lines: vec![
+            line(eco, RouteType::Eco, 5.0),
+            line(cyan, RouteType::Shortest, 5.0),
+            line(gold, RouteType::Fastest, 8.0),
+        ],
+        position: Some(PositionDot {
+            pos: start,
+            accuracy_m: 8.0,
+            fresh: true,
+        }),
+        pin: Some(end),
+        tags: vec![
+            tag(eco[0], "9 min", RouteType::Eco),
+            tag(cyan[1], "10 min", RouteType::Shortest),
+            tag(gold[0], "8 min", RouteType::Fastest),
+        ],
+        nav_color: if night { NAV_VIOLET_NIGHT } else { NAV_VIOLET },
+        ..MapOverlay::default()
+    };
+    let style = if night { Style::night() } else { Style::day() };
+    check_labels(name, &camera, &style, overlay, Detail::Browsing);
+}
+
+#[test]
+fn route_choices_day() {
+    route_choices_map("route_choices_day.png", false);
+}
+
+#[test]
+fn route_choices_night() {
+    route_choices_map("route_choices_night.png", true);
 }

@@ -371,6 +371,7 @@ impl DriveView {
             puck,
             pin: shape.last().copied(),
             nav_color: colors.route,
+            ..MapOverlay::default()
         }
     }
 }

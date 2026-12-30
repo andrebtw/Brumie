@@ -8,8 +8,8 @@
 use brumie_core::geo::{LonLat, WorldPoint, project, unproject};
 use brumie_core::nav::Trip;
 use brumie_core::routing::{Route, RouteCard, RouteError, RouteOptions, RouteType};
-use brumie_core::style::route_color;
-use brumie_render_wgpu::{MapOverlay, OverlayLine};
+use brumie_core::style::{Rgba, route_color};
+use brumie_render_wgpu::{MapOverlay, OverlayLine, RouteTag};
 
 /// Line width of the selected route and of the others, in pixels.
 const SELECTED_WIDTH_PX: f32 = 8.0;
@@ -89,6 +89,34 @@ fn type_name(t: RouteType) -> &'static str {
         RouteType::Shortest => "Shortest",
         RouteType::Simplest => "Simplest",
     }
+}
+
+/// A route card's travel time, in whole minutes.
+fn minutes(c: &RouteCard) -> u32 {
+    (c.route.duration_s / 60.0).round() as u32
+}
+
+/// The point `share` (0 to 1) of the way along `shape`, by projected length.
+fn point_along(shape: &[LonLat], share: f64) -> Option<WorldPoint> {
+    let points = || shape.iter().map(|&p| project(p));
+    let step = |a: WorldPoint, b: WorldPoint| (b.x - a.x).hypot(b.y - a.y);
+    let total: f64 = points()
+        .zip(points().skip(1))
+        .map(|(a, b)| step(a, b))
+        .sum();
+    let mut left = total * share;
+    for (a, b) in points().zip(points().skip(1)) {
+        let len = step(a, b);
+        if left <= len && len > 0.0 {
+            let t = left / len;
+            return Some(WorldPoint {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+            });
+        }
+        left -= len;
+    }
+    shape.last().map(|&p| project(p))
 }
 
 fn card_color(c: &RouteCard) -> [u8; 3] {
@@ -314,8 +342,7 @@ impl RouteUi {
         }
         for (i, c) in self.current_cards().iter().enumerate() {
             let names: Vec<&str> = c.types.iter().map(|&t| type_name(t)).collect();
-            let minutes = (c.route.duration_s / 60.0).round() as u32;
-            let mut detail = format!("{minutes} min · {:.1} km", c.route.length_m / 1000.0);
+            let mut detail = format!("{} min · {:.1} km", minutes(c), c.route.length_m / 1000.0);
             if c.route.uses_tolls {
                 detail.push_str(" · tolls");
             }
@@ -356,7 +383,38 @@ impl RouteUi {
         out
     }
 
-    /// The lines and the pin at the selected route's destination.
+    /// A time tag per route, in its type color, the selected one last (on
+    /// top). Each sits at a different share of its route's length, so routes
+    /// that run together do not stack their tags.
+    fn tags(&self) -> Vec<RouteTag> {
+        let shown = self.current_cards();
+        let tag = |i: usize, c: &RouteCard| {
+            let t = c.types.first().copied().unwrap_or(c.route.route_type);
+            let share = (i + 1) as f64 / (shown.len() + 1) as f64;
+            Some(RouteTag {
+                pos: point_along(&c.route.shape, share)?,
+                text: format!("{} min", minutes(c)),
+                fill: route_color(t),
+                // Dark text on gold, white on the others.
+                ink: if t == RouteType::Fastest {
+                    Rgba([0x2B, 0x2F, 0x36, 0xFF])
+                } else {
+                    Rgba([0xFF; 4])
+                },
+            })
+        };
+        let selected = shown.get(self.selected).map(|c| (self.selected, c));
+        shown
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != self.selected)
+            .chain(selected)
+            .filter_map(|(i, c)| tag(i, c))
+            .collect()
+    }
+
+    /// The lines, their time tags and the pin at the selected route's
+    /// destination.
     pub fn overlay(&self) -> MapOverlay {
         let pin = self
             .current_cards()
@@ -367,6 +425,7 @@ impl RouteUi {
             lines: self.lines(),
             puck: None,
             pin,
+            tags: self.tags(),
             ..MapOverlay::default()
         }
     }
@@ -667,6 +726,34 @@ mod tests {
         let text = ui.cards_text();
         assert_eq!(text.len(), 4, "two route cards, not the old error");
         assert!(text[2].starts_with("1 Fastest"));
+    }
+
+    #[test]
+    fn route_choices_carry_time_tags() {
+        let bytes = toll_graph();
+        let src = RoutingSection::open(&bytes).unwrap();
+        let mut ui = RouteUi::new();
+        click(&mut ui, &src, at(100.0, 5.0));
+        assert!(ui.overlay().tags.is_empty());
+        click(&mut ui, &src, at(2300.0, 5.0));
+        let cards = ui.current_cards().len();
+        assert!(cards > 1);
+        let overlay = ui.overlay();
+        assert_eq!(overlay.tags.len(), cards);
+        assert!(overlay.tags.iter().all(|t| t.text.ends_with(" min")));
+        // The selected card's tag comes last (on top), like its line.
+        let fill = overlay.lines.last().unwrap().color;
+        assert_eq!(overlay.tags.last().unwrap().fill, fill);
+    }
+
+    #[test]
+    fn point_along_walks_the_shape() {
+        let shape = [at(0.0, 0.0), at(100.0, 0.0), at(100.0, 300.0)];
+        let p = point_along(&shape, 0.5).unwrap();
+        let want = project(at(100.0, 100.0));
+        assert!((p.x - want.x).abs() < 1e-8 && (p.y - want.y).abs() < 1e-8);
+        assert_eq!(point_along(&shape[..1], 0.5), Some(project(shape[0])));
+        assert_eq!(point_along(&[], 0.5), None);
     }
 
     #[test]

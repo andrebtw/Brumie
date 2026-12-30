@@ -9,21 +9,21 @@ pub mod tessellate;
 mod text;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
-pub use overlay::{MapOverlay, Puck};
+pub use overlay::{MapOverlay, PlacePin, PositionDot, Puck, RouteTag};
 pub use prep::{PREP_RESULTS_CAP, PrepJob, PreparedTile, TilePrep};
 pub use tessellate::{
     Casing, DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine,
     TILE_VERTEX_BUDGET, TILE_WORK_BUDGET, TileMesh, Vertex, tessellate_overlay, tessellate_tile,
 };
 
-use brumie_core::atlas::GlyphAtlas;
+use brumie_core::atlas::{FontWeight, GlyphAtlas};
 use brumie_core::geo::{TileId, WorldPoint, tile_origin, tile_size};
 use brumie_core::labels::{
     Detail, FADE_MS, Keepout, LabelCandidate, LabelKind, MAX_MARKERS, PlaceInput, Placer, PoiClass,
-    PriceTags, Sprite,
+    PriceTags, Sprite, layout_tag,
 };
 use brumie_core::pmtiles::PmTiles;
-use brumie_core::style::{LabelPalette, Rgba, Style};
+use brumie_core::style::{LabelPalette, Rgba, Style, TextPaint};
 use brumie_core::view::{Camera, MAX_CAMERA_ZOOM, MAX_PITCH_DEG, MAX_VISIBLE_TILES};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,6 +50,9 @@ pub struct RenderOutcome {
     /// atlas).
     pub label_micros: u32,
 }
+
+/// Size of a route tag's text, logical px.
+const TAG_TEXT_PX: f32 = 15.0;
 
 /// Longest time step a label fade advances by in one frame (s), so a frame
 /// after a long pause does not jump.
@@ -316,8 +319,10 @@ pub struct MapRenderer {
     overlay: MapOverlay,
     /// The ground overlay mesh (lines, in local px).
     ground: Option<FrameBuffers>,
-    /// The screen-space overlay mesh (haze, pin and puck, in screen px).
+    /// The screen-space overlay mesh (haze and markers, in screen px).
     screen: Option<FrameBuffers>,
+    /// The route tags' sprites, rebuilt every frame.
+    tag_sprites: Vec<Sprite>,
     /// The keys last given to the worker, to skip identical `want` calls.
     last_wanted: Vec<CacheKey>,
     /// The generation drawn, which lags `StyleGeneration` during a style
@@ -351,9 +356,6 @@ pub struct MapRenderer {
     covered: Vec<[f32; 4]>,
 }
 
-/// Overlay markers (puck, pin) drawn by the renderer itself; the UI's boxes
-/// take the rest of [`MAX_MARKERS`].
-const DRAWN_MARKERS: usize = 2;
 /// The place name or POI under a tap (see [`MapRenderer::label_at`]).
 #[derive(Clone, PartialEq)]
 pub struct TappedLabel {
@@ -375,6 +377,9 @@ impl std::fmt::Debug for TappedLabel {
     }
 }
 
+/// Markers labels keep clear of that the renderer draws itself (puck,
+/// destination pin); the UI's boxes take the rest of [`MAX_MARKERS`].
+const DRAWN_MARKERS: usize = 2;
 /// UI boxes over the map that labels keep clear of, at most.
 pub const MAX_COVERED_BOXES: usize = MAX_MARKERS - DRAWN_MARKERS;
 
@@ -547,6 +552,7 @@ impl MapRenderer {
             overlay: MapOverlay::default(),
             ground: None,
             screen: None,
+            tag_sprites: Vec::new(),
             last_wanted: Vec::new(),
             shown: None,
             switch_timeout: Some(Duration::from_millis(STYLE_SWITCH_MAX_MS)),
@@ -692,8 +698,10 @@ impl MapRenderer {
     }
 
     /// Sets what is drawn above the map: ground lines in order (the last
-    /// one is on top), then the haze, the pin and the puck. Lines are
-    /// re-tessellated in local px on every frame, markers in screen px.
+    /// one is on top), then the haze, the labels, the position, the place
+    /// pins, the destination pin, the puck and the route tags (see
+    /// [`MapOverlay`]). Lines are re-tessellated in local px on every frame,
+    /// markers in screen px.
     /// Labels keep clear of the lines with `avoid_labels`, by half the
     /// casing's width (or the line's, without casing).
     pub fn set_overlay(&mut self, overlay: MapOverlay) {
@@ -746,6 +754,13 @@ impl MapRenderer {
         let mut markers = [[0.0; 4]; DRAWN_MARKERS];
         let mut marker_count = 0;
         let nav = self.overlay.nav_color;
+        if let Some(p) = self.overlay.position {
+            overlay::append(&mut mesh, overlay::position_mesh(camera, p, nav));
+        }
+        overlay::append(
+            &mut mesh,
+            overlay::place_pins_mesh(camera, &self.overlay.pins),
+        );
         let pin = self.overlay.pin.map(|p| overlay::pin_mesh(camera, p, nav));
         let puck = self
             .overlay
@@ -779,6 +794,35 @@ impl MapRenderer {
             screen,
             markers,
             marker_count,
+        }
+    }
+
+    /// Lays out the route tags of the overlay for `camera`; none without an
+    /// atlas.
+    fn layout_tags(&mut self, camera: &Camera) {
+        self.tag_sprites.clear();
+        let Some(atlas) = self.text.atlas() else {
+            return;
+        };
+        let paint = TextPaint {
+            size_px: TAG_TEXT_PX,
+            weight: FontWeight::Bold,
+            ..self.label_palette.price_text
+        };
+        let scale = camera.effective_pixel_ratio() as f32;
+        for tag in &self.overlay.tags {
+            if let Some(at) = camera.world_to_screen(tag.pos) {
+                layout_tag(
+                    atlas,
+                    &paint,
+                    &tag.text,
+                    at,
+                    scale,
+                    tag.fill,
+                    tag.ink,
+                    &mut self.tag_sprites,
+                );
+            }
         }
     }
 
@@ -1054,6 +1098,7 @@ impl MapRenderer {
         // Labels: the candidates of every drawn tile, nearest tile first,
         // placed against the route and the markers. Without an atlas
         // nothing is placed.
+        self.layout_tags(camera);
         let dt_s = self.label_dt();
         let fade_s = self.label_fade.as_secs_f32();
         let mut labels_animating = false;
@@ -1111,9 +1156,10 @@ impl MapRenderer {
                 sprites
             }
         };
-        let text_indices = self.text.prepare(
+        let (text_indices, tag_indices) = self.text.prepare(
             queue,
             &[placed, &self.test_sprites],
+            &self.tag_sprites,
             screen_to_clip(w, h),
             srgb,
         );
@@ -1150,7 +1196,7 @@ impl MapRenderer {
                 pass.set_index_buffer(tile.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..tile.index_count, 0, 0..1);
             }
-            // Ground overlays, the haze, labels, then the pin and the puck.
+            // Ground overlays, the haze, labels, the markers, then the tags.
             let ground = (self.uniform_stride * GROUND_SLOT) as u32;
             let screen = (self.uniform_stride * SCREEN_SLOT) as u32;
             if let Some(b) = &self.ground {
@@ -1160,7 +1206,7 @@ impl MapRenderer {
                 b.draw(&mut pass, &self.bind_group, screen, 0..haze_indices);
             }
             if text_indices > 0 {
-                self.text.draw(&mut pass, text_indices);
+                self.text.draw(&mut pass, 0..text_indices);
                 pass.set_pipeline(&self.pipeline);
             }
             if let Some(b) = &self.screen {
@@ -1171,6 +1217,8 @@ impl MapRenderer {
                     haze_indices..screen_indices,
                 );
             }
+            self.text
+                .draw(&mut pass, text_indices..text_indices + tag_indices);
         }
         queue.submit([encoder.finish()]);
         self.label_sources = label_sources;

@@ -33,6 +33,9 @@ const PILL_HEIGHT_PX: f32 = 18.0;
 const PILL_BORDER_PX: f32 = 1.0;
 /// Space between the price text and the pill's ends (designer's call).
 const PILL_PAD_PX: f32 = 6.0;
+/// A route's time tag: the pill at the mockup's tag size.
+const TAG_HEIGHT_PX: f32 = 24.0;
+const TAG_PAD_PX: f32 = 7.5;
 /// Gap after the icon and after the pill.
 const GAP_PX: f32 = 4.0;
 /// Cap height when the atlas has no 'H', in em.
@@ -403,41 +406,14 @@ fn push_pill(
     let outer_right = x0 + fill_len + border;
     grow(b, [left[0], cy - r - border, outer_right, cy + r + border]);
 
-    if let Some(disc) = atlas.icon(IconKind::Disc) {
-        let f = d / ICON_CONTENT_PX;
-        // Each half holds the center column (both halves of an odd width).
-        let half = disc.w - disc.w / 2;
-        let piece = |uv: Rect, center_x: f32, width: f32| Sprite {
-            uv,
-            center: [center_x, cy],
-            size: [width, f32::from(disc.h) * f],
-            rotation_rad: 0.0,
-            fill: palette.price_fill,
-            halo: palette.price_border,
-            halo_px: border,
-            opacity: 1.0,
-        };
-        let wh = f32::from(half) * f;
-        let (lc, rc) = (x0 + r, x0 + r + middle);
-        out.push(piece(Rect { w: half, ..disc }, lc - wh / 2.0, wh));
-        let column = Rect {
-            x: disc.x + disc.w / 2,
-            w: 1.min(disc.w),
-            ..disc
-        };
-        if middle > 0.0 {
-            out.push(piece(column, (lc + rc) / 2.0, middle));
-        }
-        out.push(piece(
-            Rect {
-                x: disc.x + disc.w / 2,
-                w: half,
-                ..disc
-            },
-            rc + wh / 2.0,
-            wh,
-        ));
-    }
+    push_capsule(
+        atlas,
+        [x0, cy],
+        d,
+        middle,
+        (palette.price_fill, palette.price_border, border),
+        out,
+    );
     let cap = cap_height(atlas, paint, scale);
     push_text(
         atlas,
@@ -449,6 +425,96 @@ fn push_pill(
         out,
     );
     outer_right
+}
+
+/// Pushes a pill's background: a disc of `d` screen px cut in two halves,
+/// `middle` px of its center column stretched between them. `at` is the left
+/// end of the fill at the pill's center line; the border is the SDF halo.
+fn push_capsule(
+    atlas: &GlyphAtlas,
+    at: [f32; 2],
+    d: f32,
+    middle: f32,
+    (fill, halo, halo_px): (Rgba, Rgba, f32),
+    out: &mut Vec<Sprite>,
+) {
+    let Some(disc) = atlas.icon(IconKind::Disc) else {
+        return;
+    };
+    let [x0, cy] = at;
+    let r = d / 2.0;
+    let f = d / ICON_CONTENT_PX;
+    // Each half holds the center column (both halves of an odd width).
+    let half = disc.w - disc.w / 2;
+    let piece = |uv: Rect, center_x: f32, width: f32| Sprite {
+        uv,
+        center: [center_x, cy],
+        size: [width, f32::from(disc.h) * f],
+        rotation_rad: 0.0,
+        fill,
+        halo,
+        halo_px,
+        opacity: 1.0,
+    };
+    let wh = f32::from(half) * f;
+    let (lc, rc) = (x0 + r, x0 + r + middle);
+    out.push(piece(Rect { w: half, ..disc }, lc - wh / 2.0, wh));
+    let column = Rect {
+        x: disc.x + disc.w / 2,
+        w: 1.min(disc.w),
+        ..disc
+    };
+    if middle > 0.0 {
+        out.push(piece(column, (lc + rc) / 2.0, middle));
+    }
+    out.push(piece(
+        Rect {
+            x: disc.x + disc.w / 2,
+            w: half,
+            ..disc
+        },
+        rc + wh / 2.0,
+        wh,
+    ));
+}
+
+/// Lays out a tag centered on `center` (screen px) and returns its outer box
+/// `[x0, y0, x1, y1]`: the price pill's construction filled with `fill`,
+/// without a border, then `text` in `ink`. `paint` gives the text's size and
+/// weight; its colors are not used.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_tag(
+    atlas: &GlyphAtlas,
+    paint: &TextPaint,
+    text: &str,
+    center: [f32; 2],
+    scale: f32,
+    fill: Rgba,
+    ink: Rgba,
+    out: &mut Vec<Sprite>,
+) -> [f32; 4] {
+    let paint = TextPaint {
+        color: ink,
+        halo: fill,
+        ..*paint
+    };
+    let tw = run(atlas, &paint, text, scale, |_| {});
+    let d = TAG_HEIGHT_PX * scale;
+    let fill_len = (tw + 2.0 * TAG_PAD_PX * scale).max(d);
+    let [cx, cy] = center;
+    let x0 = cx - fill_len / 2.0;
+    push_capsule(atlas, [x0, cy], d, fill_len - d, (fill, fill, 0.0), out);
+    let cap = cap_height(atlas, &paint, scale);
+    push_text(
+        atlas,
+        &paint,
+        text,
+        scale,
+        cx - tw / 2.0,
+        cy + cap / 2.0,
+        out,
+    );
+    [x0, cy - d / 2.0, x0 + fill_len, cy + d / 2.0]
 }
 
 /// Point and tangent lookups along a polyline by distance, walking from the
@@ -1090,6 +1156,34 @@ mod tests {
         assert!(!flipped);
         go(-101.0, &mut flipped);
         assert!(flipped);
+    }
+
+    #[test]
+    fn tag_is_a_pill_around_its_text() {
+        let a = atlas("8 minH0", &[]);
+        let paint = TextPaint {
+            size_px: 15.0,
+            ..LabelPalette::day().price_text
+        };
+        let (fill, ink) = (Rgba([1, 2, 3, 255]), Rgba([4, 5, 6, 255]));
+        let center = [200.0, 100.0];
+        let mut out = Vec::new();
+        let b = layout_tag(&a, &paint, "8 min", center, 2.0, fill, ink, &mut out);
+        assert!(((b[0] + b[2]) / 2.0 - center[0]).abs() < 1e-3);
+        assert!(((b[1] + b[3]) / 2.0 - center[1]).abs() < 1e-3);
+        let tw = 50.0 * k(&paint, 2.0);
+        assert!((b[2] - b[0] - (tw + 2.0 * 7.5 * 2.0)).abs() < 1e-3);
+        assert!((b[3] - b[1] - 24.0 * 2.0).abs() < 1e-3);
+        // Three pill pieces underneath, then the five glyphs.
+        assert_eq!(out.len(), 3 + 5);
+        assert!(out[..3].iter().all(|s| s.fill == fill && s.halo_px == 0.0));
+        assert!(out[3..].iter().all(|s| s.fill == ink && s.halo == fill));
+        for s in &out[3..] {
+            assert!(b[0] <= s.center[0] - s.size[0] / 2.0);
+            assert!(b[1] <= s.center[1] - s.size[1] / 2.0);
+            assert!(b[2] >= s.center[0] + s.size[0] / 2.0);
+            assert!(b[3] >= s.center[1] + s.size[1] / 2.0);
+        }
     }
 
     #[test]

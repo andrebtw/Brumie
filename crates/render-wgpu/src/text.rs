@@ -309,31 +309,47 @@ impl TextPass {
         self.atlas.as_ref().map(|a| &a.atlas)
     }
 
-    /// Uploads the drawable ones of `layers`' sprites, in order (the first
-    /// [`MAX_PLACED_SPRITES`]), with the screen-to-clip matrix `m`; returns
-    /// the index count to draw, 0 without an atlas.
+    /// Uploads the drawable sprites of `below`'s layers, then of `above`, in
+    /// order and at most [`MAX_PLACED_SPRITES`] together (`above` keeps its
+    /// room), with the screen-to-clip matrix `m`; returns the index counts of
+    /// the two parts, 0 without an atlas.
     pub(crate) fn prepare(
         &mut self,
         queue: &wgpu::Queue,
-        layers: &[&[Sprite]],
+        below: &[&[Sprite]],
+        above: &[Sprite],
         m: [[f32; 3]; 3],
         srgb: bool,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let Some(atlas) = &self.atlas else {
-            return 0;
+            return (0, 0);
         };
         let size = atlas.atlas.size();
         self.staging.clear();
-        for s in layers
+        let room = MAX_PLACED_SPRITES
+            - above
+                .iter()
+                .filter(|s| drawable(s, size))
+                .take(MAX_PLACED_SPRITES)
+                .count();
+        for s in below
             .iter()
             .flat_map(|l| l.iter())
+            .filter(|s| drawable(s, size))
+            .take(room)
+        {
+            push_sprite(&mut self.staging, s, size);
+        }
+        let below_vertices = self.staging.len();
+        for s in above
+            .iter()
             .filter(|s| drawable(s, size))
             .take(MAX_PLACED_SPRITES)
         {
             push_sprite(&mut self.staging, s, size);
         }
         if self.staging.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let col = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
         let u = TextUniform {
@@ -343,22 +359,28 @@ impl TextPass {
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&self.staging));
-        (self.staging.len() / VERTICES_PER_SPRITE * INDICES_PER_SPRITE) as u32
+        let indices =
+            |vertices: usize| (vertices / VERTICES_PER_SPRITE * INDICES_PER_SPRITE) as u32;
+        (
+            indices(below_vertices),
+            indices(self.staging.len() - below_vertices),
+        )
     }
 
-    /// Draws what [`TextPass::prepare`] uploaded.
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, index_count: u32) {
+    /// Draws the `indices` of what [`TextPass::prepare`] uploaded, with the
+    /// text pipeline.
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, indices: std::ops::Range<u32>) {
         let Some(atlas) = &self.atlas else {
             return;
         };
-        if index_count == 0 {
+        if indices.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..index_count, 0, 0..1);
+        pass.draw_indexed(indices, 0, 0..1);
     }
 }
 
