@@ -18,7 +18,7 @@ class TurnTextTest {
         roadRef: String = "",
         toward: String = "",
         exit: Int = 0,
-    ) = TurnInfo(kind, street, roadRef, toward, exit.toUByte(), emptyList())
+    ) = TurnInfo(kind, street, roadRef, toward, exit.toUByte(), null, emptyList())
 
     private fun roundabout(exit: Int) = turnAction(turn(TurnKind.ROUNDABOUT, exit = exit))
 

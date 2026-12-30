@@ -21,6 +21,11 @@
 //!    roundabout node passed after the entry node, the car-accessible
 //!    non-roundabout outgoing edges (restrictions ignored: these are the exits
 //!    a driver sees), then 1 for the exit taken at the exit node.
+//!    `roundabout_turn_deg` is where the exit road lies around the ring, seen
+//!    from its center, with the road arriving at the bottom. Each road counts
+//!    where it is [`ROAD_M`] metres from the ring: roads meet a ring at a
+//!    slant, which on a big one is far from where they go. A ring that is not
+//!    closed has no center: the directions of the two roads are compared.
 //! 3. A U-turn: `UTurn` (the search only makes them at dead ends).
 //! 4. From a non-link onto a link: `ExitRight` / `ExitLeft`, by the side of
 //!    the link relative to the other allowed option nearest to straight ahead
@@ -46,13 +51,25 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::search::haversine_m;
+use crate::geo::LonLat;
+
 use super::costing::{Costing, RouteOptions, RouteType, Turn, classify_turn};
-use super::search::{first_bearing, last_bearing};
+use super::search::{bearing, first_bearing, last_bearing};
 use super::source::Graph;
 use super::tile::{EdgeInfo, EdgeRec, GraphId, LaneDir, RoadClass};
 
 /// Widest angle between two options that still makes a fork.
 const KEEP_ANGLE_DEG: f32 = 30.0;
+/// How far from a roundabout its roads show where they go.
+const ROAD_M: f64 = 40.0;
+/// A sharper bend between two edges ends the road whose direction is taken,
+/// but not within [`ROAD_CURVE_M`] of the ring, where it is part of the curve
+/// onto or off it.
+const ROAD_BEND_DEG: f32 = 45.0;
+const ROAD_CURVE_M: f64 = 20.0;
+/// Most edges of a ring that are followed to find its center.
+const RING_EDGES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManeuverKind {
@@ -96,6 +113,10 @@ pub struct Maneuver {
     pub road_ref: String,
     /// `Roundabout` only: exits passed, the one taken included.
     pub roundabout_exit: u8,
+    /// `Roundabout` only: where the exit road lies, seen from the road
+    /// arriving, in degrees `-180..=180`: 0 straight on, positive to the
+    /// right. `None` when the route ends on the roundabout.
+    pub roundabout_turn_deg: Option<i16>,
     /// Lanes of the incoming road, empty when unknown or not relevant.
     pub lanes: Vec<Lane>,
     /// Index in [`super::Route::edges`] of the edge driven from this
@@ -120,6 +141,7 @@ pub(super) struct NodeStep {
     pub signals: bool,
     pub kind: Option<ManeuverKind>,
     pub roundabout_exit: u8,
+    pub roundabout_turn_deg: Option<i16>,
     /// Path edge whose name the maneuver gives: the edge after the node, or
     /// for `Roundabout` the exit road (the ring when the route ends on it).
     pub street_edge: usize,
@@ -175,6 +197,7 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
         signals,
         kind: None,
         roundabout_exit: 0,
+        roundabout_turn_deg: None,
         street_edge: i + 1,
     };
     if a.rec.roundabout {
@@ -183,6 +206,7 @@ pub(super) fn at_node(g: &mut Graph, edges: &[PathEdge], i: usize) -> Option<Nod
     if b.rec.roundabout {
         step.kind = Some(ManeuverKind::Roundabout);
         (step.roundabout_exit, step.street_edge) = roundabout_exit(g, edges, i + 1);
+        step.roundabout_turn_deg = roundabout_turn(g, edges, i, step.street_edge);
         return Some(step);
     }
     if turn == Turn::UTurn {
@@ -301,6 +325,104 @@ fn roundabout_exit(g: &mut Graph, edges: &[PathEdge], first: usize) -> (u8, usiz
         }
     }
     (count, street)
+}
+
+/// Where the exit road of path edge `exit` lies around the roundabout entered
+/// from path edge `arriving` (see the module docs).
+fn roundabout_turn(g: &mut Graph, edges: &[PathEdge], arriving: usize, exit: usize) -> Option<i16> {
+    let (entry, before) = road(edges, arriving, true)?;
+    let (leaving, after) = road(edges, exit, false)?;
+    let turn = match ring_center(g, edges.get(arriving + 1)?, entry) {
+        Some(c) => delta(bearing(before, c), bearing(c, after)),
+        None => delta(bearing(before, entry), bearing(leaving, after)),
+    };
+    Some(libm::roundf(turn) as i16)
+}
+
+/// The center of the ring that starts with edge `first` at `entry`: the middle
+/// of its line. `None` when the ring does not come back to `entry` within
+/// [`RING_EDGES`] edges.
+fn ring_center(g: &mut Graph, first: &PathEdge, entry: LonLat) -> Option<LonLat> {
+    let mut id = first.id;
+    // Sums over the segments, each middle weighted by its length.
+    let (mut lon, mut lat, mut length) = (0.0, 0.0, 0.0);
+    for _ in 0..RING_EDGES {
+        let mut last: Option<LonLat> = None;
+        for p in g.edge_info(id)?.shape() {
+            if let Some(a) = last {
+                let d = haversine_m(a, p);
+                // From the entry, so that the sums stay small and exact.
+                lon += ((a.lon + p.lon) / 2.0 - entry.lon) * d;
+                lat += ((a.lat + p.lat) / 2.0 - entry.lat) * d;
+                length += d;
+            }
+            last = Some(p);
+        }
+        if haversine_m(last?, entry) < 0.5 {
+            return (length > 0.0).then(|| LonLat {
+                lon: entry.lon + lon / length,
+                lat: entry.lat + lat / length,
+            });
+        }
+        let end = g.edge(id)?.end;
+        id = g
+            .outgoing(end)
+            .into_iter()
+            .find(|&o| g.edge(o).is_some_and(|r| r.roundabout))?;
+    }
+    None
+}
+
+/// The road from path edge `from` on, away from a roundabout (`back`: against
+/// the path): its point at the roundabout and the one up to [`ROAD_M`]
+/// further, before the next roundabout or sharp bend past the ring's curve. `None` when `from` is
+/// itself on a roundabout, or has no length.
+fn road(edges: &[PathEdge], from: usize, back: bool) -> Option<(LonLat, LonLat)> {
+    let mut left = ROAD_M;
+    let mut ends: Option<(LonLat, LonLat)> = None;
+    let mut j = from;
+    while let Some(e) = edges.get(j).filter(|e| !e.rec.roundabout) {
+        if j != from {
+            let (first, second) = if back { (j, j + 1) } else { (j - 1, j) };
+            let bend = delta(
+                last_bearing(&edges[first].info)?,
+                first_bearing(&edges[second].info)?,
+            );
+            if bend.abs() > ROAD_BEND_DEG && ROAD_M - left > ROAD_CURVE_M {
+                break;
+            }
+        }
+        let mut points: Vec<LonLat> = e.info.shape().collect();
+        if back {
+            points.reverse();
+        }
+        for p in points {
+            let Some((start, at)) = ends else {
+                ends = Some((p, p));
+                continue;
+            };
+            let d = haversine_m(at, p);
+            if d >= left && d > 0.0 {
+                let t = left / d;
+                let end = LonLat {
+                    lon: at.lon + (p.lon - at.lon) * t,
+                    lat: at.lat + (p.lat - at.lat) * t,
+                };
+                return Some((start, end));
+            }
+            left -= d;
+            ends = Some((start, p));
+        }
+        let Some(next) = (if back {
+            j.checked_sub(1)
+        } else {
+            j.checked_add(1)
+        }) else {
+            break;
+        };
+        j = next;
+    }
+    ends.filter(|_| left < ROAD_M)
 }
 
 /// Lane bits that serve `kind`, and wider bits to fall back on when no lane

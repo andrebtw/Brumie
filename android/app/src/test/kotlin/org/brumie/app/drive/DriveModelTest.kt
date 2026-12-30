@@ -23,7 +23,7 @@ class DriveModelTest {
         street: String = "",
         exit: Int = 0,
         lanes: List<LaneInfo> = emptyList(),
-    ) = TurnInfo(kind, street, "", "", exit.toUByte(), lanes)
+    ) = TurnInfo(kind, street, "", "", exit.toUByte(), null, lanes)
 
     private val left = turn(TurnKind.LEFT, "Rue Blatin")
     private val arrive = turn(TurnKind.ARRIVE)
@@ -166,5 +166,18 @@ class DriveModelTest {
     @Test fun thePanelsLeaveMoreThanHalfOfAWideScreen() {
         assertEquals(351f, panelColumn(780.dp).value, 0.01f)
         assertEquals(400f, panelColumn(1200.dp).value, 0.01f)
+    }
+
+    @Test fun aRoundaboutIconPointsWhereTheExitGoes() {
+        fun icon(deg: Int?) = glyph(
+            TurnInfo(TurnKind.ROUNDABOUT, "", "", "", 2u.toUByte(), deg?.toShort(), emptyList()),
+        )
+        assertEquals(TurnGlyph(TurnShape.ROUNDABOUT, exitDeg = 0), icon(0))
+        assertEquals(-90, icon(-90).exitDeg)
+        assertEquals(60, icon(60).exitDeg)
+        // Back where the car came from: beside its own road, on the same side.
+        assertEquals(-145, icon(-178).exitDeg)
+        assertEquals(145, icon(170).exitDeg)
+        assertEquals(null, icon(null).exitDeg)
     }
 }

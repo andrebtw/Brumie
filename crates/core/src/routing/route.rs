@@ -284,6 +284,7 @@ fn assemble(g: &mut Graph, path: &Path, t: RouteType) -> Result<Route, RouteErro
                 let node_index = index(r.shape.len().saturating_sub(1));
                 let mut m = maneuver(kind, node_index, &out.info, step.roundabout_exit);
                 m.edge_index = index(k + 1);
+                m.roundabout_turn_deg = step.roundabout_turn_deg;
                 m.lanes = lanes_for(&e.info, kind, step.turn);
                 r.maneuvers.push(m);
                 at_m.push(r.length_m);
@@ -354,6 +355,7 @@ fn maneuver(kind: ManeuverKind, shape_index: u32, info: &EdgeInfo, exit: u8) -> 
         street: String::from(info.name),
         road_ref: String::from(info.road_ref),
         roundabout_exit: exit,
+        roundabout_turn_deg: None,
         lanes: Vec::new(),
         edge_index: 0,
         toward: String::new(),
@@ -742,9 +744,102 @@ mod tests {
             ]
         );
         assert_eq!(r.maneuvers[1].roundabout_exit, 3);
+        assert_eq!(r.maneuvers[1].roundabout_turn_deg, Some(-90));
+        assert_eq!(r.maneuvers[0].roundabout_turn_deg, None);
         assert_eq!(r.maneuvers[1].street, "Ouest");
         let sum: f64 = r.maneuvers.iter().map(|m| m.distance_to_next_m).sum();
         assert!((sum - r.length_m).abs() < 1.0);
+    }
+
+    /// The exit's direction is the road's, not that of the short curve
+    /// leaving the ring, and its number says nothing about it: here the first
+    /// exit goes straight on.
+    #[test]
+    fn roundabout_turn_is_the_direction_of_the_roads() {
+        let mut t = TestGraph::new();
+        // Entered beside the south, left beside the north, as real roads do.
+        let ring = [
+            t.node_at(at(-5.0, -29.0)),
+            t.node_at(at(12.0, 27.0)),
+            t.node_at(at(-30.0, 0.0)),
+        ];
+        for i in 0..3 {
+            let e = t.way(ring[i], ring[(i + 1) % 3]);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).roundabout = true;
+        }
+        let south = t.node_at(at(0.0, -300.0));
+        let near_south = t.node_at(at(0.0, -37.0));
+        t.way(south, near_south);
+        t.way(near_south, ring[0]);
+        // Leaves toward the north-east, then the road turns out to go north,
+        // and further on east: too sharp a bend to count.
+        let bend = t.node_at(at(18.0, 34.0));
+        let north = t.node_at(at(10.0, 60.0));
+        let east = t.node_at(at(400.0, 60.0));
+        t.way(ring[1], bend);
+        t.way(bend, north);
+        t.way(north, east);
+        let west = t.node_at(at(-300.0, 0.0));
+        t.way(ring[2], west);
+        let bytes = t.build();
+        let r = run(&bytes, at(2.0, -200.0), at(300.0, 62.0));
+        let m = roundabout_maneuver(&r);
+        assert_eq!(m.roundabout_exit, 1);
+        let turn = m.roundabout_turn_deg.expect("a direction");
+        assert!(turn.abs() <= 25, "{turn}: straight on");
+        let r = run(&bytes, at(2.0, -200.0), at(-200.0, 2.0));
+        let m = roundabout_maneuver(&r);
+        assert_eq!(m.roundabout_exit, 2);
+        let turn = m.roundabout_turn_deg.expect("a direction");
+        assert!((-105..=-75).contains(&turn), "{turn}: left");
+    }
+
+    /// On a big ring the exit road leaves at a slant: it counts where it goes,
+    /// not how it leaves.
+    #[test]
+    fn roundabout_turn_on_a_big_ring() {
+        let mut t = TestGraph::new();
+        // 60 m around, a node every 20 degrees, anticlockwise from the south.
+        let on = |deg: f64, m: f64| {
+            let a = deg.to_radians();
+            at(m * a.sin(), -m * a.cos())
+        };
+        let ring: Vec<_> = (0..18)
+            .map(|i| t.node_at(on(f64::from(i) * 20.0, 60.0)))
+            .collect();
+        for i in 0..18 {
+            let e = t.way(ring[i], ring[(i + 1) % 18]);
+            t.edge_mut(e).oneway = Oneway::Forward;
+            t.edge_mut(e).roundabout = true;
+        }
+        let south = t.node_at(on(0.0, 300.0));
+        t.way(south, ring[0]);
+        // Straight on, but it leaves the ring 40 degrees earlier.
+        let near = t.node_at(on(178.0, 102.0));
+        let north = t.node_at(on(180.0, 400.0));
+        t.way(ring[7], near);
+        t.way(near, north);
+        let r = run(&t.build(), on(1.0, 200.0), on(179.0, 300.0));
+        let turn = roundabout_maneuver(&r).roundabout_turn_deg.unwrap();
+        assert!(turn.abs() <= 15, "{turn}: straight on");
+    }
+
+    /// Part of a ring has no center: the roads' directions are compared.
+    #[test]
+    fn roundabout_turn_without_a_closed_ring() {
+        let mut t = TestGraph::new();
+        let a = t.node_at(at(0.0, -30.0));
+        let b = t.node_at(at(30.0, 0.0));
+        let e = t.way(a, b);
+        t.edge_mut(e).oneway = Oneway::Forward;
+        t.edge_mut(e).roundabout = true;
+        let south = t.node_at(at(0.0, -300.0));
+        let east = t.node_at(at(300.0, 0.0));
+        t.way(south, a);
+        t.way(b, east);
+        let r = run(&t.build(), at(2.0, -200.0), at(200.0, 2.0));
+        assert_eq!(roundabout_maneuver(&r).roundabout_turn_deg, Some(90));
     }
 
     #[test]

@@ -379,6 +379,7 @@ mod tests {
             street: street.to_string(),
             road_ref: road_ref.to_string(),
             roundabout_exit: 0,
+            roundabout_turn_deg: None,
             lanes: Vec::new(),
             edge_index: 0,
             toward: toward.to_string(),

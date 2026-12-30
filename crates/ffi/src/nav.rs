@@ -187,6 +187,10 @@ pub struct TurnInfo {
     pub toward: String,
     /// `Roundabout` only: exits passed, the one taken included.
     pub roundabout_exit: u8,
+    /// `Roundabout` only: where the exit road lies, seen from the road
+    /// arriving, in degrees -180 to 180: 0 straight on, positive to the
+    /// right. `None` when the route ends on the roundabout.
+    pub roundabout_turn_deg: Option<i16>,
     pub lanes: Vec<LaneInfo>,
 }
 
@@ -197,6 +201,7 @@ impl fmt::Debug for TurnInfo {
             .field("kind", &self.kind)
             .field("roads", &format_args!("<hidden>"))
             .field("roundabout_exit", &self.roundabout_exit)
+            .field("roundabout_turn_deg", &self.roundabout_turn_deg)
             .field("lanes", &self.lanes)
             .finish()
     }
@@ -210,6 +215,7 @@ impl From<&Maneuver> for TurnInfo {
             road_ref: m.road_ref.clone(),
             toward: m.toward.clone(),
             roundabout_exit: m.roundabout_exit,
+            roundabout_turn_deg: m.roundabout_turn_deg,
             lanes: m.lanes.iter().map(LaneInfo::from).collect(),
         }
     }
