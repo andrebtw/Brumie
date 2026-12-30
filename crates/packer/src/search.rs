@@ -22,7 +22,7 @@ use brumie_core::search::{
 };
 
 use crate::ban::BanRow;
-use crate::osm::places::OsmSearchData;
+use crate::osm::places::{OsmPoi, OsmSearchData};
 
 /// BAN `numero` of a lieu-dit row (no house number).
 const LIEU_DIT: u32 = 99_999;
@@ -41,6 +41,13 @@ const EARTH_RADIUS_M: f64 = 6_371_008.8;
 const BAN_ROW_NEAR_M: f64 = 1_000.0;
 /// Cell size of the BAN row grid, in degrees (about 220 m by 150 m).
 const ROW_CELL_DEG: f64 = 0.002;
+/// A place with no `addr:street` takes the street of the nearest numbered BAN
+/// row within this.
+#[cfg_attr(not(test), expect(dead_code))]
+const PLACE_STREET_NEAR_M: f64 = 50.0;
+/// It takes that row's house number too within this.
+#[cfg_attr(not(test), expect(dead_code))]
+const PLACE_HOUSE_NEAR_M: f64 = 15.0;
 /// Cell size of the nearest-commune grid, in degrees.
 const GRID_DEG: f64 = 0.1;
 /// A named place within this of a kept place with the same category and
@@ -436,6 +443,9 @@ fn row_cell(p: LonLat) -> (i32, i32) {
     )
 }
 
+/// BAN row positions with their commune index and row index, by cell.
+type RowCells = HashMap<(i32, i32), Vec<(LonLat, u32, u32)>>;
+
 /// Finds the commune of an OSM object: the commune of the nearest BAN row
 /// within 1 km (BAN rows lie inside their commune, while a commune centre is
 /// one point that a neighbour's centre can beat, and a commune with a few
@@ -443,21 +453,21 @@ fn row_cell(p: LonLat) -> (i32, i32) {
 /// the nearest commune entry.
 struct Locator<'a> {
     communes: &'a Communes,
-    /// BAN row positions with their commune index, by cell.
-    rows: HashMap<(i32, i32), Vec<(LonLat, u32)>>,
+    rows: RowCells,
 }
 
 impl<'a> Locator<'a> {
     fn new(communes: &'a Communes, ban: &[BanRow], by_insee: &HashMap<&str, usize>) -> Self {
-        let mut rows: HashMap<(i32, i32), Vec<(LonLat, u32)>> = HashMap::new();
-        for r in ban {
+        let mut rows: RowCells = HashMap::new();
+        for (i, r) in ban.iter().enumerate() {
             let ci = by_insee[r.code_insee.as_str()];
             let ci = u32::try_from(ci).expect("too many communes");
+            let i = u32::try_from(i).expect("too many BAN rows");
             let p = LonLat {
                 lon: r.lon,
                 lat: r.lat,
             };
-            rows.entry(row_cell(p)).or_default().push((p, ci));
+            rows.entry(row_cell(p)).or_default().push((p, ci, i));
         }
         Locator { communes, rows }
     }
@@ -469,9 +479,22 @@ impl<'a> Locator<'a> {
     }
 
     /// The commune of the BAN row nearest `p` within `max_m` (ties: the
-    /// lowest commune index). Scans rings of cells outward and stops once
-    /// no farther ring can hold a nearer row.
+    /// lowest commune index).
     fn nearest_row(&self, p: LonLat, max_m: f64) -> Option<usize> {
+        self.nearest_by(p, max_m, |ci, _| Some(ci))
+            .map(|(_, ci)| ci as usize)
+    }
+
+    /// The nearest BAN row to `p` within `max_m` among those `key` accepts
+    /// (given a row's commune index and row index): its distance and key
+    /// (ties: the lowest key). Scans rings of cells outward and stops once no
+    /// farther ring can hold a nearer row.
+    fn nearest_by(
+        &self,
+        p: LonLat,
+        max_m: f64,
+        key: impl Fn(u32, u32) -> Option<u32>,
+    ) -> Option<(f64, u32)> {
         let (kx, ky) = cell_reach(p, max_m, ROW_CELL_DEG);
         let max_ring = kx.max(ky);
         // A row in ring r + 1 is at least r whole cells away along one axis;
@@ -490,16 +513,60 @@ impl<'a> Locator<'a> {
                         continue;
                     }
                     let cell = (cx + dx, cy + dy);
-                    for &(q, ci) in self.rows.get(&cell).into_iter().flatten() {
+                    for &(q, ci, row) in self.rows.get(&cell).into_iter().flatten() {
                         let d = distance_m(p, q);
-                        if d <= max_m && best.is_none_or(|b| (d, ci) < b) {
-                            best = Some((d, ci));
+                        if d > max_m {
+                            continue;
+                        }
+                        if let Some(k) = key(ci, row)
+                            && best.is_none_or(|b| (d, k) < b)
+                        {
+                            best = Some((d, k));
                         }
                     }
                 }
             }
         }
-        best.map(|(_, ci)| ci as usize)
+        best
+    }
+}
+
+/// Street and number of a place.
+#[cfg_attr(not(test), expect(dead_code))]
+struct PlaceAddress {
+    /// Empty when unknown.
+    street: String,
+    house: Option<(u16, u8)>,
+}
+
+/// The place's own `addr:street` (with its `addr:housenumber` when it is a
+/// single number), else the street of the nearest numbered BAN row within
+/// 50 m, and that row's number within 15 m. `rows` indexes `ban`.
+#[cfg_attr(not(test), expect(dead_code))]
+fn place_address(poi: &OsmPoi, rows: &Locator, ban: &[BanRow]) -> PlaceAddress {
+    if let Some(street) = &poi.street {
+        return PlaceAddress {
+            street: street.clone(),
+            house: poi.housenumber.as_deref().and_then(parse_house),
+        };
+    }
+    let numbered = |_, row: u32| {
+        let r = &ban[row as usize];
+        (r.numero != LIEU_DIT && !r.nom_voie.trim().is_empty()).then_some(row)
+    };
+    let Some((d, row)) = rows.nearest_by(poi.pos, PLACE_STREET_NEAR_M, numbered) else {
+        return PlaceAddress {
+            street: String::new(),
+            house: None,
+        };
+    };
+    let r = &ban[row as usize];
+    let number = u16::try_from(r.numero)
+        .ok()
+        .filter(|_| d <= PLACE_HOUSE_NEAR_M);
+    PlaceAddress {
+        street: capitalize_first(&r.nom_voie),
+        house: number.map(|n| (n, parse_suffix(r.rep.trim()).unwrap_or(0))),
     }
 }
 
@@ -1061,5 +1128,106 @@ mod tests {
         };
         let text = s.to_string();
         assert!(text.contains("communes 2") && text.contains("places 7"));
+    }
+
+    /// `p` moved `m` metres north.
+    fn north(p: LonLat, m: f64) -> LonLat {
+        ll(p.lon, p.lat + (m / EARTH_RADIUS_M).to_degrees())
+    }
+
+    const HERE: LonLat = LonLat {
+        lon: 3.083,
+        lat: 45.7772,
+    };
+
+    fn ban_row(numero: u32, rep: &str, voie: &str, at: LonLat) -> BanRow {
+        BanRow {
+            numero,
+            rep: rep.into(),
+            nom_voie: voie.into(),
+            code_postal: "63000".into(),
+            code_insee: "63113".into(),
+            nom_commune: "Clermont-Ferrand".into(),
+            lon: at.lon,
+            lat: at.lat,
+            nom_ld: String::new(),
+        }
+    }
+
+    /// The street and number found for a place at `HERE` with these OSM tags.
+    fn found(
+        street: Option<&str>,
+        housenumber: Option<&str>,
+        ban: &[BanRow],
+    ) -> (String, Option<(u16, u8)>) {
+        let poi = OsmPoi {
+            name: None,
+            category: 0,
+            pos: HERE,
+            feature_id: None,
+            street: street.map(str::to_string),
+            housenumber: housenumber.map(str::to_string),
+        };
+        let communes = Communes::default();
+        let by_insee = HashMap::from([("63113", 0)]);
+        let rows = Locator::new(&communes, ban, &by_insee);
+        let a = place_address(&poi, &rows, ban);
+        (a.street, a.house)
+    }
+
+    #[test]
+    fn osm_address_wins_over_ban() {
+        let ban = [ban_row(3, "", "Rue Bansac", north(HERE, 5.0))];
+        assert_eq!(
+            found(Some("Rue Blatin"), Some("18"), &ban),
+            ("Rue Blatin".into(), Some((18, 0)))
+        );
+        // A street without a number takes no BAN number.
+        assert_eq!(
+            found(Some("Rue Blatin"), None, &ban),
+            ("Rue Blatin".into(), None)
+        );
+    }
+
+    #[test]
+    fn ban_street_within_50_m_without_number() {
+        let near = [ban_row(18, "", "rue Blatin", north(HERE, 30.0))];
+        assert_eq!(found(None, None, &near), ("Rue Blatin".into(), None));
+        // An `addr:housenumber` without `addr:street` does not count.
+        assert_eq!(found(None, Some("7"), &near), ("Rue Blatin".into(), None));
+        let far = [ban_row(18, "", "Rue Blatin", north(HERE, 60.0))];
+        assert_eq!(found(None, None, &far), (String::new(), None));
+    }
+
+    #[test]
+    fn ban_number_within_15_m() {
+        let ban = [
+            ban_row(20, "", "Rue Bansac", north(HERE, 40.0)),
+            ban_row(18, "bis", "Rue Blatin", north(HERE, 10.0)),
+        ];
+        assert_eq!(
+            found(None, None, &ban),
+            ("Rue Blatin".into(), Some((18, 1)))
+        );
+    }
+
+    #[test]
+    fn lieu_dit_rows_give_no_street() {
+        let lieu_dit = ban_row(LIEU_DIT, "", "Les Granges", north(HERE, 5.0));
+        assert_eq!(
+            found(None, None, std::slice::from_ref(&lieu_dit)),
+            (String::new(), None)
+        );
+        // The numbered row behind it is used.
+        let ban = [lieu_dit, ban_row(4, "", "Rue Blatin", north(HERE, 30.0))];
+        assert_eq!(found(None, None, &ban), ("Rue Blatin".into(), None));
+    }
+
+    #[test]
+    fn house_range_keeps_the_street_only() {
+        assert_eq!(
+            found(Some("Rue Blatin"), Some("10-12"), &[]),
+            ("Rue Blatin".into(), None)
+        );
     }
 }

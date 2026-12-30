@@ -11,11 +11,33 @@ use osmpbf::{Element, ElementReader};
 
 use super::{Bounds, Tags, tags};
 
+/// The OSM element types search reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsmKind {
+    Node,
+    Way,
+}
+
+/// The map tiles' id of an OSM object: `id * 10 + 1` for a node, `+ 2` for a
+/// way. None for a negative id.
+pub fn feature_id(kind: OsmKind, id: i64) -> Option<u64> {
+    let last = match kind {
+        OsmKind::Node => 1,
+        OsmKind::Way => 2,
+    };
+    u64::try_from(id).ok()?.checked_mul(10)?.checked_add(last)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OsmPoi {
     pub name: Option<String>,
     pub category: u16,
     pub pos: LonLat,
+    pub feature_id: Option<u64>,
+    /// The object's own `addr:street`.
+    pub street: Option<String>,
+    /// The object's own `addr:housenumber`, as written.
+    pub housenumber: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +45,7 @@ pub struct OsmPlace {
     pub name: String,
     pub place: String,
     pub pos: LonLat,
+    pub feature_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +152,19 @@ fn poi_of(f: &Fields) -> Option<(Option<String>, u16)> {
     Some((name.map(str::to_string), c.id))
 }
 
+/// The POI of an element, if its tags make one.
+fn new_poi(f: &Fields, pos: LonLat, feature_id: Option<u64>) -> Option<OsmPoi> {
+    let (name, category) = poi_of(f)?;
+    Some(OsmPoi {
+        name,
+        category,
+        pos,
+        feature_id,
+        street: non_empty(f.street).map(str::to_string),
+        housenumber: non_empty(f.housenumber).map(str::to_string),
+    })
+}
+
 /// Name and `place` value of a kept place node.
 fn place_of(f: &Fields) -> Option<(String, String)> {
     let p = f.place.filter(|p| PLACE_KINDS.contains(p))?;
@@ -208,7 +244,8 @@ impl<const N: usize> Samples<N> {
 /// A way waiting for its nodes. Only sampled node ids are kept, never tags.
 struct PendingArea {
     ids: Samples<AREA_SAMPLES>,
-    poi: Option<(Option<String>, u16)>,
+    /// Without a position yet.
+    poi: Option<OsmPoi>,
     addr: Option<AddrStrings>,
 }
 
@@ -236,7 +273,13 @@ struct Pass1 {
 }
 
 impl Pass1 {
-    fn node<'a>(&mut self, lon: f64, lat: f64, tags: impl Iterator<Item = (&'a str, &'a str)>) {
+    fn node<'a>(
+        &mut self,
+        id: i64,
+        lon: f64,
+        lat: f64,
+        tags: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
         let Some(b) = self.bounds else { return };
         if !b.contains(lon, lat) {
             return;
@@ -246,25 +289,33 @@ impl Pass1 {
             return;
         }
         let pos = LonLat { lon, lat };
-        if let Some((name, category)) = poi_of(&f) {
-            self.out.pois.push(OsmPoi {
-                name,
-                category,
-                pos,
-            });
+        let feature_id = feature_id(OsmKind::Node, id);
+        if let Some(poi) = new_poi(&f, pos, feature_id) {
+            self.out.pois.push(poi);
         }
         if let Some((name, place)) = place_of(&f) {
-            self.out.places.push(OsmPlace { name, place, pos });
+            self.out.places.push(OsmPlace {
+                name,
+                place,
+                pos,
+                feature_id,
+            });
         }
         if let Some(a) = address_of(&f, pos) {
             self.out.addresses.push(a);
         }
     }
 
-    fn way<'a>(&mut self, refs: Vec<i64>, tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) {
+    fn way<'a>(
+        &mut self,
+        id: i64,
+        refs: Vec<i64>,
+        tags: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) {
         let f = scan(tags.clone());
-        let poi = poi_of(&f);
-        let addr = address_of(&f, LonLat { lon: 0.0, lat: 0.0 }).map(|a| AddrStrings {
+        let unplaced = LonLat { lon: 0.0, lat: 0.0 };
+        let poi = new_poi(&f, unplaced, feature_id(OsmKind::Way, id));
+        let addr = address_of(&f, unplaced).map(|a| AddrStrings {
             housenumber: a.housenumber,
             street: a.street,
             city: a.city,
@@ -307,9 +358,9 @@ pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> 
     };
     open()?
         .for_each(|el| match el {
-            Element::Node(n) => p.node(n.lon(), n.lat(), n.tags()),
-            Element::DenseNode(n) => p.node(n.lon(), n.lat(), n.tags()),
-            Element::Way(w) => p.way(w.refs().collect(), w.tags()),
+            Element::Node(n) => p.node(n.id(), n.lon(), n.lat(), n.tags()),
+            Element::DenseNode(n) => p.node(n.id(), n.lon(), n.lat(), n.tags()),
+            Element::Way(w) => p.way(w.id(), w.refs().collect(), w.tags()),
             Element::Relation(_) => {}
         })
         .map_err(|e| format!("cannot read PBF: {e}"))?;
@@ -364,12 +415,8 @@ pub fn load_search(pbf: &Path, bounds: Bounds) -> Result<OsmSearchData, String> 
         if !bounds.contains(pos.lon, pos.lat) {
             continue;
         }
-        if let Some((name, category)) = a.poi {
-            out.pois.push(OsmPoi {
-                name,
-                category,
-                pos,
-            });
+        if let Some(poi) = a.poi {
+            out.pois.push(OsmPoi { pos, ..poi });
         }
         if let Some(x) = a.addr {
             out.addresses.push(OsmAddress {
@@ -561,6 +608,7 @@ mod tests {
         assert_eq!(refs[refs.len() / 2], 200);
         let mut p = Pass1::default();
         p.way(
+            1,
             refs.clone(),
             [("highway", "residential"), ("name", "Rue A")].into_iter(),
         );
@@ -573,5 +621,50 @@ mod tests {
         let (pos, len) = road_summary(&pts);
         assert_eq!(pos.lon, 0.001);
         assert!((len - 157.5).abs() < 1.0, "{len}");
+    }
+
+    #[test]
+    fn feature_ids_follow_the_tiles() {
+        assert_eq!(feature_id(OsmKind::Node, 12), Some(121));
+        assert_eq!(feature_id(OsmKind::Way, 12), Some(122));
+        assert_eq!(feature_id(OsmKind::Node, -1), None);
+    }
+
+    #[test]
+    fn poi_keeps_its_own_address() {
+        let tags = [
+            ("amenity", "pharmacy"),
+            ("name", "Pharmacie"),
+            ("addr:street", "Rue Blatin"),
+            ("addr:housenumber", "18 bis"),
+        ];
+        let mut p = Pass1 {
+            bounds: Bounds::parse("2,44,4,46").ok(),
+            ..Pass1::default()
+        };
+        p.node(12, 3.0, 45.0, tags.into_iter());
+        p.way(12, vec![1, 2, 3], tags.into_iter());
+        let node = &p.out.pois[0];
+        let way = p.areas[0].poi.as_ref().unwrap();
+        for (poi, id) in [(node, 121), (way, 122)] {
+            assert_eq!(poi.street.as_deref(), Some("Rue Blatin"));
+            assert_eq!(poi.housenumber.as_deref(), Some("18 bis"));
+            assert_eq!(poi.feature_id, Some(id));
+        }
+    }
+
+    #[test]
+    fn place_nodes_keep_their_feature_id() {
+        let mut p = Pass1 {
+            bounds: Bounds::parse("2,44,4,46").ok(),
+            ..Pass1::default()
+        };
+        p.node(
+            7,
+            3.0,
+            45.0,
+            [("place", "hamlet"), ("name", "Lieu")].into_iter(),
+        );
+        assert_eq!(p.out.places[0].feature_id, Some(71));
     }
 }

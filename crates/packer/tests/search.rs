@@ -85,6 +85,7 @@ fn place(name: &str, kind: &str, at: LonLat) -> OsmPlace {
         name: name.into(),
         place: kind.into(),
         pos: at,
+        feature_id: None,
     }
 }
 
@@ -347,11 +348,17 @@ fn places_get_nearest_commune() {
                 name: Some("Pharmacie du Centre".into()),
                 category: pharmacy,
                 pos: north(P, 2600.0),
+                feature_id: None,
+                street: None,
+                housenumber: None,
             },
             OsmPoi {
                 name: None,
                 category: fuel,
                 pos: north(P, 400.0),
+                feature_id: None,
+                street: None,
+                housenumber: None,
             },
         ],
         ..OsmSearchData::default()
@@ -412,6 +419,9 @@ fn no_commune_at_all() {
             name: Some("Pharmacie du Centre".into()),
             category: pharmacy,
             pos: P,
+            feature_id: None,
+            street: None,
+            housenumber: None,
         }],
         places: vec![place("Montferrand", "suburb", P)],
         roads: vec![OsmRoad {
@@ -549,6 +559,9 @@ fn objects_take_commune_of_nearest_ban_address() {
         name: Some(name.into()),
         category: pharmacy,
         pos,
+        feature_id: None,
+        street: None,
+        housenumber: None,
     };
     let osm = OsmSearchData {
         pois: vec![
@@ -618,6 +631,9 @@ fn same_named_places_within_300m_merge() {
         name: name.map(Into::into),
         category,
         pos,
+        feature_id: None,
+        street: None,
+        housenumber: None,
     };
     let osm = OsmSearchData {
         pois: vec![
