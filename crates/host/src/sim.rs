@@ -6,7 +6,7 @@
 //! prints.
 
 use brumie_core::geo::LonLat;
-use brumie_core::nav::{Fix, NavState, exits_after, is_decision, wrong_exits};
+use brumie_core::nav::{Fix, NavState, NavStatus, exits_after, is_decision, wrong_exits};
 use brumie_core::routing::{Costing, Graph, GraphId, Route, RouteOptions, RouteType};
 
 /// The time-speed choices of the simulator.
@@ -592,6 +592,12 @@ impl SimCar {
     /// True when the route changed and the car still drives the old one.
     pub fn needs_follow(&self, state: &NavState) -> bool {
         state.generation != self.driven_generation
+    }
+
+    /// True when a wrong road ended with the car still matched to its route:
+    /// no new route comes then, so only [`Self::follow`] moves the car on.
+    pub fn ended_on_route(&self, state: &NavState) -> bool {
+        !self.on_route_path && self.sim.finished() && state.status == NavStatus::OnRoute
     }
 
     /// After a route switch: the car continues on `route` from where it is,

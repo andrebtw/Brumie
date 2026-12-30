@@ -219,7 +219,7 @@ impl Drive {
             // Stopped: only the clock runs, until the puck has settled.
             self.car.sim().idle(dt);
             self.settle_left_s = (self.settle_left_s - dt).max(0.0);
-            return false;
+            return self.needs_follow();
         }
         self.settle_left_s = SETTLE_S;
         let speed = f64::from(TIME_SPEEDS[self.speed]);
@@ -254,9 +254,11 @@ impl Drive {
     }
 
     /// True when the route changed and the simulator still drives the
-    /// old one: call [`Self::follow`].
+    /// old one, or when the car stopped at the end of a wrong road that came
+    /// back onto the route: call [`Self::follow`].
     pub fn needs_follow(&self) -> bool {
-        self.car.needs_follow(&self.view.state())
+        let state = self.view.state();
+        self.car.needs_follow(&state) || (!self.moving() && self.car.ended_on_route(&state))
     }
 
     /// The car continues on the current route from where it is: near the

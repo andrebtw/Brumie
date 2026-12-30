@@ -139,7 +139,8 @@ impl SimTrip {
         }
     }
 
-    /// One tick at `wall_ms`: follows a new route, advances the car to the
+    /// One tick at `wall_ms`: follows a new route (or its own again after a
+    /// wrong road that ended on it), advances the car to the
     /// simulated clock and feeds its fix to `view`. The fix, when one came.
     pub(crate) fn tick(
         &mut self,
@@ -148,11 +149,14 @@ impl SimTrip {
         workers: &RoutingWorkers,
         wall_ms: u64,
     ) -> Option<Fix> {
-        if self.car.needs_follow(&view.state())
+        let state = view.state();
+        // Without a new route, a wrong road that came back onto the route
+        // still gets its last fixes first: a new route may follow from them.
+        let resume = !self.moving(view) && self.car.ended_on_route(&state);
+        if (self.car.needs_follow(&state) || resume)
             && let Some(src) = pack.routing()
         {
-            self.car
-                .follow(&mut Graph::new(&src), view.route(), &view.state());
+            self.car.follow(&mut Graph::new(&src), view.route(), &state);
             // A new path: the car moves again, whatever the old one's end.
             self.finished_at_ms = None;
         }
@@ -477,6 +481,52 @@ mod tests {
             assert!(t <= 600_000, "not arrived after the reroute");
         }
         n.close();
+    }
+
+    /// A wrong road that ends back on the route gives no new route: the car
+    /// goes on along the route it still has.
+    #[test]
+    fn a_wrong_road_back_on_the_route_does_not_stop_the_car() {
+        use brumie_core::nav::Trip;
+        use brumie_core::routing::{Graph, RouteOptions, RouteType, SearchScratch, route_choices};
+        use brumie_host::sim::SimPath;
+        use brumie_host::{DriveView, RoutingWorkers, load_pack, read_public_key};
+
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let key = (0, read_public_key(&testdata.join("dev.pub")).unwrap());
+        let pack =
+            Arc::new(load_pack(&testdata.join("clermont.brumiepack"), &[key]).expect("loads"));
+        let workers = RoutingWorkers::spawn(pack.clone(), Arc::new(|| {}));
+        let src = pack.routing().expect("routing");
+        let options = RouteOptions::ALLOW_ALL;
+        let (from, destination) = (JAUDE.into(), STATION.into());
+        let cards = route_choices(&src, from, destination, options, &mut SearchScratch::new())
+            .expect("choices");
+        let route = cards[0].route.clone();
+        let trip = Trip {
+            destination,
+            route_type: RouteType::Fastest,
+            options,
+        };
+        let mut view = DriveView::start(route.clone(), trip, &workers);
+        let mut sim = super::SimTrip::start(&pack, &view, 0).expect("routing");
+        while sim.cycle_gps() != SimGps::Clean {}
+        // The "wrong road" from point 1 is a stretch of the route itself,
+        // which ends about halfway.
+        let mid = route.shape.len() / 2;
+        sim.car.turn_to(&mut Graph::new(&src), 1, route.edges[0]);
+        let road = SimPath::from_points(route.shape[1..=mid].to_vec(), vec![10.0]);
+        sim.car.sim().plan_turn(1, road);
+        assert!(!sim.car.on_route_path());
+
+        for tick in 1..=12_000_u64 {
+            sim.tick(&pack, &mut view, &workers, tick * 50);
+            if view.state().status == brumie_core::nav::NavStatus::Arrived {
+                assert_eq!(view.state().generation, 0, "no new route came");
+                return;
+            }
+        }
+        panic!("the car stopped before the destination");
     }
 
     #[test]
