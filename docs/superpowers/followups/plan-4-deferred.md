@@ -703,14 +703,13 @@ Bugs found, fixed on 2026-12-30 (branch `fix-plan-4-4a-bugs`):
   places it and turns the view a little, so the road ahead still goes straight
   up; the arrow follows. Speed, limit and attribution are at the bottom of the
   map, the badges are left out, and the road is one line when lanes show.
-  Checked on the phone by day, with and without lanes.
+  Checked on the phone by day and by night, with and without lanes.
 - Debug simulator: after a wrong turn that came back onto the route, no new
   route came and the car stopped for good. It now goes on along its route, in
-  the viewer too. Desktop test only.
+  the viewer too. Desktop test; on the phone an ordinary wrong turn gave a new
+  route (47 ms), that rare case did not come up.
 
 Still to check on the phone:
-- Landscape at night, and a wrong turn in the simulated drive after the fixes
-  above.
 - The refresh rate request while standing still with live fixes, also near a
   turn (see the carry-over on jitter): needs real GPS. And its return on a
   touch.
