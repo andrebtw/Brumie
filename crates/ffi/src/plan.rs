@@ -451,17 +451,19 @@ mod tests {
 
     #[test]
     fn plan_to_the_same_spot_arrives() {
-        let n = nav();
-        // The station: at Jaude the origin leaves the nearest road (a dead
-        // end) for one the destination does not need, a drive of 1.8 km.
-        let plan = n.plan_routes(Some(STATION), STATION).expect("a plan");
-        let seen = states(&plan).expect("routes");
-        assert!(seen.last().unwrap().cards[0].duration_s < 60.0);
-        n.start_trip(plan.route(0).expect("a route"), false)
-            .expect("starts");
-        n.on_fix(fix_at(STATION, 0.0));
-        assert_eq!(n.snapshot().expect("a trip").status, TripStatus::Arrived);
-        n.close();
+        // At Jaude the nearest road is a dead end, which other trips do not
+        // start on.
+        for spot in [STATION, JAUDE] {
+            let n = nav();
+            let plan = n.plan_routes(Some(spot), spot).expect("a plan");
+            let seen = states(&plan).expect("routes");
+            assert!(seen.last().unwrap().cards[0].duration_s < 60.0);
+            n.start_trip(plan.route(0).expect("a route"), false)
+                .expect("starts");
+            n.on_fix(fix_at(spot, 0.0));
+            assert_eq!(n.snapshot().expect("a trip").status, TripStatus::Arrived);
+            n.close();
+        }
     }
 
     #[test]

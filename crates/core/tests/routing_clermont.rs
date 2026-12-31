@@ -113,3 +113,21 @@ fn far_point_errors() {
         assert_eq!(r.err(), Some(RouteError::NoRoadNearOrigin));
     });
 }
+
+/// Fewer than 50 junctions can be reached from the road nearest to Jaude, so
+/// other trips start on another one.
+#[test]
+fn a_trip_to_the_same_spot_does_not_drive() {
+    with_section(|section| {
+        for t in RouteType::ALL {
+            let req = RouteRequest {
+                origin: JAUDE,
+                destination: JAUDE,
+                route_type: t,
+                options: RouteOptions::ALLOW_ALL,
+            };
+            let r = route(section, &req, &mut SearchScratch::new()).expect("route found");
+            assert!(r.length_m < 1.0, "{t:?}: a loop of {:.0} m", r.length_m);
+        }
+    });
+}

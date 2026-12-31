@@ -71,8 +71,8 @@ pub fn route(
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
-    let (o, d) = snap_ends(&mut g, req.origin, req.destination)?;
-    route_snapped(&mut g, &o, None, &d, req.route_type, req.options, scratch)
+    let ends = snap_ends(&mut g, req.origin, req.destination)?;
+    route_snapped(&mut g, &ends, None, req.route_type, req.options, scratch)
 }
 
 /// Like [`route`], from the car's position `from` while it drives with
@@ -90,8 +90,8 @@ pub fn reroute(
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let mut g = Graph::new(src);
-    let (o, d) = snap_ends(&mut g, from, destination)?;
-    route_snapped(&mut g, &o, bearing_deg, &d, t, options, scratch)
+    let ends = snap_ends(&mut g, from, destination)?;
+    route_snapped(&mut g, &ends, bearing_deg, t, options, scratch)
 }
 
 /// A route that starts at the very start (fraction 0) of `edge`: the search
@@ -126,11 +126,19 @@ pub fn route_from_edge(
     assemble(&mut g, &path, t)
 }
 
-fn snap_ends(
-    g: &mut Graph,
-    origin: LonLat,
-    destination: LonLat,
-) -> Result<(Nearby, Nearby), RouteError> {
+/// Two ends this close (m) are the same spot: a trip between them does not
+/// drive.
+const SAME_SPOT_M: f64 = 5.0;
+
+/// The roads near both ends of a trip.
+struct Ends {
+    origin: Nearby,
+    dest: Nearby,
+    /// The ends are at most [`SAME_SPOT_M`] apart.
+    same_spot: bool,
+}
+
+fn snap_ends(g: &mut Graph, origin: LonLat, destination: LonLat) -> Result<Ends, RouteError> {
     let o = nearby(g, origin);
     if o.is_empty() {
         return Err(RouteError::NoRoadNearOrigin);
@@ -139,24 +147,32 @@ fn snap_ends(
     if d.is_empty() {
         return Err(RouteError::NoRoadNearDestination);
     }
-    Ok((o, d))
+    Ok(Ends {
+        origin: o,
+        dest: d,
+        same_spot: haversine_m(origin, destination) <= SAME_SPOT_M,
+    })
 }
 
+/// Without a heading, a trip to the same spot starts on the road it ends
+/// on. [`Nearby::origin`] may choose another one, further away: it wants a
+/// road that leads out, and the trip would drive a loop between the two.
 fn route_snapped(
     g: &mut Graph,
-    origin: &Nearby,
+    ends: &Ends,
     bearing_deg: Option<f32>,
-    dest: &Nearby,
     t: RouteType,
     options: RouteOptions,
     scratch: &mut SearchScratch,
 ) -> Result<Route, RouteError> {
     let costing = Costing::new(t, options);
+    let d = ends.dest.destination(g, &costing);
     let o = match bearing_deg.filter(|b| b.is_finite()) {
-        Some(b) => origin.origin_heading(g, &costing, b),
-        None => origin.origin(g, &costing),
+        Some(b) => ends.origin.origin_heading(g, &costing, b),
+        // The nearest road the destination takes, in both directions.
+        None if ends.same_spot => d.iter().filter(|l| l.penalty_m == 0.0).copied().collect(),
+        None => ends.origin.origin(g, &costing),
     };
-    let d = dest.destination(g, &costing);
     if o.is_empty() || d.is_empty() {
         return Err(RouteError::NoRoute);
     }
@@ -237,9 +253,9 @@ pub fn route_choices_with(
     on: &mut dyn FnMut(RouteType, Result<Route, RouteError>) -> bool,
 ) -> Result<(), RouteError> {
     let mut g = Graph::new(src);
-    let (o, d) = snap_ends(&mut g, origin, destination)?;
+    let ends = snap_ends(&mut g, origin, destination)?;
     for t in RouteType::ALL {
-        let found = route_snapped(&mut g, &o, None, &d, t, options, scratch);
+        let found = route_snapped(&mut g, &ends, None, t, options, scratch);
         if !on(t, found) {
             break;
         }
@@ -546,6 +562,63 @@ mod tests {
 
     fn named(t: &mut TestGraph, e: usize, name: &str) {
         t.edge_mut(e).name = String::from(name);
+    }
+
+    /// A street of 60 edges 60 m south of [`at`]`(0, 0)`, with a one-way lane
+    /// from its west end that passes 5 m north of it and ends there: a trap
+    /// for a route's origin.
+    fn street_and_lane() -> Vec<u8> {
+        let mut t = TestGraph::new();
+        let west = t.node_at(at(-300.0, -60.0));
+        let mut last = west;
+        for i in 1..=60 {
+            let n = t.node_at(at(-300.0 + 10.0 * f64::from(i), -60.0));
+            t.way(last, n);
+            last = n;
+        }
+        let end = t.node_at(at(20.0, 5.0));
+        let lane = t.way(west, end);
+        t.edge_mut(lane).shape = vec![at(-300.0, 5.0)];
+        t.edge_mut(lane).oneway = Oneway::Forward;
+        t.build()
+    }
+
+    #[test]
+    fn a_trip_to_the_same_spot_does_not_drive() {
+        let bytes = street_and_lane();
+        let r = run(&bytes, at(0.0, 0.0), at(0.0, 0.0));
+        assert!(r.length_m < 1.0, "a loop of {:.0} m", r.length_m);
+        assert_eq!(kinds(&r), [ManeuverKind::Depart, ManeuverKind::Arrive]);
+        // 3 m away is still the same spot.
+        let r = run(&bytes, at(0.0, 0.0), at(-3.0, 1.0));
+        assert!(r.length_m < 1.0, "a loop of {:.0} m", r.length_m);
+
+        // Beside a motorway with a street near: a destination is reached by
+        // the street, which the motorway does not lead to.
+        let mut t = TestGraph::new();
+        let nodes: Vec<usize> = (0..60)
+            .map(|i| t.node_at(at(100.0 * f64::from(i) - 500.0, 5.0)))
+            .collect();
+        for w in nodes.windows(2) {
+            let e = t.way_class(w[0], w[1], RoadClass::Motorway);
+            t.edge_mut(e).oneway = Oneway::Forward;
+        }
+        let (a, b) = (t.node_at(at(-50.0, -20.0)), t.node_at(at(50.0, -20.0)));
+        t.way(a, b);
+        t.way(nodes[59], a);
+        let r = run(&t.build(), at(0.0, 0.0), at(0.0, 0.0));
+        assert!(r.length_m < 1.0, "a loop of {:.0} m", r.length_m);
+    }
+
+    /// Any other trip still starts on a road that leads out, the lane's end
+    /// 15 m away included.
+    #[test]
+    fn a_real_trip_still_starts_outside_the_trap() {
+        let bytes = street_and_lane();
+        let r = run(&bytes, at(0.0, 0.0), at(200.0, -65.0));
+        assert!((r.length_m - 200.0).abs() < 1.0, "{:.0} m", r.length_m);
+        let r = run(&bytes, at(0.0, 0.0), at(15.0, 0.0));
+        assert!((r.length_m - 680.0).abs() < 1.0, "{:.0} m", r.length_m);
     }
 
     #[test]
