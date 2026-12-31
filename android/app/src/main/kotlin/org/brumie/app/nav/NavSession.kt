@@ -53,7 +53,7 @@ class NavSession(
     /** Where a thread may sit blocked for as long as a route search takes. */
     private val waiting: CoroutineDispatcher = Dispatchers.IO,
     private val free: () -> Unit,
-) {
+) : RouteSource {
     @Volatile
     private var closed = false
 
@@ -108,10 +108,11 @@ class NavSession(
         near(center, null) { navigator.point(at, it) }
 
     /** Where distances are measured from: the position if there is one, else [center]. */
-    fun reference(center: GeoPoint): GeoPoint {
-        val fix = lastFix?.fix?.takeIf { hasPosition() }
-        return if (fix != null) GeoPoint(fix.lon, fix.lat) else center
-    }
+    fun reference(center: GeoPoint): GeoPoint = position() ?: center
+
+    /** Where the phone is; null without a recent fix. */
+    fun position(): GeoPoint? =
+        lastFix?.fix?.takeIf { hasPosition() }?.let { GeoPoint(it.lon, it.lat) }
 
     /** [block] on [background], with the [reference]. */
     private suspend fun <T> near(center: GeoPoint, otherwise: T, block: (GeoPoint) -> T): T =
@@ -121,10 +122,10 @@ class NavSession(
         }
 
     /** What the next routes may use. */
-    fun options(): TripOptions =
+    override fun options(): TripOptions =
         call(TripOptions(tollsAllowed = true, highwaysAllowed = true)) { navigator.options() }
 
-    fun setOptions(o: TripOptions) = call(Unit) { navigator.setOptions(o) }
+    override fun setOptions(o: TripOptions) = call(Unit) { navigator.setOptions(o) }
 
     /**
      * Plans the routes from [from] (null: the position) to [to] and hands every state of the
@@ -137,7 +138,7 @@ class NavSession(
      * Once a newer [plan] was asked for or the session closed, [onState] is not called again:
      * a state may arrive late, its plan already freed.
      */
-    suspend fun plan(from: GeoPoint?, to: GeoPoint, onState: (PlanState, RoutePlan) -> Unit): Int? {
+    override suspend fun plan(from: GeoPoint?, to: GeoPoint, onState: (PlanState, RoutePlan) -> Unit): Int? {
         if (closed) return R.string.nav_err_closed
         if (from == null && fixIsOld()) return R.string.drive_waiting
         // [made] until the session owns it, as [mine].

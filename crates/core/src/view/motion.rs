@@ -62,6 +62,11 @@ impl Motion {
         self.state != State::None
     }
 
+    /// A fling runs: neither a zoom nor an eased move.
+    pub fn is_fling(&self) -> bool {
+        matches!(self.state, State::Fling { .. })
+    }
+
     /// Starts a fling, replacing any running motion. `velocity_px_s` is the
     /// finger velocity in screen px/s at release; the map content keeps moving
     /// with it, so each step calls `Camera::pan_pixels(+dx, +dy)`, the same

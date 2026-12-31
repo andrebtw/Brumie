@@ -69,7 +69,6 @@
     <string name="drive_not_recorded">Trip not recorded</string>
     <string name="toll_allowed">Tolls allowed</string>
     <string name="toll_avoided">Avoiding tolls</string>
-    <string name="toll_glyph" translatable="false">€</string>
     <string name="speed_unit" translatable="false">km/h</string>
     <string name="speed_limit">Speed limit %1$d km/h</string>
     <string name="sim_switch">Simulated drive</string>
@@ -103,6 +102,27 @@
     <string name="route_simplest">Simplest</string>
     <string name="route_tolls">tolls</string>
     <string name="route_fuel_saved">%1$.1f L saved</string>
+    <string name="search_nothing">Nothing found</string>
+    <string name="route_plan">Plan a route</string>
+    <string name="route_from">From</string>
+    <string name="route_to">To</string>
+    <string name="route_my_location">My location</string>
+    <string name="route_choose_from">Choose a start</string>
+    <string name="route_choose_to">Choose a destination</string>
+    <string name="route_on_map">Choose on the map</string>
+    <string name="route_long_press">Long-press the map to choose the point</string>
+    <string name="route_swap">Swap start and destination</string>
+    <string name="route_options">Route options</string>
+    <string name="route_avoid_highways">Avoid highways</string>
+    <string name="route_avoid_dirt">Avoid dirt roads</string>
+    <string name="route_top_speed">Top speed</string>
+    <string name="route_later">Coming later</string>
+    <string name="route_options_note">Tolls stay on the main switch. Options apply to every route.</string>
+    <string name="route_car">Car</string>
+    <string name="route_arrive">arrive %1$s</string>
+    <string name="route_none_with_options">No route with these options.</string>
+    <string name="route_start">Start</string>
+    <string name="route_start_needs_location">Start needs your location as the departure.</string>
     <string name="category_1">Bakery</string>
     <string name="category_2">Restaurant</string>
     <string name="category_3">Fast food</string>

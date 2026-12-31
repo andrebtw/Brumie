@@ -23,9 +23,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.semantics
@@ -49,11 +51,18 @@ import org.brumie.app.map.MapTap
 import org.brumie.app.map.coversMap
 import org.brumie.app.nav.GpsSource
 import org.brumie.app.nav.NavSession
+import org.brumie.app.nav.formatDuration
 import org.brumie.app.nav.rememberGoAction
 import org.brumie.app.pack.PackStore
 import org.brumie.app.pack.messageRes
 import org.brumie.app.place.CategoryBar
 import org.brumie.app.place.PlaceSheet
+import org.brumie.app.route.Field
+import org.brumie.app.route.PickPointScreen
+import org.brumie.app.route.RouteEnd
+import org.brumie.app.route.RoutePlanner
+import org.brumie.app.route.RouteScreen
+import org.brumie.app.search.FirstRow
 import org.brumie.app.search.SearchScreen
 import org.brumie.app.search.SearchState
 import org.brumie.ffi.GeoPoint
@@ -64,6 +73,7 @@ import org.brumie.ffi.MapView
 import org.brumie.ffi.Navigator
 import org.brumie.ffi.PackHandle
 import org.brumie.ffi.PackOpenException
+import org.brumie.ffi.SearchHit
 import org.brumie.ffi.openPack
 
 private sealed interface PackState {
@@ -178,11 +188,25 @@ private fun MapWithOverlays(
         // +1 when the user grants the permission: starts the GPS that could not start before.
         var grants by remember { mutableIntStateOf(0) }
 
-        /** Every change of screen: what was looked up for the one before is dropped. */
+        /** Every change of screen: what was looked up or planned for the one before is dropped. */
         fun open(next: Screen) {
             lookup?.cancel()
+            screen.routes?.planner?.let { if (it !== next.routes?.planner) it.close() }
             if (screen == Screen.Browsing) simulatedStart = map.center()
             screen = next
+        }
+
+        /** Opens the route selector, with [to] as the destination if it is known. */
+        fun openRoutes(to: SearchHit?) {
+            val from = screen
+            val start = if (from == Screen.Browsing) map.center() else simulatedStart
+            val planner = RoutePlanner(
+                session, scope, session::position,
+                simulateFrom = { if (BuildConfig.DEBUG && simulated) start else null },
+                permitted = gps.permitted,
+            )
+            if (to != null) planner.setEnd(Field.TO, RouteEnd.Picked(to))
+            open(Screen.Routes(planner, from))
         }
 
         fun lookUp(find: suspend () -> Screen?) {
@@ -190,10 +214,18 @@ private fun MapWithOverlays(
             lookup = scope.launch { find()?.let(::open) }
         }
 
+        /** The trip runs: follow the car even if the map was moved before. */
+        fun drive() {
+            map.recenter()
+            frames.requestFrame()
+            open(Screen.Driving)
+        }
+
         fun onMapTap(tap: MapTap) {
             val from = screen
+            val routes = from.routes
             when (tap) {
-                is MapTap.Tap -> lookUp {
+                is MapTap.Tap -> if (routes == null) lookUp {
                     when (val hit = map.hitAt(tap.at)) {
                         is MapHit.Pin -> from.pinned?.hits?.getOrNull(hit.index.toInt())?.let(from::place)
                         is MapHit.Label -> session.describe(hit.label, map.center())?.let(from::place)
@@ -203,7 +235,14 @@ private fun MapWithOverlays(
                 }
                 is MapTap.LongPress -> map.pointAt(tap.at.x, tap.at.y)?.let { at ->
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    lookUp { session.point(at, map.center())?.let(from::place) }
+                    lookUp {
+                        val point = session.point(at, map.center())
+                        if (point != null && routes != null) {
+                            val field = (from as? Screen.PickPoint)?.field ?: routes.planner.freeField
+                            routes.planner.setEnd(field, RouteEnd.Picked(point))
+                        }
+                        if (point != null) routes ?: from.place(point) else null
+                    }
                 }
                 is MapTap.DoubleTap -> Unit
             }
@@ -238,7 +277,18 @@ private fun MapWithOverlays(
             map.showPins(pinned?.hits.orEmpty().map { MapPin(it.place, it.icon) })
             frames.requestFrame()
         }
-        val place = (screen as? Screen.Place)?.hit?.place
+        val planner = screen.routes?.planner
+        val locale = LocalConfiguration.current.locales[0]
+        LaunchedEffect(planner, locale) {
+            // Read here, not in the composition: a plan that was replaced meanwhile is freed.
+            snapshotFlow { Triple(planner?.plan, planner?.selected ?: 0, planner?.cards.orEmpty()) }
+                .collect { (plan, selected, cards) ->
+                    val times = cards.map { formatDuration(it.durationS, locale) }
+                    map.showPlan(plan, selected.toUInt(), times)
+                    frames.requestFrame()
+                }
+        }
+        val place = planner?.marked ?: (screen as? Screen.Place)?.hit?.place
         LaunchedEffect(place) {
             map.showPoint(place)
             frames.requestFrame()
@@ -257,20 +307,37 @@ private fun MapWithOverlays(
                     onSearch = {
                         if (screen == s) open(Screen.Searching(SearchState(map.center()), SearchTarget.PlaceSheet))
                     },
+                    onRoutes = { if (screen == s) openRoutes(to = null) },
                     frameStats,
                 )
-                is Screen.Searching -> SearchScreen(
-                    s.search, session,
-                    onHit = { hit ->
-                        when (s.target) {
-                            SearchTarget.PlaceSheet -> open(Screen.Place(hit, s))
+                is Screen.Searching -> when (val target = s.target) {
+                    SearchTarget.PlaceSheet -> SearchScreen(
+                        s.search, session,
+                        onHit = { hit -> open(Screen.Place(hit, s)) },
+                        // Looked up meanwhile: a place may have been picked first.
+                        onCategory = { id, hits ->
+                            if (screen == s) open(Screen.Category(id, hits, s, s.search.center))
+                        },
+                    )
+                    is SearchTarget.TripEnd -> {
+                        fun pick(end: RouteEnd) {
+                            target.routes.planner.setEnd(target.field, end)
+                            open(target.routes)
                         }
-                    },
-                    // Looked up meanwhile: a place may have been picked first.
-                    onCategory = { id, hits ->
-                        if (screen == s) open(Screen.Category(id, hits, s, s.search.center))
-                    },
-                )
+                        val myLocation = FirstRow(R.string.route_my_location, R.drawable.ic_my_location, "my_location") {
+                            pick(RouteEnd.MyLocation)
+                        }
+                        val onMap = FirstRow(R.string.route_on_map, R.drawable.ic_map_point, "choose_on_map") {
+                            open(Screen.PickPoint(target.routes, target.field))
+                        }
+                        SearchScreen(
+                            s.search, session,
+                            onHit = { hit -> pick(RouteEnd.Picked(hit)) },
+                            onCategory = null,
+                            first = if (gps.permitted || simulated) listOf(myLocation, onMap) else listOf(onMap),
+                        )
+                    }
+                }
                 is Screen.Category -> CategoryBar(
                     s, onClose = { open(Screen.Browsing) }, covered, info.attribution,
                     onFree = { free ->
@@ -287,21 +354,36 @@ private fun MapWithOverlays(
                         session, gps,
                         simulateFrom = { if (BuildConfig.DEBUG && simulated) simulatedStart else null },
                         onPermission = { grants++ },
-                        onStarted = {
-                            // Follow the car even if the map was moved before.
-                            map.recenter()
-                            frames.requestFrame()
-                            open(Screen.Driving)
-                        },
+                        onStarted = ::drive,
                     ) { from -> session.go(from, s.hit.place, simulated = from != null) },
-                    // The route selector comes with Task 11.
-                    onDirections = null,
+                    onDirections = { if (screen == s) openRoutes(s.hit) },
                     covered, info.attribution,
                     onFree = { free ->
                         map.goTo(s.hit.place, free)
                         frames.requestFrame()
                     },
                 )
+                is Screen.Routes -> RouteScreen(
+                    s.planner,
+                    rememberGoAction(
+                        session, gps,
+                        simulateFrom = s.planner.simulateFrom,
+                        onPermission = { grants++ },
+                        onStarted = ::drive,
+                    ) { from ->
+                        val plan = s.planner.plan
+                        if (plan == null) {
+                            R.string.nav_err_superseded
+                        } else {
+                            session.start(plan, s.planner.selected.toUInt(), simulated = from != null)
+                        }
+                    },
+                    map, frames, gps, covered, taps, info.attribution,
+                    onField = { field ->
+                        open(Screen.Searching(SearchState(map.center()), SearchTarget.TripEnd(s, field)))
+                    },
+                )
+                is Screen.PickPoint -> PickPointScreen(covered, info.attribution)
                 Screen.Driving -> DrivingScreen(
                     session, map, frames, covered, info.attribution,
                     onEnded = { open(Screen.Browsing) },

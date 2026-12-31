@@ -24,11 +24,11 @@
 //!
 //! The gesture methods (`pan`, `zoom_by`, `animate_zoom_by`, `fling`,
 //! `stop_motion`), the browsing methods (`recenter`, `show_*`, `go_to`,
-//! `fit*`, `center`, `point_at`), `is_following` and `frame_stats` take only
-//! `input`, `browse`, `seen` or `stats` (or an atomic), never the render
-//! lock, and none of those is ever held across a GPU call: the UI thread
-//! never waits for a frame. `hit_test` takes the render lock: call it on
-//! another thread.
+//! `fit*`, `center`, `point_at`), `is_following`, `is_flinging` and
+//! `frame_stats` take only `input`, `browse`, `seen` or `stats` (or an
+//! atomic), never the render lock, and none of those is ever held across a
+//! GPU call: the UI thread never waits for a frame. `hit_test` takes the
+//! render lock: call it on another thread.
 //!
 //! The device is created on the first attach and kept; the surface is
 //! recreated on every attach and dropped on detach, before the native window
@@ -115,6 +115,8 @@ pub struct MapView {
     /// Follow mode as of the last frame, for `is_following` (the UI thread
     /// never waits for the render lock).
     following: AtomicBool,
+    /// Whether a fling ran as of the last frame, for `is_flinging`.
+    flinging: AtomicBool,
 }
 
 /// Gestures received since the last frame, applied at the start of the next
@@ -519,6 +521,7 @@ impl MapView {
             stats: Mutex::new(FrameTimer::new()),
             navigator: Mutex::new(None),
             following: AtomicBool::new(false),
+            flinging: AtomicBool::new(false),
         })
     }
 
@@ -652,6 +655,8 @@ impl MapView {
             inner.previous_frame_nanos = more.then_some(frame_time_nanos);
             self.following
                 .store(inner.drive.following, Ordering::Relaxed);
+            self.flinging
+                .store(inner.motion.is_fling(), Ordering::Relaxed);
             (drawn, more, inner.camera, old_plan)
         };
         *self.seen() = camera;
@@ -820,6 +825,12 @@ impl MapView {
     /// false. Never waits for the render thread.
     pub fn is_following(&self) -> bool {
         self.following.load(Ordering::Relaxed)
+    }
+
+    /// Whether the map still moves from a fling (as of the last frame): a
+    /// finger put down then only stops it. Never waits for the render thread.
+    pub fn is_flinging(&self) -> bool {
+        self.flinging.load(Ordering::Relaxed)
     }
 
     /// The camera center: the search reference without a fix, and where a
@@ -1659,6 +1670,32 @@ mod tests {
         assert!(m.render_frame(8_333_333));
         m.stop_motion();
         assert!(!m.render_frame(16_666_667));
+    }
+
+    /// The app drops the tap that stops a fling, but not one during a zoom:
+    /// two double taps in a row zoom twice.
+    #[test]
+    fn is_flinging_only_while_a_fling_runs() {
+        let m = sized_map();
+        assert!(!m.is_flinging());
+        m.fling(2000.0, 0.0);
+        m.render_frame(0);
+        assert!(m.is_flinging());
+        m.stop_motion();
+        m.render_frame(8_333_333);
+        assert!(!m.is_flinging(), "stopped");
+
+        m.fling(2000.0, 0.0);
+        let mut nanos = 16_666_667;
+        while m.render_frame(nanos) {
+            nanos += 8_333_333;
+            assert!(nanos < 10_000_000_000, "never ends");
+        }
+        assert!(!m.is_flinging(), "ran out");
+
+        m.animate_zoom_by(2.0, 10.0, 10.0);
+        assert!(m.render_frame(nanos), "zooms");
+        assert!(!m.is_flinging());
     }
 
     #[test]

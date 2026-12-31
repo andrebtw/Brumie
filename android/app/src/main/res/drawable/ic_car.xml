@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Car from the front. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M5,11L6.5,6.5C6.8,5.6 7.6,5 8.5,5h7c0.9,0 1.7,0.6 2,1.5L19,11c1.2,0.4 2,1.4 2,2.7V19h-3v-2H6v2H3v-5.3C3,12.4 3.8,11.4 5,11zM7.2,10.8h9.6l-1.2,-3.5c-0.1,-0.3 -0.3,-0.4 -0.6,-0.4H9c-0.3,0 -0.5,0.1 -0.6,0.4zM6.5,12.7a1.2,1.2 0,1 0,0 2.4a1.2,1.2 0,1 0,0 -2.4zM17.5,12.7a1.2,1.2 0,1 0,0 2.4a1.2,1.2 0,1 0,0 -2.4z" />
+</vector>

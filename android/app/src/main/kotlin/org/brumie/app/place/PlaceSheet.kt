@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.place
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,9 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
@@ -22,14 +19,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,6 +35,7 @@ import org.brumie.app.map.CoveredAreas
 import org.brumie.app.nav.GoAction
 import org.brumie.app.nav.formatDistance
 import org.brumie.app.search.IconDisc
+import org.brumie.app.ui.CloseButton
 import org.brumie.app.ui.GrabHandle
 import org.brumie.app.ui.MapSheet
 import org.brumie.app.ui.NavViolet
@@ -53,13 +47,12 @@ import org.brumie.ffi.SearchHit
 
 /**
  * What is known of [hit], Directions and Go, over the map. [onFree]: see [MapSheet].
- * [onDirections] null: Directions is disabled.
  */
 @Composable
 internal fun PlaceSheet(
     hit: SearchHit,
     go: GoAction,
-    onDirections: (() -> Unit)?,
+    onDirections: () -> Unit,
     covered: CoveredAreas,
     attribution: String,
     onFree: (ScreenRect) -> Unit,
@@ -112,7 +105,7 @@ internal fun PlaceSheet(
         Row(Modifier.padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             SheetButton(
                 stringResource(R.string.place_directions), colors.badge, colors.accent,
-                enabled = onDirections != null, onClick = { onDirections?.invoke() },
+                enabled = true, onClick = onDirections,
                 Modifier.weight(1f).testTag("directions"),
             )
             SheetButton(
@@ -126,7 +119,7 @@ internal fun PlaceSheet(
 
 /** A long word gets smaller rather than cut: the two buttons stay as wide as each other. */
 @Composable
-private fun SheetButton(
+internal fun SheetButton(
     text: String,
     color: Color,
     ink: Color,
@@ -159,8 +152,6 @@ internal fun CategoryBar(
     onFree: (ScreenRect) -> Unit,
 ) {
     val dark = isSystemInDarkTheme()
-    val colors = driveColors(dark)
-    val close = stringResource(R.string.action_close)
     MapSheet(covered, attribution, Modifier.testTag("pins_bar"), onFree) {
         Row(
             Modifier.fillMaxWidth(),
@@ -183,19 +174,7 @@ internal fun CategoryBar(
                 maxLines = 1,
                 softWrap = false,
             )
-            Surface(
-                onClose,
-                Modifier.size(48.dp).testTag("pins_close").semantics { contentDescription = close },
-                shape = CircleShape,
-                color = colors.badge,
-            ) {
-                Canvas(Modifier.padding(17.dp)) {
-                    val line = 2.5.dp.toPx()
-                    val (w, h) = size
-                    drawLine(colors.text, Offset.Zero, Offset(w, h), line, StrokeCap.Round)
-                    drawLine(colors.text, Offset(w, 0f), Offset(0f, h), line, StrokeCap.Round)
-                }
-            }
+            CloseButton(onClose, Modifier.testTag("pins_close"))
         }
     }
 }

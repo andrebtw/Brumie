@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.search
 
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,10 +57,12 @@ import org.brumie.app.drive.driveText
 import org.brumie.app.drive.resolve
 import org.brumie.app.nav.NavSession
 import org.brumie.app.nav.formatDistance
+import org.brumie.app.place.IconStyle
 import org.brumie.app.place.categoryAll
 import org.brumie.app.place.hitRowLine
 import org.brumie.app.place.hitTitle
 import org.brumie.app.place.style
+import org.brumie.app.ui.NavViolet
 import org.brumie.app.ui.SearchGlyph
 import org.brumie.app.ui.mutedText
 import org.brumie.ffi.GeoPoint
@@ -100,7 +103,10 @@ internal class SearchState(
 
     val list = LazyListState()
 
-    private var answered: String? = null
+    private var answered by mutableStateOf<String?>(null)
+
+    /** [shown], the rows on screen, are the answer to a query, and there are none. */
+    fun foundNothing(shown: List<SearchRow>): Boolean = shown.isEmpty() && !answered.isNullOrBlank()
 
     /** [rows] are those of [query]: coming back from a place finds the list as it was. */
     fun isAnswered(query: String): Boolean = query == answered
@@ -113,16 +119,25 @@ internal class SearchState(
     }
 }
 
+/** A row above the results, whatever the query. */
+internal class FirstRow(
+    @param:StringRes val title: Int,
+    @param:DrawableRes val icon: Int,
+    val tag: String,
+    val onClick: () -> Unit,
+)
+
 /**
- * The search field and its results, over the whole map. [onCategory] gets a category's id and
- * its places.
+ * The search field, then the [first] rows and its results, over the whole map. [onCategory] gets
+ * a category's id and its places; null: categories are not offered.
  */
 @Composable
 internal fun SearchScreen(
     search: SearchState,
     session: NavSession,
     onHit: (SearchHit) -> Unit,
-    onCategory: (UShort, List<SearchHit>) -> Unit,
+    onCategory: ((UShort, List<SearchHit>) -> Unit)?,
+    first: List<FirstRow> = emptyList(),
 ) {
     val colors = driveColors(isSystemInDarkTheme())
     val scope = rememberCoroutineScope()
@@ -140,22 +155,34 @@ internal fun SearchScreen(
     Surface(Modifier.fillMaxSize(), color = colors.panel, contentColor = colors.text) {
         Column(Modifier.safeDrawingPadding()) {
             SearchField(search, Modifier.focusRequester(focus))
-            if (message != null) {
-                Text(stringResource(message), Modifier.padding(18.dp), style = driveText(19.5.sp))
-            } else {
-                LazyColumn(Modifier.fillMaxSize(), state = search.list) {
-                    items(search.rows) { row ->
-                        when (row) {
-                            is SearchRow.Hit -> HitRow(row.hit) { onHit(row.hit) }
-                            is SearchRow.Category -> ResultRow(
-                                row.icon, stringResource(row.title), stringResource(R.string.search_category),
-                                distance = null, "category_row",
-                            ) {
-                                // Leaving the search cancels this.
-                                scope.launch { onCategory(row.id, session.category(row.id, search.center)) }
-                            }
+            val rows = if (onCategory != null) search.rows else search.rows.filterIsInstance<SearchRow.Hit>()
+            val line = message ?: R.string.search_nothing.takeIf { search.foundNothing(rows) }
+            LazyColumn(Modifier.fillMaxSize(), state = search.list) {
+                items(first) { row ->
+                    val style = IconStyle(row.icon, NavViolet)
+                    ResultRow(style, stringResource(row.title), line = null, distance = null, row.tag, row.onClick)
+                    HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = colors.badge)
+                }
+                items(rows) { row ->
+                    when (row) {
+                        is SearchRow.Hit -> HitRow(row.hit) { onHit(row.hit) }
+                        is SearchRow.Category -> ResultRow(
+                            row.icon.style(), stringResource(row.title), stringResource(R.string.search_category),
+                            distance = null, "category_row",
+                        ) {
+                            // Leaving the search cancels this.
+                            scope.launch { onCategory?.invoke(row.id, session.category(row.id, search.center)) }
                         }
-                        HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = colors.badge)
+                    }
+                    HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = colors.badge)
+                }
+                if (line != null) {
+                    item {
+                        Text(
+                            stringResource(line),
+                            Modifier.padding(18.dp).testTag("search_message"),
+                            style = driveText(19.5.sp),
+                        )
                     }
                 }
             }
@@ -205,7 +232,7 @@ private fun SearchField(search: SearchState, modifier: Modifier) {
 
 @Composable
 private fun HitRow(hit: SearchHit, onClick: () -> Unit) = ResultRow(
-    hit.icon,
+    hit.icon.style(),
     hitTitle(hit).resolve(),
     hitRowLine(hit)?.resolve(),
     formatDistance(hit.distanceM, LocalConfiguration.current.locales[0]),
@@ -216,7 +243,7 @@ private fun HitRow(hit: SearchHit, onClick: () -> Unit) = ResultRow(
 /** Icon disc, title and second line, distance. Long names are cut, the distance never is. */
 @Composable
 private fun ResultRow(
-    icon: PlaceIcon,
+    icon: IconStyle,
     title: String,
     line: String?,
     distance: String?,
@@ -255,8 +282,10 @@ private fun ResultRow(
 
 /** The disc of a place, as on the map. */
 @Composable
-internal fun IconDisc(icon: PlaceIcon) {
-    val style = icon.style()
+internal fun IconDisc(icon: PlaceIcon) = IconDisc(icon.style())
+
+@Composable
+private fun IconDisc(style: IconStyle) {
     Box(Modifier.size(39.dp).background(style.color, CircleShape), Alignment.Center) {
         style.icon?.let { Icon(painterResource(it), null, Modifier.size(25.dp), tint = Color.White) }
     }

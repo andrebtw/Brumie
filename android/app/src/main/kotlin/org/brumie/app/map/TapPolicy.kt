@@ -27,10 +27,13 @@ internal class TapPolicy(
     private val longPressMs: Long,
     private val picks: () -> Boolean,
 ) {
-    private class Press(val atMs: Long, val at: Offset, val second: Boolean) {
+    private class Press(
+        val atMs: Long,
+        val at: Offset,
+        val second: Boolean,
         /** Neither moved past the slop, nor ruled out by [noTap], nor a long press yet. */
-        var still = true
-    }
+        var still: Boolean,
+    )
 
     /** [picked]: places could be picked then. If not, it can only become a double tap. */
     private class Released(val atMs: Long, val at: Offset, val picked: Boolean)
@@ -48,12 +51,15 @@ internal class TapPolicy(
         return if (press.still && picks()) press.atMs + longPressMs else null
     }
 
-    /** The first finger goes down. Gives a tap whose time was over but not asked for yet. */
-    fun down(ms: Long, at: Offset): MapTap? {
+    /**
+     * The first finger goes down. Gives a tap whose time was over but not asked for yet. One that
+     * [stopsFling] does only that: it is no tap, no half of a double tap and no long press.
+     */
+    fun down(ms: Long, at: Offset, stopsFling: Boolean = false): MapTap? {
         val overdue = time(ms)
         val second = waiting?.let { (at - it.at).getDistance() <= doubleTapSlopPx } == true
         waiting = null
-        press = Press(ms, at, second)
+        press = Press(ms, at, second, still = !stopsFling)
         return overdue
     }
 

@@ -100,7 +100,7 @@ internal fun MenuPanel(
     }
 }
 
-/** Debug builds: Go starts a simulated drive from the map's center. */
+/** Debug builds: Go and Start begin a simulated drive where the plain map was left. */
 @Composable
 private fun SimSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     Row(

@@ -82,6 +82,19 @@ class TapPolicyTest {
         assertNull(policy.time(29_000))
     }
 
+    @Test fun aTouchThatStopsAFlingOnlyStopsIt() {
+        assertNull(policy.down(1000, at, stopsFling = true))
+        assertNull("no long press to wait for", policy.deadline())
+        assertNull(policy.time(1400))
+        assertNull(policy.up(1450, at))
+        assertNull("no tap", policy.time(9000))
+
+        assertNull(policy.down(10_000, at, stopsFling = true))
+        assertNull(policy.up(10_050, at))
+        assertNull("nor half of a double tap", tap(10_100))
+        assertEquals(MapTap.Tap(at), policy.time(10_450))
+    }
+
     @Test fun aHoldSeenOnlyAtItsEndIsALongPress() {
         assertNull(policy.down(1000, at))
         assertEquals(MapTap.LongPress(at), policy.up(1500, at))

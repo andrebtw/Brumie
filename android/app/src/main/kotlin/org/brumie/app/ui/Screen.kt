@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.ui
 
+import org.brumie.app.route.Field
+import org.brumie.app.route.RoutePlanner
 import org.brumie.app.search.SearchState
 import org.brumie.ffi.GeoPoint
 import org.brumie.ffi.SearchHit
@@ -9,6 +11,9 @@ import org.brumie.ffi.SearchHit
 internal sealed interface SearchTarget {
     /** Its place sheet. */
     data object PlaceSheet : SearchTarget
+
+    /** An end of the trip prepared in [routes]. */
+    class TripEnd(val routes: Screen.Routes, val field: Field) : SearchTarget
 }
 
 /** What is over the map. In memory only: a place is never saved with the activity. */
@@ -31,6 +36,12 @@ internal sealed interface Screen {
         val center: GeoPoint,
     ) : Screen
 
+    /** The route selector, opened from [back]. */
+    class Routes(val planner: RoutePlanner, val back: Screen) : Screen
+
+    /** A long press on the map picks [field] of the trip prepared in [selector]. */
+    class PickPoint(val selector: Routes, val field: Field) : Screen
+
     data object Driving : Screen
 
     /**
@@ -39,9 +50,11 @@ internal sealed interface Screen {
      */
     fun back(): Screen? = when (this) {
         Browsing -> null
-        is Searching -> Browsing
+        is Searching -> routes ?: Browsing
         is Place -> back
         is Category -> back
+        is Routes -> back
+        is PickPoint -> selector
         Driving -> Driving
     }
 
@@ -49,10 +62,19 @@ internal sealed interface Screen {
     val pinned: Category?
         get() = this as? Category ?: (this as? Place)?.back as? Category
 
-    /** Taps and long presses on the map pick places. */
+    /** The route selector this screen is, or belongs to. */
+    val routes: Routes?
+        get() = when (this) {
+            is Routes -> this
+            is PickPoint -> selector
+            is Searching -> (target as? SearchTarget.TripEnd)?.routes
+            Browsing, is Place, is Category, Driving -> null
+        }
+
+    /** Taps and long presses on the map pick places; in the route selector, long presses only. */
     val takesTaps: Boolean
         get() = when (this) {
-            Browsing, is Place, is Category -> true
+            Browsing, is Place, is Category, is Routes, is PickPoint -> true
             is Searching, Driving -> false
         }
 

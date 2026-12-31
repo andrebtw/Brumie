@@ -57,6 +57,21 @@ class SearchRowsTest {
         }
     }
 
+    @Test fun saysWhenNothingWasFound() {
+        val state = SearchState(GeoPoint(0.0, 0.0))
+        fun found(query: String, vararg hits: SearchHit, category: UShort? = null): Boolean {
+            state.answer(query, SearchAnswer(hits.toList(), category))
+            return !state.foundNothing(state.rows)
+        }
+        assertFalse("not before an answer", state.foundNothing(state.rows))
+        assertTrue("an empty field looks for nothing", found(""))
+        assertFalse(found("xyz"))
+        assertTrue(found("  "))
+        assertTrue(found("rue", street))
+        assertTrue(found("pharmacie", category = PHARMACY))
+        assertTrue("the category is not offered here", state.foundNothing(state.rows.filterIsInstance<SearchRow.Hit>()))
+    }
+
     @Test fun nothingPrintsTheSearch() {
         val state = SearchState(GeoPoint(3.08, 45.77))
         state.answer("Blatin", SearchAnswer(listOf(street), PHARMACY))

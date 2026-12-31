@@ -45,7 +45,7 @@ internal class MapTaps {
  * map's camera uses.
  *
  * One gesture runs from the first finger down to the last finger up:
- * - First down: stops a fling or zoom animation.
+ * - First down: stops a fling or zoom animation. One that stops a fling is no tap.
  * - One finger: nothing until it moves past the touch slop, then it drags the map (the whole
  *   move, so the map stays under the finger).
  * - Two fingers: [TwoFingerGesture] decides once. Both fingers moving up or down together
@@ -93,9 +93,10 @@ internal fun Modifier.mapGestures(
     awaitEachGesture {
         val down = awaitWith(policy, ::act) { awaitFirstDown(requireUnconsumed = false) }
         taps.touched()
+        val stopsFling = map.isFlinging()
         map.stopMotion()
         frames.requestFrame()
-        act(policy.down(down.uptimeMillis, down.position))
+        act(policy.down(down.uptimeMillis, down.position, stopsFling))
 
         val velocity = VelocityTracker()
         velocity.addPosition(down.uptimeMillis, down.position)

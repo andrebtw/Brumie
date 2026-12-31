@@ -66,6 +66,11 @@ class AppDriver {
         return null
     }
 
+    /** "160 m", "1,2 km": on [node] or in it. */
+    fun showsDistance(node: AccessibilityNodeInfo): Boolean =
+        node.text?.let { DISTANCE.matches(it) } == true ||
+            (0 until node.childCount).any { i -> node.getChild(i)?.let(::showsDistance) == true }
+
     fun <T : Any> waitFor(what: String, timeoutMs: Long, probe: () -> T?): T {
         val end = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < end) {
@@ -73,5 +78,9 @@ class AppDriver {
             SystemClock.sleep(50)
         }
         return probe() ?: throw AssertionError("timed out waiting for $what")
+    }
+
+    private companion object {
+        val DISTANCE = Regex("""\d+([.,]\d)? k?m""")
     }
 }

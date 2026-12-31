@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -56,6 +57,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,7 +67,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import org.brumie.app.R
+import org.brumie.app.drive.ManeuverIcon
 import org.brumie.app.drive.RecenterButton
+import org.brumie.app.drive.TurnGlyph
+import org.brumie.app.drive.TurnShape
 import org.brumie.app.drive.driveColors
 import org.brumie.app.drive.driveText
 import org.brumie.app.drive.panelColumn
@@ -82,6 +88,9 @@ import org.brumie.ffi.ScreenRect
 /** The sheet is dragged up at least this far to open the search. */
 private val OPEN_DRAG = 24.dp
 
+/** What is left of the map, attribution included, between the sheet and what covers the top. */
+private val LEAST_MAP = 72.dp
+
 /** The recenter button looks for a fresh position this often, for 30 s on screen. */
 private const val RECENTER_POLL_MS = 250L
 private const val RECENTER_LOOKS = 120
@@ -98,7 +107,8 @@ internal val mapInsets: WindowInsets
 
 /**
  * The plain map: menu button (top left), recenter button and attribution above the sheet with
- * the Search bar, which opens the search when tapped or dragged up.
+ * the Search bar, which opens the search when tapped or dragged up, and ↱, which opens the route
+ * selector.
  */
 @Composable
 internal fun BrowsingScreen(
@@ -116,6 +126,7 @@ internal fun BrowsingScreen(
     onSimulated: (Boolean) -> Unit,
     onPermission: () -> Unit,
     onSearch: () -> Unit,
+    onRoutes: () -> Unit,
     frameStats: @Composable (Modifier) -> Unit,
 ) {
     val colors = driveColors(isSystemInDarkTheme())
@@ -125,7 +136,7 @@ internal fun BrowsingScreen(
     var wait by remember { mutableStateOf<RecenterWait?>(null) }
 
     fun recenter() {
-        message = if (gps.locationOn) null else R.string.position_off
+        message = positionMissing(gps.locationOn, session.hasPosition())
         // To the last known position, if there is one; to the new one once it comes.
         map.recenter()
         frames.requestFrame()
@@ -137,9 +148,10 @@ internal fun BrowsingScreen(
         LaunchedEffect(waiting, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
-                    val found = session.hasPosition()
-                    val step = waiting.look(found, taps.touches)
-                    if (found) message = null
+                    val (on, found) = gps.locationOn to session.hasPosition()
+                    val step = waiting.look(on, found, taps.touches)
+                    // Once given up, nothing waits any more.
+                    message = if (step == RecenterStep.WAIT) positionMissing(on, found) else null
                     if (step == RecenterStep.RECENTER) {
                         map.recenter()
                         frames.requestFrame()
@@ -185,7 +197,13 @@ internal fun BrowsingScreen(
             },
         ) {
             GrabHandle()
-            SearchBar(onSearch)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SearchBar(onSearch, Modifier.weight(1f))
+                RoutesButton(onRoutes)
+            }
             message?.let {
                 Text(
                     stringResource(it),
@@ -226,12 +244,12 @@ internal fun BrowsingScreen(
 
 /** Opens the search. One line, whatever the language. */
 @Composable
-private fun SearchBar(onClick: () -> Unit) {
+private fun SearchBar(onClick: () -> Unit, modifier: Modifier) {
     val dark = isSystemInDarkTheme()
     val colors = driveColors(dark)
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().testTag("search_pill"),
+        modifier = modifier.testTag("search_pill"),
         shape = RoundedCornerShape(21.dp),
         color = colors.badge,
         contentColor = mutedText(dark),
@@ -248,6 +266,40 @@ private fun SearchBar(onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+/** ↱: plans a trip between any two points. */
+@Composable
+private fun RoutesButton(onClick: () -> Unit) {
+    val description = stringResource(R.string.route_plan)
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.size(60.dp).testTag("routes").semantics { contentDescription = description },
+        shape = RoundedCornerShape(21.dp),
+        color = NavViolet,
+    ) {
+        ManeuverIcon(TurnGlyph(TurnShape.NORMAL), Modifier.padding(14.dp))
+    }
+}
+
+/** ✕ */
+@Composable
+internal fun CloseButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = driveColors(isSystemInDarkTheme())
+    val close = stringResource(R.string.action_close)
+    Surface(
+        onClick,
+        modifier.size(48.dp).semantics { contentDescription = close },
+        shape = CircleShape,
+        color = colors.badge,
+    ) {
+        Canvas(Modifier.padding(17.dp)) {
+            val line = 2.5.dp.toPx()
+            val (w, h) = size
+            drawLine(colors.text, Offset.Zero, Offset(w, h), line, StrokeCap.Round)
+            drawLine(colors.text, Offset(w, 0f), Offset(0f, h), line, StrokeCap.Round)
         }
     }
 }
@@ -284,6 +336,8 @@ internal fun ColumnScope.GrabHandle() {
  *
  * [onFree] gets the part of the map nothing covers, in map px, once it is known and again when
  * the screen turns; not when only the sheet's text changes, so that the map stays still then.
+ * A new value of [refit], if not null, has it told again, as it is with what is shown by then.
+ * [coveredTop] is the lower edge of what else covers the top of the map, px.
  */
 @Composable
 internal fun MapSheet(
@@ -291,6 +345,8 @@ internal fun MapSheet(
     attribution: String,
     modifier: Modifier = Modifier,
     onFree: (ScreenRect) -> Unit = {},
+    refit: Any? = null,
+    coveredTop: () -> Float = { 0f },
     above: @Composable ColumnScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -305,22 +361,33 @@ internal fun MapSheet(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight
         val column = with(density) { panelColumn(maxWidth - (left + right).toDp()) }
-        // On a high screen the map stays in view above the sheet, whatever the font size.
-        val highest = if (wide) maxHeight - with(density) { top.toDp() } - 9.dp else maxHeight * 0.6f
+        // On a high screen the map stays in view above the sheet, whatever the font size, and so
+        // does the attribution under what covers the top.
+        val highest = if (wide) {
+            maxHeight - with(density) { top.toDp() } - 9.dp
+        } else {
+            minOf(maxHeight * 0.6f, maxHeight - with(density) { coveredTop().toDp() } - LEAST_MAP)
+        }
         /** The top edge of all that is at the bottom of a high screen. */
         var edge by remember(wide) { mutableStateOf<Float?>(null) }
-        val free = if (wide) {
-            ScreenRect(
-                left + with(density) { column.toPx() },
-                top.toFloat(),
-                (constraints.maxWidth - right).toFloat(),
-                (constraints.maxHeight - bottom).toFloat(),
-            )
-        } else {
-            edge?.let { ScreenRect(left.toFloat(), top.toFloat(), (constraints.maxWidth - right).toFloat(), it) }
+        fun free(): ScreenRect? {
+            val upper = maxOf(top.toFloat(), coveredTop())
+            val end = (constraints.maxWidth - right).toFloat()
+            return if (wide) {
+                val start = left + with(density) { column.toPx() }
+                ScreenRect(start, upper, end, (constraints.maxHeight - bottom).toFloat())
+            } else {
+                edge?.let { ScreenRect(left.toFloat(), upper, end, it) }
+            }
         }
         val tell by rememberUpdatedState(onFree)
-        LaunchedEffect(wide, free != null) { free?.let { tell(it) } }
+        val known = wide || edge != null
+        LaunchedEffect(wide, known, refit) {
+            if (!known) return@LaunchedEffect
+            // What has just come is laid out in this frame, after this.
+            if (refit != null) withFrameNanos {}
+            free()?.let { tell(it) }
+        }
 
         val status: @Composable () -> Unit = {
             Column(
