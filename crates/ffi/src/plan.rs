@@ -184,6 +184,13 @@ impl RoutePlan {
         self.change(|f| f.error = Some(why));
     }
 
+    /// A copy of the cards, unless there are still `known` of them. Cards are
+    /// only ever added; a type joining a card changes nothing on the map.
+    pub(crate) fn cards_unless(&self, known: usize) -> Option<Vec<RouteCard>> {
+        let found = lock(&self.found);
+        (found.cards.len() != known).then(|| found.cards.clone())
+    }
+
     /// Runs `change` unless the plan failed or was ended, and wakes the
     /// waiting calls.
     fn change(&self, change: impl FnOnce(&mut Found)) {

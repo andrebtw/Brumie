@@ -4,24 +4,31 @@
 //! Threading: every method may be called from any thread (UniFFI). The app
 //! calls the GPU methods (`attach_surface`, `resize`, `detach_surface`,
 //! `render_frame`) from its render thread only, so all wgpu work happens
-//! there. Four mutexes of its own, never nested with each other:
+//! there. Six mutexes of its own, never nested with each other:
 //! - `inner`, the render lock: camera, motion, follow mode and GPU state.
 //!   `render_frame` holds it while `get_current_texture` waits for vsync.
 //! - `input`: gestures queued by the UI thread (see [`PendingInput`]).
+//! - `browse`: what to show and where to go while browsing, queued by the UI
+//!   thread (see [`BrowseRequest`]).
+//! - `seen`: the last frame's camera, for `center` and `point_at`.
 //! - `stats`: frame timing for the debug overlay.
 //! - `navigator`: the navigator whose trip the map shows; `render_frame`
 //!   clones it out before taking `inner`.
 //!
-//! The one nesting: `render_frame` takes the navigator's own lock once per
-//! frame (`Navigator::drive_frame`) while holding `inner`. The order is
-//! always `inner` then navigator; the navigator never takes a `MapView`
-//! lock.
+//! The locks of others taken while holding `inner`, one at a time, by
+//! `render_frame`: the navigator's (`Navigator::drive_frame`, then
+//! `Navigator::position` without a trip) and the shown plan's
+//! (`RoutePlan::cards_unless`). The order is always `inner`, then navigator,
+//! then the plan's; neither takes a `MapView` lock. A plan's last handle
+//! takes locks when dropped, so plans are dropped with none held.
 //!
 //! The gesture methods (`pan`, `zoom_by`, `animate_zoom_by`, `fling`,
-//! `stop_motion`, `recenter`), `is_following` and `frame_stats` take only
-//! `input` or `stats` (or an atomic), never the render lock, and neither of
-//! those is ever held across a GPU call: the UI thread never waits for a
-//! frame.
+//! `stop_motion`), the browsing methods (`recenter`, `show_*`, `go_to`,
+//! `fit*`, `center`, `point_at`), `is_following` and `frame_stats` take only
+//! `input`, `browse`, `seen` or `stats` (or an atomic), never the render
+//! lock, and none of those is ever held across a GPU call: the UI thread
+//! never waits for a frame. `hit_test` takes the render lock: call it on
+//! another thread.
 //!
 //! The device is created on the first attach and kept; the surface is
 //! recreated on every attach and dropped on detach, before the native window
@@ -30,9 +37,13 @@
 //! Nothing here logs, and no error carries a string: the camera center never
 //! leaves this module.
 
+use crate::browse::{
+    self, Browse, BrowseRequest, CameraMove, MAX_PINS, MapHit, MapPin, PlanRequest, TAP_SLOP_PX,
+};
 use crate::gpu_errors::{self, GpuErrorKind, GpuErrors};
-use crate::nav::{DriveFrame, GeoPoint, Navigator};
+use crate::nav::{DriveFrame, GeoPoint, Navigator, Position};
 use crate::pack::PackHandle;
+use crate::plan::RoutePlan;
 use crate::stats::{FrameStats, FrameTimer};
 use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::unproject;
@@ -54,8 +65,9 @@ const MAX_ACQUIRE_RETRIES: u32 = 3;
 /// on its own.
 pub(crate) const FOLLOW_RETURN_S: f64 = 8.0;
 
-/// Seconds the camera takes to turn north up and flat when a trip ends.
-const TRIP_END_EASE_S: f64 = 0.6;
+/// Seconds the camera takes to go to a place, or to turn north up and flat
+/// when a trip ends.
+const CAMERA_EASE_S: f64 = 0.6;
 
 /// Why a surface could not be attached. No strings: the app logs the kind
 /// only.
@@ -94,6 +106,9 @@ pub struct MapView {
     pack: Arc<PackHandle>,
     inner: Mutex<Inner>,
     input: Mutex<PendingInput>,
+    browse: Mutex<BrowseRequest>,
+    /// The camera of the last frame; without a size before the first one.
+    seen: Mutex<Camera>,
     stats: Mutex<FrameTimer>,
     /// The navigator whose trip is shown, if any.
     navigator: Mutex<Option<Arc<Navigator>>>,
@@ -116,7 +131,7 @@ pub struct MapView {
 ///   cancels it, and each replaces an earlier queued request, so a stop
 ///   cancels a fling or zoom queued before it.
 /// - Any pan, pinch, rotation, tilt or animated zoom pauses follow mode
-///   (`touched`); a `recenter` queued with them turns it on again after.
+///   (`touched`).
 /// - A pan, pinch, rotation or tilt after a queued fling turns it into a stop: a finger is
 ///   on the map again, so the fling (and any running motion) ends.
 ///
@@ -145,8 +160,6 @@ struct PendingInput {
     motion: Option<MotionRequest>,
     /// A gesture moved the camera: follow mode pauses.
     touched: bool,
-    /// Follow mode on (only while a trip runs).
-    recenter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,7 +180,6 @@ impl PendingInput {
         tilt: 0.0,
         motion: None,
         touched: false,
-        recenter: false,
     };
 
     fn pan(&mut self, dx: f32, dy: f32, x: f32, y: f32) {
@@ -266,9 +278,25 @@ pub struct ScreenRect {
     pub bottom: f32,
 }
 
+impl ScreenRect {
+    pub(crate) fn to_box(self) -> [f32; 4] {
+        [self.left, self.top, self.right, self.bottom]
+    }
+
+    /// The box, unless it is not finite or empty.
+    pub(crate) fn usable(self) -> Option<[f32; 4]> {
+        let b = self.to_box();
+        (b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]).then_some(b)
+    }
+}
+
 struct Inner {
     camera: Camera,
     motion: Motion,
+    /// Where the eased camera move that runs as `motion` ends.
+    easing: Option<CameraPose>,
+    /// The camera move to start once the camera has a size.
+    next_move: Option<CameraMove>,
     dark: bool,
     /// The pack's glyph atlas, parsed once; `None` draws no labels.
     atlas: Option<Arc<GlyphAtlas>>,
@@ -294,6 +322,7 @@ struct Inner {
     /// Label detail: driving while a trip is shown.
     detail: Detail,
     drive: DriveMode,
+    browse: Browse,
     /// UI over the map that labels keep clear of, `[x0, y0, x1, y1]` px.
     covered: Vec<[f32; 4]>,
     /// Where the puck sits across the screen in follow mode (fraction of
@@ -380,6 +409,23 @@ impl MapView {
         self.input.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The browsing requests. Never held with another lock.
+    fn browse(&self) -> MutexGuard<'_, BrowseRequest> {
+        self.browse.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The gesture queue, for a new gesture: it takes the camera over from
+    /// a queued camera move.
+    fn gesture(&self) -> MutexGuard<'_, PendingInput> {
+        self.browse().camera = None;
+        self.input()
+    }
+
+    /// The last frame's camera. Never held with another lock.
+    fn seen(&self) -> MutexGuard<'_, Camera> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The frame timer. Never held across a GPU call or with `inner`.
     fn timer(&self) -> MutexGuard<'_, FrameTimer> {
         self.stats.lock().unwrap_or_else(|e| e.into_inner())
@@ -445,6 +491,8 @@ impl MapView {
             inner: Mutex::new(Inner {
                 camera,
                 motion: Motion::idle(),
+                easing: None,
+                next_move: None,
                 dark,
                 atlas,
                 day: Style::day(),
@@ -457,6 +505,7 @@ impl MapView {
                 overlay: None,
                 detail: Detail::Browsing,
                 drive: DriveMode::default(),
+                browse: Browse::default(),
                 covered: Vec::new(),
                 puck_x: 0.5,
                 gpu_errors: GpuErrors::new(),
@@ -465,6 +514,8 @@ impl MapView {
                 instance: None,
             }),
             input: Mutex::new(PendingInput::NONE),
+            browse: Mutex::default(),
+            seen: Mutex::new(camera),
             stats: Mutex::new(FrameTimer::new()),
             navigator: Mutex::new(None),
             following: AtomicBool::new(false),
@@ -487,6 +538,7 @@ impl MapView {
             s.config.width = width;
             s.config.height = height;
             s.configure(&gpu.device);
+            inner.set_camera_size(width, height);
         }
         inner.failed_acquires = 0;
         inner.last_drawn = None;
@@ -525,8 +577,7 @@ impl MapView {
         inner.covered.extend(
             rects
                 .iter()
-                .map(|r| [r.left, r.top, r.right, r.bottom])
-                .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1])
+                .filter_map(|r| r.usable())
                 .take(MAX_COVERED_BOXES),
         );
         // The screen may show labels now covered: draw the next frame.
@@ -535,8 +586,9 @@ impl MapView {
 
     /// Applies the gestures queued since the last frame, steps the motion to
     /// `frame_time_nanos` (Choreographer frame time), takes the trip's
-    /// overlay and steps the follow camera (see [`Self::set_navigator`]),
-    /// and draws a frame if a surface is attached. Returns true while
+    /// overlay and steps the follow camera (see [`Self::set_navigator`]) or,
+    /// without a trip, starts the queued camera move and takes the browsing
+    /// overlay, and draws a frame if a surface is attached. Returns true while
     /// another frame is needed: a motion is running, tiles are still
     /// pending, a label is fading, the puck moves or settles, or the follow
     /// camera has not reached its pose. Once the car stands still and all
@@ -552,12 +604,22 @@ impl MapView {
         // Taken and released before the render lock: the UI thread can queue
         // the next gestures while this frame draws.
         let input = core::mem::replace(&mut *self.input(), PendingInput::NONE);
+        let request = core::mem::take(&mut *self.browse());
         // Cloned out before the render lock (never nested with it); dropped
         // after it is released.
         let navigator = self.navigator_slot().clone();
-        let (drawn, more) = {
+        let (drawn, more, camera, old_plan) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
+            if input.touched || input.motion.is_some() {
+                // A gesture stops a camera move. One queued since is newer.
+                inner.next_move = None;
+                if inner.easing.take().is_some() {
+                    inner.motion.stop();
+                }
+            }
+            inner.next_move = request.camera.or(inner.next_move);
+            let old_plan = inner.browse.take(request.point, request.pins, request.plan);
             input.apply(&mut inner.camera, &mut inner.motion);
             if input.touched {
                 inner.drive.pause(frame_time_nanos);
@@ -566,13 +628,18 @@ impl MapView {
                 frame_time_nanos.saturating_sub(previous) as f64 / 1e9
             });
             // `Motion::step` clamps dt (negative counts as 0, long gaps are cut).
-            inner.motion.step(&mut inner.camera, dt);
+            if !inner.motion.step(&mut inner.camera, dt) {
+                inner.easing = None;
+            }
             // Lock order: `inner`, then the navigator's (once per frame).
             let frame = navigator
                 .as_ref()
                 .and_then(|n| n.drive_frame(&inner.camera, inner.dark));
-            let drive_more = inner.drive_step(frame, input.recenter, frame_time_nanos, dt);
-            let drawn = inner.draw(input != PendingInput::NONE || drive_more);
+            let trip = frame.is_some();
+            let drive_more = inner.drive_step(frame, frame_time_nanos, dt);
+            let browse_changed =
+                !trip && inner.browse_step(navigator.as_ref().and_then(|n| n.position()));
+            let drawn = inner.draw(input != PendingInput::NONE || drive_more || browse_changed);
             let tiles_in_flight = inner.prep.as_ref().is_some_and(|p| p.in_flight() > 0);
             let (more, animating) = frame_decision(
                 &drawn,
@@ -585,8 +652,10 @@ impl MapView {
             inner.previous_frame_nanos = more.then_some(frame_time_nanos);
             self.following
                 .store(inner.drive.following, Ordering::Relaxed);
-            (drawn, more)
+            (drawn, more, inner.camera, old_plan)
         };
+        *self.seen() = camera;
+        drop(old_plan);
         drop(navigator);
         if let Drawn::Frame { label_ms, .. } = drawn {
             let render_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -600,7 +669,7 @@ impl MapView {
     /// was under (`x - dx`, `y - dy`) ends under (`x`, `y`), also when the view
     /// is tilted. Queued for the next frame; never waits for the render thread.
     pub fn pan(&self, dx: f32, dy: f32, x: f32, y: f32) {
-        self.input().pan(dx, dy, x, y);
+        self.gesture().pan(dx, dy, x, y);
     }
 
     /// Two-finger twist about the screen point (`x`, `y`). `delta_deg` is the
@@ -609,26 +678,26 @@ impl MapView {
     /// under the anchor stays put. Queued for the next frame; a non-finite
     /// value is ignored.
     pub fn rotate_by(&self, delta_deg: f32, x: f32, y: f32) {
-        self.input().rotate(f64::from(delta_deg), [x, y]);
+        self.gesture().rotate(f64::from(delta_deg), [x, y]);
     }
 
     /// Changes the pitch by `delta_deg` (positive = more tilt, clamped to
     /// 0..=60). Queued for the next frame; a non-finite value is ignored.
     pub fn tilt_by(&self, delta_deg: f32) {
-        self.input().tilt(f64::from(delta_deg));
+        self.gesture().tilt(f64::from(delta_deg));
     }
 
     /// Pinch: scales the map by `factor` about the screen point (`x`, `y`)
     /// at once (no animation). Queued for the next frame; never waits for
     /// the render thread. A factor that is not finite and > 0 is ignored.
     pub fn zoom_by(&self, factor: f32, x: f32, y: f32) {
-        self.input().zoom(f64::from(factor), [x, y]);
+        self.gesture().zoom(f64::from(factor), [x, y]);
     }
 
     /// Double tap: animates a zoom by `factor` about (`x`, `y`), replacing
     /// any running motion. Queued for the next frame.
     pub fn animate_zoom_by(&self, factor: f32, x: f32, y: f32) {
-        let mut input = self.input();
+        let mut input = self.gesture();
         input.motion = Some(MotionRequest::AnimateZoom {
             factor: f64::from(factor),
             anchor: [x, y],
@@ -643,19 +712,107 @@ impl MapView {
     /// up and tilted. A pan, pinch, rotation, tilt or double-tap zoom pauses
     /// it; [`FOLLOW_RETURN_S`] (8 s) after the last one it comes back on its
     /// own (at the next frame drawn). When the trip ends (or the navigator
-    /// is removed) the overlay is cleared, labels go back to browsing detail
-    /// and the camera eases to north up, flat. Never waits for the render
-    /// thread.
+    /// is removed) the browsing overlay comes back, labels go back to
+    /// browsing detail and the camera eases to north up, flat. Without a
+    /// trip the map shows the navigator's latest position. Never waits for
+    /// the render thread.
     pub fn set_navigator(&self, nav: Option<Arc<Navigator>>) {
         let old = core::mem::replace(&mut *self.navigator_slot(), nav);
         // A last reference is dropped outside the slot's lock.
         drop(old);
     }
 
-    /// Follow mode on again while a trip runs (the camera glides in). Queued
-    /// for the next frame; without a trip it does nothing.
+    /// Follow mode on again while a trip runs (the camera glides in).
+    /// Without a trip the camera goes to the latest position, north up and
+    /// flat, at least at zoom 15; it stays where it is when there is none.
+    /// Queued for the next frame, as [`Self::go_to`].
     pub fn recenter(&self) {
-        self.input().recenter = true;
+        self.browse().camera = Some(CameraMove::Recenter);
+    }
+
+    /// The picked point, under the violet pin (`None`: no pin). Shown while
+    /// no trip runs, as all of the browsing overlay. Queued for the next
+    /// frame.
+    pub fn show_point(&self, at: Option<GeoPoint>) {
+        self.browse().point = Some(at);
+    }
+
+    /// The places of a category: the first 100, the first one on top. An
+    /// empty list clears them. Queued for the next frame.
+    pub fn show_pins(&self, mut pins: Vec<MapPin>) {
+        pins.truncate(MAX_PINS);
+        self.browse().pins = Some(pins);
+    }
+
+    /// The routes of `plan` found so far, card `selected` on top, `tags[i]`
+    /// on the route of card `i`. New cards show at the next frame drawn; the
+    /// app asks for one. `None` shows no routes. Queued for the next frame.
+    pub fn show_plan(&self, plan: Option<Arc<RoutePlan>>, selected: u32, tags: Vec<String>) {
+        let request = plan.map(|plan| PlanRequest {
+            plan,
+            selected: selected as usize,
+            tags,
+        });
+        let old = self.browse().plan.replace(request);
+        // A plan's last handle is dropped outside the queue's lock.
+        drop(old);
+    }
+
+    /// Moves the camera so `at` is at the center of `free` (the part of the
+    /// screen no panel covers, in surface px), at least at zoom 16; bearing
+    /// and pitch stay. Like every camera move it eases, or jumps when the way
+    /// is longer than 3 screen widths; a gesture stops it, a later move
+    /// replaces it, and none starts while a trip runs. Queued for the next
+    /// frame.
+    pub fn go_to(&self, at: GeoPoint, free: ScreenRect) {
+        if let Some(m) = CameraMove::go_to(at, free) {
+            self.browse().camera = Some(m);
+        }
+    }
+
+    /// Moves the camera, north up and flat, so all `points` show in `free`.
+    /// Without points nothing moves. See [`Self::go_to`].
+    pub fn fit(&self, points: Vec<GeoPoint>, free: ScreenRect) {
+        if let Some(m) = CameraMove::fit(&points, free) {
+            self.browse().camera = Some(m);
+        }
+    }
+
+    /// [`Self::fit`] for the routes found so far of the plan shown. Without
+    /// any nothing moves.
+    pub fn fit_plan(&self, free: ScreenRect) {
+        self.browse().camera = Some(CameraMove::FitPlan { free });
+    }
+
+    /// The ground at a screen point as of the last frame; `None` above the
+    /// horizon and before the first frame. Never waits for the render thread.
+    pub fn point_at(&self, x: f32, y: f32) -> Option<GeoPoint> {
+        let camera = *self.seen();
+        if camera.width == 0 || camera.height == 0 {
+            return None;
+        }
+        Some(unproject(camera.screen_to_world([x, y])?).into())
+    }
+
+    /// The pin (the first one shown before the others), else the place name
+    /// or icon, within 8 logical px of a screen point, as of the last frame.
+    /// Nothing while a trip runs. Waits for the frame being drawn: never
+    /// call it on the UI thread.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<MapHit> {
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let inner = self.lock();
+        if inner.drive.driving {
+            return None;
+        }
+        let slop = TAP_SLOP_PX * inner.camera.effective_pixel_ratio() as f32;
+        if let Some(index) = inner.browse.pin_at(&inner.camera, [x, y], slop) {
+            return Some(MapHit::Pin { index });
+        }
+        let renderer = inner.gpu.as_ref()?.renderer.as_ref()?;
+        let label = browse::map_label(renderer.label_at([x, y], slop)?);
+        Some(MapHit::Label { label })
     }
 
     /// Whether the camera follows the trip's puck (as of the last frame).
@@ -666,9 +823,10 @@ impl MapView {
     }
 
     /// The camera center: the search reference without a fix, and where a
-    /// simulated trip starts. Never logged.
+    /// simulated trip starts, as of the last frame. Never logged; never
+    /// waits for the render thread.
     pub fn center(&self) -> GeoPoint {
-        let center = self.lock().camera.pose().center;
+        let center = self.seen().pose().center;
         GeoPoint::from(unproject(center))
     }
 
@@ -676,13 +834,13 @@ impl MapView {
     /// velocity (`vx`, `vy`) in px/s and slows down. A slow release stops
     /// any motion. Queued for the next frame.
     pub fn fling(&self, vx: f32, vy: f32) {
-        self.input().motion = Some(MotionRequest::Fling([vx, vy]));
+        self.gesture().motion = Some(MotionRequest::Fling([vx, vy]));
     }
 
     /// Finger down: stops a fling or zoom animation. Queued for the next
     /// frame; cancels a fling or zoom queued before it.
     pub fn stop_motion(&self) {
-        self.input().motion = Some(MotionRequest::Stop);
+        self.gesture().motion = Some(MotionRequest::Stop);
     }
 
     /// Frame timing for the debug overlay. Never waits for the render
@@ -727,32 +885,83 @@ impl MapView {
 }
 
 impl Inner {
+    /// The surface's size, so the next frame moves the camera for it.
+    fn set_camera_size(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.camera.width = width;
+            self.camera.height = height;
+        }
+    }
+
+    fn ease_to(&mut self, to: CameraPose) {
+        self.motion.ease_to(&self.camera, to, CAMERA_EASE_S);
+        self.easing = Some(to);
+    }
+
+    /// A frame without a trip: starts the queued camera move and takes the
+    /// browsing overlay. Returns whether that overlay needs a frame.
+    fn browse_step(&mut self, position: Option<Position>) -> bool {
+        self.browse.refresh_plan();
+        if self.camera.width > 0
+            && self.camera.height > 0
+            && let Some(m) = self.next_move.take()
+        {
+            // From where a running move ends: its half-way zoom, bearing and
+            // pitch are nobody's choice.
+            let base = self.easing.unwrap_or(self.camera.pose());
+            let at = position.as_ref().map(|p| p.pos);
+            if let Some(to) = self.browse.target(m, &self.camera, base, at) {
+                if browse::is_far(&self.camera, &to) {
+                    self.motion.stop();
+                    self.easing = None;
+                    self.camera.set_pose(to);
+                } else {
+                    self.ease_to(to);
+                }
+            }
+        }
+        let style = if self.dark { &self.night } else { &self.day };
+        self.browse.step(
+            &self.camera,
+            self.dark,
+            &style.labels,
+            position,
+            &mut self.overlay,
+        )
+    }
+
+    /// Hands the browsing overlay to a renderer just made. A trip's comes
+    /// with every frame.
+    fn renew_overlay(&mut self) {
+        if !self.drive.driving {
+            let style = if self.dark { &self.night } else { &self.day };
+            let overlay = self.browse.overlay(&self.camera, self.dark, &style.labels);
+            self.overlay = Some(overlay);
+        }
+    }
+
     /// Takes this frame's trip `frame` (`None`: no trip) and moves the
     /// follow camera by `dt_s`. Returns whether another frame is needed for
     /// the trip: the puck moves or settles, or the follow camera has not
     /// reached its pose.
-    fn drive_step(
-        &mut self,
-        frame: Option<DriveFrame>,
-        recenter: bool,
-        now_nanos: i64,
-        dt_s: f64,
-    ) -> bool {
+    fn drive_step(&mut self, frame: Option<DriveFrame>, now_nanos: i64, dt_s: f64) -> bool {
         let Some(frame) = frame else {
             if self.drive.driving {
                 // The trip ended: back to browsing, north up and flat.
                 self.drive = DriveMode::default();
-                self.overlay = Some(MapOverlay::default());
                 self.detail = Detail::Browsing;
                 let to = CameraPose {
                     bearing_deg: 0.0,
                     pitch_deg: 0.0,
                     ..self.camera.pose()
                 };
-                self.motion.ease_to(&self.camera, to, TRIP_END_EASE_S);
+                self.ease_to(to);
             }
             return false;
         };
+        self.browse.hide();
+        // The only camera move of a trip; the others are dropped.
+        let recenter = matches!(self.next_move.take(), Some(CameraMove::Recenter));
         if !self.drive.driving {
             self.drive.driving = true;
             self.detail = Detail::Driving;
@@ -851,6 +1060,8 @@ impl Inner {
         };
         attached.configure(&gpu.device);
         self.surface = Some(attached);
+        self.set_camera_size(width, height);
+        self.renew_overlay();
         Ok(())
     }
 
@@ -883,6 +1094,7 @@ impl Inner {
             ));
             s.configure(&gpu.device);
         }
+        self.renew_overlay();
     }
 
     /// Whether a frame can be left undrawn: the screen shows the current
@@ -900,7 +1112,7 @@ impl Inner {
     /// Draws one frame into the attached surface, if any.
     ///
     /// `changed` tells whether gestures changed the camera or the trip's
-    /// overlay changed this frame.
+    /// or browsing overlay changed this frame.
     fn draw(&mut self, changed: bool) -> Drawn {
         if self.gpu_errors.take_fatal() {
             self.recover_device();
@@ -1733,6 +1945,576 @@ mod tests {
             let cam = camera(&m);
             assert!((back.x - cam.center.x).abs() < 1e-12);
             assert!((back.y - cam.center.y).abs() < 1e-12);
+        }
+    }
+
+    /// The map without a trip: position, pins, routes, camera moves, taps.
+    mod browse_mode {
+        use super::*;
+        use crate::nav::tests::{JAUDE, NORTH_OF_JAUDE, STATION, bounded, fix_at, nav};
+        use crate::plan::PlanState;
+        use crate::search::PlaceIcon;
+        use brumie_core::geo::{LonLat, WorldPoint, project};
+        use brumie_core::style::{NAV_VIOLET, NAV_VIOLET_NIGHT};
+
+        const FRAME_NS: i64 = 16_000_000;
+        const FREE: ScreenRect = ScreenRect {
+            left: 100.0,
+            top: 20.0,
+            right: 400.0,
+            bottom: 180.0,
+        };
+        const FREE_CENTER: [f32; 2] = [250.0, 100.0];
+
+        fn world(p: GeoPoint) -> WorldPoint {
+            project(LonLat {
+                lon: p.lon,
+                lat: p.lat,
+            })
+        }
+
+        /// `m` meters north of Jaude.
+        fn north(m: f64) -> GeoPoint {
+            GeoPoint {
+                lat: JAUDE.lat + m / 111_195.0,
+                ..JAUDE
+            }
+        }
+
+        fn on_screen(m: &MapView, p: GeoPoint) -> [f32; 2] {
+            camera(m).world_to_screen(world(p)).expect("on screen")
+        }
+
+        fn assert_at(at: [f32; 2], want: [f32; 2], within: f32) {
+            assert!(
+                (at[0] - want[0]).abs() <= within && (at[1] - want[1]).abs() <= within,
+                "off by {} and {} px",
+                at[0] - want[0],
+                at[1] - want[1]
+            );
+        }
+
+        /// A sized map over Jaude at `zoom`, after its first frame.
+        fn map_at(zoom: f64) -> Arc<MapView> {
+            let m = sized_map();
+            {
+                let mut inner = m.lock();
+                inner.camera.center = world(JAUDE);
+                inner.camera.zoom = zoom;
+            }
+            m.step_for_test(0);
+            m
+        }
+
+        /// The overlay made since the last call.
+        fn made(m: &MapView) -> Option<MapOverlay> {
+            m.lock().overlay.take()
+        }
+
+        /// Frames from `t` on for `seconds`; the time after them.
+        fn run(m: &MapView, t: i64, seconds: f64) -> i64 {
+            let n = (seconds * 1e9 / FRAME_NS as f64).ceil() as i64;
+            for i in 0..n {
+                m.step_for_test(t + i * FRAME_NS);
+            }
+            t + n * FRAME_NS
+        }
+
+        fn pin(place: GeoPoint, icon: PlaceIcon) -> MapPin {
+            MapPin { place, icon }
+        }
+
+        /// A plan from Jaude to the station with all its cards.
+        fn full_plan(n: &Arc<Navigator>) -> (Arc<RoutePlan>, PlanState) {
+            let plan = n.plan_routes(Some(JAUDE), STATION).expect("a plan");
+            let state = bounded({
+                let plan = plan.clone();
+                move || {
+                    let mut seen = 0;
+                    loop {
+                        let state = plan.wait_change(seen).expect("routes");
+                        if state.done {
+                            return state;
+                        }
+                        seen = state.version;
+                    }
+                }
+            });
+            (plan, state)
+        }
+
+        #[test]
+        fn setters_never_wait_for_a_frame() {
+            let m = map_at(16.0);
+            let n = nav();
+            let (plan, _) = full_plan(&n);
+            let held = m.lock();
+            let (done, finished) = std::sync::mpsc::channel();
+            let ui = {
+                let (m, n) = (m.clone(), n.clone());
+                std::thread::spawn(move || {
+                    m.set_navigator(Some(n));
+                    m.show_point(Some(JAUDE));
+                    m.show_pins(vec![pin(JAUDE, PlaceIcon::Fuel)]);
+                    m.show_plan(Some(plan), 0, vec!["1 min".into()]);
+                    m.show_plan(None, 0, Vec::new());
+                    m.go_to(JAUDE, FREE);
+                    m.fit(vec![JAUDE, STATION], FREE);
+                    m.fit_plan(FREE);
+                    m.recenter();
+                    done.send((m.center(), m.point_at(200.0, 150.0))).unwrap();
+                })
+            };
+            let (center, at) = finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a browsing method waited for the render lock");
+            drop(held);
+            ui.join().unwrap();
+            for p in [center, at.expect("ground")] {
+                assert!((p.lon - JAUDE.lon).abs() < 1e-6 && (p.lat - JAUDE.lat).abs() < 1e-6);
+            }
+            n.close();
+        }
+
+        #[test]
+        fn go_to_centers_the_point_in_the_free_part() {
+            let m = map_at(14.0);
+            m.go_to(NORTH_OF_JAUDE, FREE);
+            assert!(m.step_for_test(0), "it eases");
+            assert!(m.camera_zoom() < 16.0);
+            let t = run(&m, FRAME_NS, 1.0);
+            assert_at(on_screen(&m, NORTH_OF_JAUDE), FREE_CENTER, 2.0);
+            assert_eq!(m.camera_zoom(), 16.0);
+            assert!(!m.step_for_test(t), "arrived");
+            // A closer zoom, the bearing and the pitch stay.
+            m.zoom_by(4.0, 200.0, 150.0);
+            m.rotate_by(-30.0, 200.0, 150.0);
+            m.tilt_by(40.0);
+            m.go_to(JAUDE, FREE);
+            run(&m, t, 1.0);
+            assert_at(on_screen(&m, JAUDE), FREE_CENTER, 2.0);
+            assert!((m.camera_zoom() - 18.0).abs() < 1e-6);
+            assert!((m.camera_bearing() - 30.0).abs() < 1e-6);
+            assert!((m.camera_pitch() - 40.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn go_to_waits_for_a_size_and_ignores_bad_points() {
+            let m = map();
+            let start = m.camera_zoom();
+            m.go_to(JAUDE, FREE);
+            assert!(!m.step_for_test(0));
+            assert_eq!(m.camera_zoom(), start);
+            m.lock().set_camera_size(400, 300);
+            run(&m, 0, 1.0);
+            assert_at(on_screen(&m, JAUDE), FREE_CENTER, 2.0);
+            let before = camera(&m);
+            let bad = GeoPoint {
+                lon: f64::NAN,
+                ..JAUDE
+            };
+            m.go_to(bad, FREE);
+            m.fit(vec![bad], FREE);
+            m.fit(Vec::new(), FREE);
+            m.fit_plan(FREE);
+            assert!(!m.step_for_test(2_000_000_000));
+            assert_eq!(camera(&m), before);
+        }
+
+        #[test]
+        fn far_go_to_jumps() {
+            let m = map_at(14.0);
+            let far = north(100_000.0);
+            m.go_to(far, FREE);
+            assert!(!m.step_for_test(0), "there: no more frames");
+            assert_at(on_screen(&m, far), FREE_CENTER, 2.0);
+            assert_eq!(m.camera_zoom(), 16.0);
+        }
+
+        #[test]
+        fn fit_shows_every_point() {
+            let m = map_at(12.0);
+            m.fit(vec![STATION, NORTH_OF_JAUDE, JAUDE], FREE);
+            run(&m, 0, 1.0);
+            for p in [STATION, NORTH_OF_JAUDE, JAUDE] {
+                let [x, y] = on_screen(&m, p);
+                assert!((FREE.left..=FREE.right).contains(&x));
+                assert!((FREE.top..=FREE.bottom).contains(&y));
+            }
+            // One point: no closer than zoom 17.
+            m.fit(vec![JAUDE], FREE);
+            run(&m, 2_000_000_000, 1.0);
+            assert_eq!(m.camera_zoom(), 17.0);
+        }
+
+        #[test]
+        fn recenter_without_a_trip_goes_to_the_position() {
+            let m = map_at(13.0);
+            let n = nav();
+            m.set_navigator(Some(n.clone()));
+            m.rotate_by(40.0, 200.0, 150.0);
+            m.tilt_by(30.0);
+            m.step_for_test(0);
+            let before = camera(&m);
+            m.recenter();
+            assert!(!m.step_for_test(FRAME_NS), "no position: nothing to do");
+            assert_eq!(camera(&m), before);
+            n.on_fix(fix_at(NORTH_OF_JAUDE, 0.0));
+            assert!(!m.step_for_test(FRAME_NS), "forgotten, not late");
+            m.recenter();
+            assert!(m.step_for_test(2 * FRAME_NS));
+            run(&m, 3 * FRAME_NS, 1.0);
+            assert_at(on_screen(&m, NORTH_OF_JAUDE), [200.0, 150.0], 1.0);
+            assert_eq!(m.camera_zoom(), 15.0);
+            assert_eq!((m.camera_bearing(), m.camera_pitch()), (0.0, 0.0));
+            n.close();
+        }
+
+        #[test]
+        fn gesture_stops_a_camera_move() {
+            let gestures: [fn(&MapView); 6] = [
+                |m| m.pan(5.0, 0.0, 200.0, 150.0),
+                |m| m.zoom_by(1.1, 200.0, 150.0),
+                |m| m.rotate_by(3.0, 200.0, 150.0),
+                |m| m.tilt_by(3.0),
+                |m| m.stop_motion(),
+                |m| m.fling(1.0, 0.0),
+            ];
+            for gesture in gestures {
+                // While it runs.
+                let m = map_at(15.0);
+                m.go_to(NORTH_OF_JAUDE, FREE);
+                let t = run(&m, 0, 0.2);
+                gesture(&m);
+                assert!(!m.step_for_test(t), "stopped");
+                let held = camera(&m);
+                assert!(!m.step_for_test(t + FRAME_NS));
+                assert_eq!(camera(&m), held);
+                // Before it started.
+                m.go_to(JAUDE, FREE);
+                gesture(&m);
+                assert!(!m.step_for_test(t + 2 * FRAME_NS), "never starts");
+                // A move after the gesture runs.
+                gesture(&m);
+                m.go_to(JAUDE, FREE);
+                assert!(m.step_for_test(t + 3 * FRAME_NS));
+            }
+        }
+
+        #[test]
+        fn a_new_move_goes_on_from_where_the_last_one_ends() {
+            let m = map_at(13.0);
+            m.go_to(NORTH_OF_JAUDE, FREE);
+            let t = run(&m, 0, 0.1);
+            m.recenter(); // no position: the first move goes on
+            m.step_for_test(t);
+            m.go_to(JAUDE, FREE);
+            run(&m, t + FRAME_NS, 1.0);
+            assert_at(on_screen(&m, JAUDE), FREE_CENTER, 2.0);
+            assert_eq!(m.camera_zoom(), 16.0);
+        }
+
+        #[test]
+        fn trip_hides_the_browsing_overlay_and_gives_it_back() {
+            let m = map_at(15.0);
+            let n = nav();
+            let (plan, state) = full_plan(&n);
+            m.set_navigator(Some(n.clone()));
+            n.on_fix(fix_at(JAUDE, 0.0));
+            m.show_point(Some(STATION));
+            m.show_pins(vec![pin(JAUDE, PlaceIcon::Parking)]);
+            let tags: Vec<String> = state.cards.iter().map(|_| "4 min".into()).collect();
+            m.show_plan(Some(plan.clone()), 0, tags.clone());
+            m.step_for_test(FRAME_NS);
+            let browsing = |o: &MapOverlay| {
+                assert!(o.puck.is_none() && o.position.is_some());
+                assert_eq!(o.pin, Some(world(STATION)));
+                assert_eq!(o.pins.len(), 1);
+                assert!(!o.lines.is_empty());
+                assert_eq!(o.tags.len(), tags.len());
+            };
+            browsing(&made(&m).expect("shown"));
+            assert_eq!(
+                m.hit_test(200.0, 150.0),
+                Some(MapHit::Pin { index: 0 }),
+                "the pin at the center"
+            );
+
+            n.start_trip(plan.route(0).expect("a route"), false)
+                .expect("starts");
+            n.on_fix(fix_at(JAUDE, 0.0));
+            m.go_to(STATION, FREE);
+            let t = run(&m, 2 * FRAME_NS, 0.5);
+            let trip = made(&m).expect("the trip's");
+            assert!(trip.puck.is_some() && trip.position.is_none());
+            assert!(trip.pins.is_empty() && trip.tags.is_empty());
+            assert!(m.is_following(), "go_to does nothing during a trip");
+            assert_eq!(m.hit_test(200.0, 150.0), None);
+
+            n.end_trip();
+            m.step_for_test(t);
+            browsing(&made(&m).expect("back"));
+            n.close();
+        }
+
+        /// Also when nothing but the trip changed: its overlay must go.
+        #[test]
+        fn trip_end_brings_an_unchanged_overlay_back() {
+            let m = map_at(15.0);
+            let n = nav();
+            let (plan, _) = full_plan(&n);
+            m.set_navigator(Some(n.clone()));
+            n.on_fix(fix_at(JAUDE, 0.0));
+            m.step_for_test(FRAME_NS);
+            n.start_trip(plan.route(0).expect("a route"), false)
+                .expect("starts");
+            let t = run(&m, 2 * FRAME_NS, 0.1);
+            assert!(!made(&m).expect("the trip's").lines.is_empty());
+            n.end_trip();
+            m.step_for_test(t);
+            let o = made(&m).expect("the browsing one");
+            assert!(o.lines.is_empty() && o.position.is_some());
+            n.close();
+        }
+
+        /// A camera move asked for as the trip ends.
+        #[test]
+        fn go_to_right_after_a_trip_is_flat() {
+            let m = map_at(15.0);
+            let n = nav();
+            let (plan, _) = full_plan(&n);
+            m.set_navigator(Some(n.clone()));
+            n.start_trip(plan.route(0).expect("a route"), false)
+                .expect("starts");
+            n.on_fix(fix_at(JAUDE, 0.0));
+            let t = run(&m, FRAME_NS, 1.0);
+            assert!(m.camera_pitch() > 30.0);
+            n.end_trip();
+            m.go_to(JAUDE, FREE);
+            run(&m, t, 1.0);
+            assert_at(on_screen(&m, JAUDE), FREE_CENTER, 2.0);
+            assert_eq!((m.camera_bearing(), m.camera_pitch()), (0.0, 0.0));
+            n.close();
+        }
+
+        #[test]
+        fn still_position_draws_no_frame() {
+            let m = map_at(16.0);
+            let n = nav();
+            m.set_navigator(Some(n.clone()));
+            assert!(made(&m).is_some(), "the first frame's");
+            let mut t = 0;
+            let mut frame = || {
+                t += FRAME_NS;
+                assert!(!m.step_for_test(t), "no frame after this one");
+                made(&m)
+            };
+            assert!(frame().is_none(), "nothing to show");
+            let mut fix = fix_at(JAUDE, 0.0);
+            n.on_fix(fix);
+            let dot = frame().expect("a dot").position.expect("a dot");
+            assert!(dot.fresh && dot.pos == world(JAUDE));
+            n.on_fix(fix);
+            assert!(frame().is_none(), "the same fix");
+            // About 0.6 logical px, then 0.6 more: small steps add up.
+            n.on_fix(fix_at(north(1.0), 0.0));
+            assert!(frame().is_none(), "under 1 px");
+            n.on_fix(fix_at(north(2.0), 0.0));
+            assert!(frame().is_some(), "over 1 px from the dot drawn");
+            n.on_fix(fix_at(north(20.0), 0.0));
+            assert!(frame().is_some(), "20 m further");
+            // The accuracy disc: at its smallest up to about 42 m.
+            fix = fix_at(north(20.0), 0.0);
+            fix.accuracy_m = Some(12.0);
+            n.on_fix(fix);
+            assert!(frame().is_none(), "the same disc");
+            fix.accuracy_m = Some(100.0);
+            n.on_fix(fix);
+            assert!(frame().is_some(), "a wider disc");
+            n.advance_clock_ms(31_000);
+            let old = frame().expect("an old fix is grey").position.unwrap();
+            assert!(!old.fresh);
+            assert!(frame().is_none());
+            n.close();
+            assert!(frame().expect("gone").position.is_none());
+        }
+
+        #[test]
+        fn same_content_draws_no_frame() {
+            let m = map_at(16.0);
+            made(&m);
+            let show = |m: &MapView, icon| {
+                m.show_point(Some(JAUDE));
+                m.show_pins(vec![pin(STATION, icon)]);
+                m.show_plan(None, 0, Vec::new());
+                m.step_for_test(0);
+                made(m)
+            };
+            let o = show(&m, PlaceIcon::Pharmacy).expect("new");
+            assert_eq!(o.nav_color, NAV_VIOLET);
+            assert_eq!(o.pins[0].color.0, [0x2E, 0x8B, 0x57, 0xFF]);
+            assert!(show(&m, PlaceIcon::Pharmacy).is_none(), "the same");
+            let o = show(&m, PlaceIcon::Other).expect("another icon");
+            assert_eq!(o.pins[0].color.0, [0x7D, 0x85, 0x90, 0xFF]);
+            m.set_dark(true);
+            m.step_for_test(0);
+            assert_eq!(made(&m).expect("night").nav_color, NAV_VIOLET_NIGHT);
+            m.show_point(None);
+            m.show_pins(Vec::new());
+            m.step_for_test(0);
+            let o = made(&m).expect("cleared");
+            assert!(o.pin.is_none() && o.pins.is_empty());
+            m.step_for_test(0);
+            assert!(made(&m).is_none());
+        }
+
+        #[test]
+        fn plan_shows_its_cards_as_they_come() {
+            use brumie_host::{Gate, WorkerOptions};
+            let gate = Gate::closed();
+            let options = WorkerOptions {
+                urgent_gate: Some(gate.clone()),
+                ..WorkerOptions::default()
+            };
+            let n = Navigator::with_options(PackHandle::test_fixture(), options);
+            let plan = n.plan_routes(Some(JAUDE), STATION).expect("a plan");
+            let m = map_at(14.0);
+            m.show_plan(Some(plan.clone()), 0, Vec::new());
+            m.fit_plan(FREE);
+            m.step_for_test(0);
+            assert!(made(&m).expect("a new plan").lines.is_empty());
+            gate.open();
+            let cards = bounded({
+                let plan = plan.clone();
+                move || {
+                    let mut state = plan.wait_change(0).expect("routes");
+                    while !state.done {
+                        state = plan.wait_change(state.version).expect("routes");
+                    }
+                    state.cards.len()
+                }
+            });
+            m.step_for_test(0);
+            let o = made(&m).expect("the cards");
+            assert!(o.lines.len() >= cards && o.tags.is_empty());
+            m.step_for_test(0);
+            assert!(made(&m).is_none(), "no new card, still camera");
+            // The same plan with tags, then another card on top.
+            let tags: Vec<String> = (0..cards).map(|i| format!("{i} min")).collect();
+            for selected in [0, cards as u32 - 1] {
+                m.show_plan(Some(plan.clone()), selected, tags.clone());
+                m.step_for_test(0);
+                let o = made(&m);
+                if let Some(o) = o {
+                    assert_eq!(o.tags.last().unwrap().text, format!("{selected} min"));
+                } else {
+                    assert_eq!(cards, 1, "another card is a change");
+                }
+            }
+            // A moved camera cuts the lines anew.
+            m.fit_plan(FREE);
+            run(&m, 0, 1.0);
+            assert!(made(&m).is_some());
+            for p in [JAUDE, STATION] {
+                let [x, y] = on_screen(&m, p);
+                assert!((FREE.left..=FREE.right).contains(&x));
+                assert!((FREE.top..=FREE.bottom).contains(&y));
+            }
+            m.show_plan(None, 0, Vec::new());
+            m.step_for_test(2_000_000_000);
+            assert!(made(&m).expect("cleared").lines.is_empty());
+            n.close();
+        }
+
+        /// The map may hold a plan's last handle: dropping it, queued or
+        /// shown, cancels the search and holds none of the map's locks.
+        #[test]
+        fn dropping_the_last_handle_of_a_plan_is_safe() {
+            let m = map_at(14.0);
+            let n = nav();
+            let m2 = m.clone();
+            bounded(move || {
+                for shown in [false, true] {
+                    let plan = n.plan_routes(Some(JAUDE), STATION).expect("a plan");
+                    let weak = Arc::downgrade(&plan);
+                    m2.show_plan(Some(plan), 0, Vec::new());
+                    if shown {
+                        m2.step_for_test(0);
+                    }
+                    m2.show_plan(None, 0, Vec::new());
+                    m2.step_for_test(0);
+                    assert!(weak.upgrade().is_none(), "nobody holds it");
+                }
+                n.close();
+            });
+            assert!(m.hit_test(0.0, 0.0).is_none());
+        }
+
+        #[test]
+        fn a_new_renderer_gets_the_overlay_again() {
+            let m = map_at(16.0);
+            m.show_point(Some(JAUDE));
+            m.step_for_test(0);
+            made(&m);
+            m.lock().renew_overlay();
+            assert_eq!(made(&m).expect("again").pin, Some(world(JAUDE)));
+        }
+
+        #[test]
+        fn hit_test_finds_the_top_pin() {
+            let m = map_at(16.0);
+            let east = |px: f64| GeoPoint {
+                lon: JAUDE.lon + px / 2.75 / (256.0 * 65_536.0) * 360.0,
+                ..JAUDE
+            };
+            m.show_pins(vec![
+                pin(east(5.0), PlaceIcon::Fuel),
+                pin(JAUDE, PlaceIcon::Fuel),
+                pin(east(120.0), PlaceIcon::Parking),
+            ]);
+            assert_eq!(m.hit_test(200.0, 150.0), None, "not drawn yet");
+            m.step_for_test(0);
+            let hit = |x, y| m.hit_test(x, y);
+            let index = |index| Some(MapHit::Pin { index });
+            assert_eq!(hit(200.0, 150.0), index(0));
+            // The head, 21 px x 0.75 above the tip.
+            assert_eq!(hit(200.0, 107.0), index(0));
+            assert_eq!(hit(320.0, 107.0), index(2));
+            // Only the second is within 8 logical px (22 px) of its edge.
+            assert_eq!(hit(150.0, 130.0), index(1));
+            assert_eq!(hit(145.0, 130.0), None);
+            assert_eq!(hit(200.0, 180.0), None, "below the tip");
+            assert_eq!(hit(f32::NAN, 150.0), None);
+        }
+
+        #[test]
+        fn only_the_first_pins_are_shown() {
+            let m = map_at(16.0);
+            m.show_pins(vec![pin(JAUDE, PlaceIcon::Fuel); MAX_PINS + 1]);
+            m.step_for_test(0);
+            assert_eq!(made(&m).expect("pins").pins.len(), MAX_PINS);
+        }
+
+        #[test]
+        fn point_above_the_horizon_is_none() {
+            let m = sized_map();
+            assert_eq!(m.point_at(200.0, 150.0), None, "no frame yet");
+            m.tilt_by(60.0);
+            m.step_for_test(0);
+            // The camera keeps the horizon off the screen: its top edge
+            // still shows ground, half a screen higher is sky.
+            assert!(m.point_at(200.0, 0.0).is_some());
+            assert_eq!(m.point_at(200.0, -150.0), None);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(m.point_at(bad, 200.0), None);
+                assert_eq!(m.point_at(200.0, bad), None);
+            }
+            m.tilt_by(-60.0);
+            m.step_for_test(FRAME_NS);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(m.point_at(bad, 200.0), None);
+                assert_eq!(m.point_at(200.0, bad), None);
+            }
         }
     }
 

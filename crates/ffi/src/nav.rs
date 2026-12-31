@@ -374,7 +374,6 @@ pub(crate) struct DriveFrame {
 }
 
 /// Where the phone is, from its latest fix.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the map's position dot"))]
 pub(crate) struct Position {
     pub pos: LonLat,
     pub accuracy_m: f32,
@@ -738,7 +737,6 @@ impl Navigator {
 
     /// The latest fix, fresh or not; `None` before the first and once
     /// closed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the map's position dot"))]
     pub(crate) fn position(&self) -> Option<Position> {
         let s = self.lock();
         s.last_fix.map(|f| Position {

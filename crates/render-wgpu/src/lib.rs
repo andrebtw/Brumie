@@ -9,7 +9,9 @@ pub mod tessellate;
 mod text;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
-pub use overlay::{MapOverlay, PlacePin, PositionDot, Puck, RouteTag};
+pub use overlay::{
+    MIN_ACCURACY_RADIUS_PX, MapOverlay, PlacePin, PositionDot, Puck, RouteTag, place_pin_box,
+};
 pub use prep::{PREP_RESULTS_CAP, PrepJob, PreparedTile, TilePrep};
 pub use tessellate::{
     Casing, DrawRange, MAX_OVERLAY_POINTS, MAX_OVERLAY_RUNS, MESH_EXTENT, OverlayLine,

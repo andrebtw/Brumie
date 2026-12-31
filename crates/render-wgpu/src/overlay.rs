@@ -155,8 +155,9 @@ const PLACE_PIN_SIZE: f32 = 0.75;
 
 const DOT_RADIUS_PX: f32 = 12.0;
 const DOT_BORDER_PX: f32 = 4.5;
-/// The smallest accuracy disc: 9 px of it show beyond the dot's border.
-const MIN_ACCURACY_RADIUS_PX: f32 = DOT_RADIUS_PX + DOT_BORDER_PX + 9.0;
+/// The smallest accuracy disc's radius, in logical px: 9 px of it show beyond
+/// the dot's border.
+pub const MIN_ACCURACY_RADIUS_PX: f32 = DOT_RADIUS_PX + DOT_BORDER_PX + 9.0;
 /// 18 % opacity.
 const ACCURACY_ALPHA: u8 = 46;
 /// The dot when the fix is old.
@@ -322,6 +323,21 @@ pub(crate) fn place_pins_mesh(camera: &Camera, pins: &[PlacePin]) -> TileMesh {
     mesh
 }
 
+/// Screen bounds `[x0, y0, x1, y1]` of a [`PlacePin`] at `p`, border
+/// included; `None` when it is behind the camera.
+#[must_use]
+pub fn place_pin_box(camera: &Camera, p: WorldPoint) -> Option<[f32; 4]> {
+    let [x, y] = camera.world_to_screen(p)?;
+    let k = camera.effective_pixel_ratio() as f32 * PLACE_PIN_SIZE;
+    let half = (PIN_HALF_WIDTH_PX + PIN_BORDER_PX) * k;
+    Some([
+        x - half,
+        y - PIN_HEAD_PX * k - half,
+        x + half,
+        y + PIN_BORDER_PX * k,
+    ])
+}
+
 /// The destination pin at `p` in screen px (upright, tip at the point), or an
 /// empty mesh when it is behind the camera.
 pub(crate) fn pin_mesh(camera: &Camera, p: WorldPoint, fill: Rgba) -> TileMesh {
@@ -413,6 +429,37 @@ mod tests {
             .filter(|v| v.color == NAV_VIOLET.0)
             .map(|v| v.pos)
             .collect()
+    }
+
+    #[test]
+    fn place_pin_box_holds_the_pin() {
+        let mut cam = camera(0.0, 0.0);
+        cam.pixel_ratio = 2.0;
+        let pin = PlacePin {
+            pos: cam.center,
+            color: NAV_VIOLET,
+        };
+        let mesh = place_pins_mesh(&cam, &[pin]);
+        let want = mesh.vertices.iter().fold(
+            [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ],
+            |b, v| {
+                [
+                    b[0].min(v.pos[0]),
+                    b[1].min(v.pos[1]),
+                    b[2].max(v.pos[0]),
+                    b[3].max(v.pos[1]),
+                ]
+            },
+        );
+        let got = place_pin_box(&cam, pin.pos).expect("in view");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1.0, "{got:?} for {want:?}");
+        }
     }
 
     #[test]

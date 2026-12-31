@@ -3,6 +3,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod browse;
 mod gpu_errors;
 mod map;
 mod nav;
@@ -15,6 +16,7 @@ mod stats;
 #[cfg(target_os = "android")]
 mod windows;
 
+pub use browse::{MapHit, MapPin};
 pub use gpu_errors::{GpuErrorKind, GpuErrors, install};
 pub use map::{MapError, MapView};
 pub use nav::{
