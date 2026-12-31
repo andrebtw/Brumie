@@ -20,6 +20,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,6 +110,25 @@ private fun Lanes(lanes: List<LaneInfo>) {
                 laneGlyphs(lane.directions).forEach { drawGlyph(it, color, 2.5.dp.toPx()) }
             }
         }
+    }
+}
+
+/** What went wrong, for a short time; a screen reader says it when it shows. */
+@Composable
+internal fun TripNotice(text: String, colors: DriveColors, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.testTag("trip_notice").semantics(mergeDescendants = true) {
+            liveRegion = LiveRegionMode.Polite
+        },
+        shape = RoundedCornerShape(15.dp),
+        color = colors.panel,
+        contentColor = colors.text,
+    ) {
+        Text(
+            text,
+            Modifier.padding(horizontal = 13.5.dp, vertical = 9.dp),
+            style = driveText(16.5.sp),
+        )
     }
 }
 

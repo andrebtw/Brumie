@@ -67,6 +67,8 @@
     <string name="drive_not_recorded">Trajet non enregistré</string>
     <string name="toll_allowed">Péages autorisés</string>
     <string name="toll_avoided">Péages évités</string>
+    <string name="toll_failed_without">Aucun itinéraire sans péage.</string>
+    <string name="toll_failed_with">Aucun itinéraire avec péage.</string>
     <string name="speed_limit">Vitesse limitée à %1$d km/h</string>
     <string name="sim_switch">Trajet simulé</string>
     <string name="sim_speed">Temps ×%1$d</string>

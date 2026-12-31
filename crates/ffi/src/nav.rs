@@ -1618,6 +1618,101 @@ pub(crate) mod tests {
         n.close();
     }
 
+    /// Every turn of a trip, and the one after it, down to the arrival.
+    #[test]
+    fn then_turn_is_the_one_after_the_next() {
+        let n = nav();
+        let route = planned(&n);
+        n.start_trip(route.clone(), false).expect("starts");
+        let maneuvers = &route.route.maneuvers;
+        let length: f64 = route.length_m();
+        let (mut d, mut turns, mut last) = (5.0, 0, None);
+        while d < length - 40.0 {
+            let (p, bearing) = along(&route.route.shape, d);
+            n.advance_clock_ms(1000);
+            n.on_fix(fix_at(p, bearing));
+            let s = n.snapshot().expect("a trip");
+            let i = n.lock().trip.as_ref().unwrap().view.state().maneuver;
+            let i = i.expect("a maneuver ahead") as usize;
+            assert_eq!(s.turn, Some(TurnInfo::from(&maneuvers[i])));
+            assert_eq!(s.then_turn, maneuvers.get(i + 1).map(TurnInfo::from));
+            if s.then_turn.is_some() {
+                assert_eq!(s.then_distance_m, maneuvers[i].distance_to_next_m);
+                turns += 1;
+            } else {
+                assert_eq!(s.then_distance_m, 0.0);
+                last = s.turn;
+            }
+            d += 10.0;
+        }
+        assert!(turns > 0);
+        // Nothing comes after the arrival.
+        assert_eq!(last.expect("the last leg").kind, TurnKind::Arrive);
+        n.close();
+    }
+
+    /// 0: the exit is not known. The app then says no number.
+    #[test]
+    fn roundabout_without_an_exit_number_keeps_0() {
+        let turn = TurnInfo::from(&Maneuver {
+            kind: ManeuverKind::Roundabout,
+            shape_index: 3,
+            distance_to_next_m: 100.0,
+            street: String::new(),
+            road_ref: "D 941".into(),
+            roundabout_exit: 0,
+            lanes: Vec::new(),
+            edge_index: 2,
+            toward: String::new(),
+        });
+        assert_eq!((turn.kind, turn.roundabout_exit), (TurnKind::Roundabout, 0));
+        assert_eq!(turn.road_ref, "D 941");
+    }
+
+    /// Off at a junction whose wrong exits have their routes already.
+    #[test]
+    fn ready_switch_takes_0_ms() {
+        use brumie_core::nav::{is_decision, wrong_exits};
+        use brumie_core::routing::{Graph, SearchScratch as Search, route_from_edge};
+        let n = nav();
+        let route = planned(&n);
+        let r = &route.route;
+        let src = n.pack.loaded().routing().expect("routing");
+        let m = (r.maneuvers.iter())
+            .position(|m| is_decision(m.kind))
+            .expect("a turn");
+        let junction_m: f64 = r.maneuvers[..m].iter().map(|m| m.distance_to_next_m).sum();
+        let exit = wrong_exits(&mut Graph::new(&src), r, m as u32)[0];
+        let wrong = route_from_edge(
+            &src,
+            exit,
+            STATION.into(),
+            RouteType::Fastest,
+            RouteOptions::ALLOW_ALL,
+            &mut Search::new(),
+        )
+        .expect("a route from the wrong exit");
+
+        n.start_trip(route.clone(), false).expect("starts");
+        // To 50 m before the junction, 10 m each second.
+        let steps = ((junction_m - 50.0).max(0.0) / 10.0) as u32;
+        for i in 0..=steps {
+            let (p, bearing) = along(&r.shape, f64::from(i) * 10.0);
+            n.advance_clock_ms(1000);
+            n.on_fix(fix_at(p, bearing));
+        }
+        assert_eq!(n.snapshot().expect("a trip").last_reroute_ms, None);
+        spin_until(|| n.lock().trip.as_ref().unwrap().view.state().ready_routes > 0);
+        for d in [30.0, 40.0, 50.0] {
+            let (p, bearing) = along(&wrong.shape, d);
+            n.advance_clock_ms(if d == 30.0 { 8000 } else { 1000 });
+            n.on_fix(fix_at(p, bearing));
+        }
+        let s = n.snapshot().expect("a trip");
+        assert_eq!((s.generation, s.last_reroute_ms), (1, Some(0)));
+        n.close();
+    }
+
     #[test]
     fn drive_frame_follows_the_trip() {
         use brumie_core::geo::project;

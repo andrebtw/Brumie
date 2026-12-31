@@ -16,8 +16,6 @@ use brumie_render_wgpu::MapOverlay;
 
 use brumie_host::sim::{GpsQuality, SimCar, SimTurn, TIME_SPEEDS};
 
-/// Simulated seconds a finished path still delivers fixes, for arrival.
-const FINISH_GRACE_S: u64 = 5;
 /// Real seconds the clock runs on after the car stops (the puck's blend
 /// has a 0.25 s time constant).
 const SETTLE_S: f64 = 2.0;
@@ -155,8 +153,6 @@ pub struct Drive {
     /// Index in [`TIME_SPEEDS`].
     speed: usize,
     last_tick: Instant,
-    /// The simulator's clock when its path ended.
-    finished_at_ms: Option<u64>,
     /// Real seconds left to keep the clock running after the car stopped,
     /// so the puck glides to its last place.
     settle_left_s: f64,
@@ -178,7 +174,6 @@ impl Drive {
         Drive {
             view: DriveView::start(route, trip, workers),
             car,
-            finished_at_ms: None,
             settle_left_s: 0.0,
             speed: 0,
             last_tick: now,
@@ -191,14 +186,9 @@ impl Drive {
         self.view.stop(workers);
     }
 
-    /// False once arrived, or once the simulated path ended and its last
-    /// fixes had [`FINISH_GRACE_S`] simulated seconds to arrive (a dead end
-    /// after a missed turn never arrives): the car stops moving.
+    /// False once the car stopped for good: see [`SimCar::can_move`].
     pub fn moving(&self) -> bool {
-        self.view.state().status != NavStatus::Arrived
-            && self
-                .finished_at_ms
-                .is_none_or(|t| self.car.now_ms() < t + FINISH_GRACE_S * 1000)
+        self.car.can_move(&self.view.state())
     }
 
     /// True while a frame can still change: the car moves or the puck is
@@ -224,9 +214,6 @@ impl Drive {
         self.settle_left_s = SETTLE_S;
         let speed = f64::from(TIME_SPEEDS[self.speed]);
         let fix = self.car.sim().advance(dt * speed);
-        if self.car.sim().finished() && self.finished_at_ms.is_none() {
-            self.finished_at_ms = Some(self.car.now_ms());
-        }
         let Some(fix) = fix else {
             return false;
         };
@@ -267,8 +254,6 @@ impl Drive {
     pub fn follow(&mut self, src: &dyn RoutingSource) {
         self.car
             .follow(&mut Graph::new(src), self.view.route(), &self.view.state());
-        // A new path: the car moves again, whatever the old one's end was.
-        self.finished_at_ms = None;
         self.settle_left_s = 0.0;
     }
 
@@ -821,7 +806,7 @@ mod tests {
         // A late reroute gives the car a new path: it moves on, and the old
         // path's end does not stop it 5 s later.
         d.follow(&src);
-        assert!(d.moving() && d.finished_at_ms.is_none());
+        assert!(d.moving());
         for _ in 0..100 {
             now += Duration::from_millis(100);
             d.tick(now, &workers);

@@ -69,6 +69,8 @@
     <string name="drive_not_recorded">Trip not recorded</string>
     <string name="toll_allowed">Tolls allowed</string>
     <string name="toll_avoided">Avoiding tolls</string>
+    <string name="toll_failed_without">No route without tolls.</string>
+    <string name="toll_failed_with">No route with tolls.</string>
     <string name="speed_unit" translatable="false">km/h</string>
     <string name="speed_limit">Speed limit %1$d km/h</string>
     <string name="sim_switch">Simulated drive</string>

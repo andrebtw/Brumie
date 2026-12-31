@@ -65,6 +65,10 @@ pub struct DriveView {
     /// The last fix given to the glide: its match, position, status and (for
     /// the extrapolation) speed and time.
     fed: Option<Fed>,
+    /// The distance to the maneuver at that fix, for the follow camera
+    /// (`INFINITY` without one). Held with the puck: a jittering distance
+    /// would move the zoom.
+    maneuver_m: f64,
     /// The last frame's pose and clock, and whether the puck was still
     /// moving between the last two frames (true until two frames are known).
     drawn: Option<(PuckPose, u64)>,
@@ -108,6 +112,7 @@ impl DriveView {
             shown: None,
             pending: false,
             fed: None,
+            maneuver_m: f64::INFINITY,
             drawn: None,
             drawn_moving: false,
         }
@@ -115,7 +120,8 @@ impl DriveView {
 
     /// Matches `fix` (the driver gets every one) and moves the puck's
     /// smoothing to it, except for a standstill fix close to the last one
-    /// the glide got: GPS jitter at a light leaves the puck where it is.
+    /// the glide got: GPS jitter at a light leaves the puck, and the
+    /// distance the follow camera zooms by, where they are.
     pub fn on_fix(&mut self, fix: &Fix, workers: &RoutingWorkers) -> NavState {
         self.last_fix = Some(*fix);
         self.state = self.driver.update(fix, workers);
@@ -147,6 +153,11 @@ impl DriveView {
 
     fn feed(&mut self, fix: &Fix) {
         self.glide.on_fix(&self.state, fix);
+        self.maneuver_m = if self.state.maneuver.is_some() {
+            self.state.distance_to_maneuver_m
+        } else {
+            f64::INFINITY
+        };
         self.fed = Some(Fed {
             along: self.state.matched.map(|m| m.along_m),
             pos: fix.pos,
@@ -288,11 +299,7 @@ impl DriveView {
             } else {
                 0.0
             },
-            distance_to_maneuver_m: if self.state.maneuver.is_some() {
-                self.state.distance_to_maneuver_m
-            } else {
-                f64::INFINITY
-            },
+            distance_to_maneuver_m: self.maneuver_m,
         });
         (overlay, input)
     }
@@ -460,8 +467,8 @@ fn clip_by(
     runs
 }
 
-/// True when the segment `a`-`b` meets the box (slab test). A NaN point
-/// never touches.
+/// True when the segment `a`-`b` meets the box (slab test). A coordinate
+/// that is NaN at one end rules nothing out: the other one decides alone.
 fn segment_touches(a: WorldPoint, b: WorldPoint, lo: WorldPoint, hi: WorldPoint) -> bool {
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     for (p, d, l, h) in [(a.x, b.x - a.x, lo.x, hi.x), (a.y, b.y - a.y, lo.y, hi.y)] {
@@ -481,7 +488,8 @@ fn segment_touches(a: WorldPoint, b: WorldPoint, lo: WorldPoint, hi: WorldPoint)
             }
         }
     }
-    !(t0.is_nan() || t1.is_nan())
+    // Neither is ever NaN: `max` and `min` pass over one.
+    true
 }
 
 #[cfg(test)]
@@ -551,6 +559,34 @@ mod tests {
         assert_eq!(runs.len(), 2, "{runs:?}");
         assert_eq!(runs[0], 0..3);
         assert_eq!(runs[1], 4..7);
+    }
+
+    #[test]
+    fn clip_of_almost_nothing() {
+        let (min, max) = (wp(0.4, 0.4), wp(0.6, 0.6));
+        for margin in [0.0, 0.1] {
+            assert!(clip_runs(&[], min, max, margin).is_empty());
+            assert!(clip_runs(&[wp(0.5, 0.5)], min, max, margin).is_empty());
+        }
+        // Without a margin the edge itself still counts, and nothing past it.
+        let edge = [wp(0.6, 0.1), wp(0.6, 0.9)];
+        assert_eq!(clip_runs(&edge, min, max, 0.0), vec![0..2]);
+        let beside = [wp(0.601, 0.1), wp(0.601, 0.9)];
+        assert!(clip_runs(&beside, min, max, 0.0).is_empty());
+        assert_eq!(clip_runs(&beside, min, max, 0.01), vec![0..2]);
+    }
+
+    /// See [`segment_touches`]: kept rather than cut, unless the other
+    /// coordinate is outside.
+    #[test]
+    fn nan_points_do_not_cut_a_route() {
+        let (min, max) = (wp(0.4, 0.4), wp(0.6, 0.6));
+        let nan = wp(f64::NAN, 0.5);
+        assert_eq!(
+            clip_runs(&[wp(0.5, 0.5), nan, wp(0.5, 0.5)], min, max, 0.0),
+            vec![0..3]
+        );
+        assert!(clip_runs(&[wp(0.5, 0.9), wp(f64::NAN, 0.9)], min, max, 0.0).is_empty());
     }
 
     struct Fixture {
@@ -817,6 +853,92 @@ mod tests {
         let (a, b) = (first.unwrap(), last.unwrap());
         let moved = ((a.lon - b.lon) * k).hypot(a.lat - b.lat) * 111_195.0;
         assert!(moved < 0.5, "the puck moved {moved:.2} m while standing");
+        view.stop(&f.workers);
+    }
+
+    /// `d` metres along `shape`.
+    fn along(shape: &[LonLat], d: f64) -> LonLat {
+        let mut left = d;
+        for w in shape.windows(2) {
+            let k = w[0].lat.to_radians().cos();
+            let (dx, dy) = ((w[1].lon - w[0].lon) * k, w[1].lat - w[0].lat);
+            let len = dx.hypot(dy) * 111_195.0;
+            if left <= len && len > 0.0 {
+                let t = left / len;
+                return LonLat {
+                    lon: w[0].lon + (w[1].lon - w[0].lon) * t,
+                    lat: w[0].lat + (w[1].lat - w[0].lat) * t,
+                };
+            }
+            left -= len;
+        }
+        panic!("past the route's end");
+    }
+
+    /// Where the route has a turn after at least 80 m without one, in metres
+    /// from its start.
+    fn turn_after_a_straight(route: &Route) -> f64 {
+        let mut at = 0.0;
+        for m in &route.maneuvers {
+            if m.distance_to_next_m >= 80.0 {
+                return at + m.distance_to_next_m;
+            }
+            at += m.distance_to_next_m;
+        }
+        panic!("no such turn");
+    }
+
+    #[test]
+    fn jitter_at_a_light_leaves_the_zoom_alone() {
+        let f = fixture();
+        let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
+        let light = turn_after_a_straight(&f.route) - 55.0;
+        let camera = camera_on(project(along(&f.route.shape, light)));
+        let mut seed = 12345u64;
+        let mut first = None;
+        for sec in 0..60u64 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let jitter = ((seed >> 33) as f64 / (1u64 << 31) as f64 * 2.0 - 1.0) * 5.0;
+            let t = 1000 + sec * 1000;
+            let fix = Fix {
+                speed_mps: 0.0,
+                ..fix_at(along(&f.route.shape, light + jitter), t)
+            };
+            view.on_fix(&fix, &f.workers);
+            let (_, input) = view.frame(t, &camera, false, true);
+            let turn_m = input.expect("a puck").distance_to_maneuver_m;
+            assert!((turn_m - 55.0).abs() < 7.0, "{turn_m:.1} m to the turn");
+            let first = *first.get_or_insert(turn_m);
+            assert_eq!(turn_m, first, "the zoom moves at {sec} s");
+            let done = frames_until_settled(&mut view, t + 16, 984);
+            assert!(done.is_some(), "still drawing 1 s after the fix at {sec} s");
+        }
+        view.stop(&f.workers);
+    }
+
+    #[test]
+    fn creeping_car_still_updates_the_distance() {
+        let f = fixture();
+        let mut view = DriveView::start(f.route.clone(), f.trip, &f.workers);
+        let start = turn_after_a_straight(&f.route) - 55.0;
+        let camera = camera_on(project(along(&f.route.shape, start)));
+        let mut distance = |s: u64| {
+            let t = 1000 + s * 1000;
+            let fix = Fix {
+                speed_mps: 0.4,
+                ..fix_at(along(&f.route.shape, start + 0.4 * s as f64), t)
+            };
+            view.on_fix(&fix, &f.workers);
+            let (_, input) = view.frame(t, &camera, false, true);
+            input.expect("a puck").distance_to_maneuver_m
+        };
+        let first = distance(0);
+        // 12 m in 30 s.
+        let last = (1..=30).map(&mut distance).last().unwrap();
+        let crept = first - last;
+        assert!((10.0..=12.5).contains(&crept), "{crept:.1} m closer");
         view.stop(&f.workers);
     }
 

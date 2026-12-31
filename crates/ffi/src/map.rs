@@ -1740,7 +1740,7 @@ mod tests {
     mod drive {
         use super::*;
         use crate::nav::tests::{JAUDE, STATION, along, bounded, fix_at, nav};
-        use crate::nav::{GpsFix, Navigator};
+        use crate::nav::{GpsFix, Navigator, TripStatus};
         use brumie_core::geo::project;
         use brumie_core::view::{FOLLOW_PITCH_DEG, follow_zoom};
 
@@ -1938,6 +1938,75 @@ mod tests {
             // The next fix, even at the same spot, is drawn.
             d.n.on_fix(fix);
             assert!(d.frame(), "a new fix asks for frames again");
+        }
+
+        /// As [`still_car_stops_frames`], from the zoom of a real stop: at
+        /// 50 km/h until 40 m before a turn, then still, with a fix every
+        /// second.
+        #[test]
+        fn car_stopping_before_a_turn_stops_frames() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(5.0, 14.0));
+            let turn_m = d.n.snapshot().expect("a trip").distance_to_turn_m + 5.0;
+            let stop = turn_m - 40.0;
+            assert!(stop > 20.0, "the turn is {turn_m} m away");
+            for i in 1..=10 {
+                d.n.on_fix(d.fix(5.0 + (stop - 5.0) * f64::from(i) / 10.0, 14.0));
+                d.run(1.0);
+            }
+            let driving = d.m.camera_zoom();
+            let still = d.fix(stop, 0.0);
+            for second in 0..20 {
+                d.n.on_fix(still);
+                let frames = (0..62).filter(|_| d.frame()).count();
+                // The zoom has a time constant of 1 s.
+                assert!(second < 8 || frames <= 2, "{frames} frames at {second} s");
+            }
+            let zoomed = d.m.camera_zoom() - driving;
+            assert!(zoomed > 0.3, "zoomed in by {zoomed}");
+        }
+
+        #[test]
+        fn overlay_of_the_trip_goes_to_the_renderer() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(1.0);
+            // What the next draw hands over.
+            let o = d.m.lock().overlay.take().expect("the trip's");
+            assert!(o.puck.is_some() && !o.lines.is_empty());
+            assert_eq!(o.pin, d.shape.last().map(|&p| project(p)));
+            // Each frame hands over a new one.
+            d.frame();
+            assert!(d.m.lock().overlay.is_some());
+        }
+
+        #[test]
+        fn second_trip_follows_again() {
+            let mut d = Drive::start();
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(1.0);
+            d.m.pan(30.0, 0.0, 200.0, 150.0);
+            d.frame();
+            assert!(!d.m.is_following());
+            d.n.end_trip();
+            d.run(1.0);
+
+            let route = bounded({
+                let n = d.n.clone();
+                move || n.plan_fastest(Some(STATION), JAUDE)
+            })
+            .expect("a route back");
+            d.n.start_trip(route.clone(), false).expect("starts");
+            d.shape = route.route.shape.clone();
+            let s = d.n.snapshot().expect("a trip");
+            assert_eq!(s.status, TripStatus::WaitingForFix, "the old fix is gone");
+            assert_eq!(s.generation, 0);
+            d.n.on_fix(d.fix(20.0, 10.0));
+            d.run(2.0);
+            assert!(d.m.is_following(), "the pan was the first trip's");
+            assert!((d.m.camera_pitch() - FOLLOW_PITCH_DEG).abs() < 0.5);
+            let o = d.m.lock().overlay.take().expect("the second trip's");
+            assert_eq!(o.pin, d.shape.last().map(|&p| project(p)));
         }
 
         #[test]

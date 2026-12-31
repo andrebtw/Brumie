@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.drive
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +32,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -48,10 +50,14 @@ import org.brumie.ffi.TripSnapshot
 /** How often the trip is read. */
 private const val REFRESH_MS = 250L
 
+/** How long the notice of a failed toll switch stays. */
+private const val NOTICE_MS = 4_000L
+
 /**
- * The running trip of [session], over the map: turn card, then chip and toll switch at the top,
- * speed, attribution and the trip panel at the bottom. On a screen wider than high the card and
- * the panel share a column on the left, and the car sits in the middle of the map beside it. [onEnded] once no trip runs any more. The screen stays on.
+ * The running trip of [session], over the map: turn card, then chip, toll switch and its notice
+ * at the top, speed, attribution and the trip panel at the bottom. On a screen wider than high
+ * the card and the panel share a column on the left, and the car sits in the middle of the map
+ * beside it. [onEnded] once no trip runs any more. The screen stays on.
  */
 @Composable
 internal fun DrivingScreen(
@@ -65,18 +71,33 @@ internal fun DrivingScreen(
     var trip by remember(session) { mutableStateOf(session.snapshot()) }
     // Assumed until the first frame of the trip has said so: the button must not flash.
     var following by remember(session) { mutableStateOf(true) }
+    // Why the last toll switch went back, for a short time, and which failure that is.
+    var notice by remember(session) { mutableStateOf<Pair<UInt, Int>?>(null) }
     val ended by rememberUpdatedState(onEnded)
+
+    fun show(now: TripSnapshot) {
+        tollFailure(trip, now)?.let { notice = now.tollFailures to it }
+        trip = now
+    }
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(NOTICE_MS)
+            notice = null
+        }
+    }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(session, map, lifecycle) {
         // Not in the background: nothing is drawn there. The first read back is at once.
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                trip = session.snapshot()
-                if (trip == null) {
+                val now = session.snapshot()
+                if (now == null) {
+                    trip = null
                     ended()
                     break
                 }
+                show(now)
                 // Also brings follow mode back some time after a pan: that needs a frame.
                 // Not `requestFrame`: a car standing still must not hold the fast refresh rate.
                 frames.pollFrame()
@@ -95,7 +116,7 @@ internal fun DrivingScreen(
     val shown = trip ?: return
     /** After a tap: shows what it changed without waiting for the next read. */
     fun refresh() {
-        session.snapshot()?.let { trip = it }
+        session.snapshot()?.let(::show)
         frames.requestFrame()
     }
     DrivingLayout(
@@ -103,8 +124,10 @@ internal fun DrivingScreen(
         session,
         covered,
         attribution,
+        notice = notice?.second,
         recenter = !following,
         onToggleTolls = {
+            notice = null
             session.toggleTolls()
             refresh()
         },
@@ -128,6 +151,7 @@ private fun DrivingLayout(
     session: NavSession,
     covered: CoveredAreas,
     attribution: String,
+    @StringRes notice: Int?,
     recenter: Boolean,
     onToggleTolls: () -> Unit,
     onRecenter: () -> Unit,
@@ -164,6 +188,9 @@ private fun DrivingLayout(
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                             thenTurn(trip)?.let {
                                 ThenChip(it, trip.thenDistanceM, locale, Modifier.coversMap(covered))
+                            }
+                            notice?.let {
+                                TripNotice(stringResource(it), colors, Modifier.coversMap(covered))
                             }
                             if (!wide) sim()
                         }

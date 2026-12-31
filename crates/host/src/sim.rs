@@ -27,6 +27,8 @@ const SIDE_EXIT_MIN_M: f64 = 50.0;
 const OFF_ROAD_MAX_EDGES: usize = 10_000;
 const JUMP_ONE_IN: f64 = 15.0;
 const JUMP_M: f64 = 50.0;
+/// Simulated seconds a finished path still delivers fixes, for arrival.
+const FINISH_GRACE_S: u64 = 5;
 /// How far a wrong turn drives before it ends (or a dead end does).
 pub const OFF_ROAD_M: f64 = 3000.0;
 /// Route edges searched for a wrong exit's junction past the maneuver's.
@@ -263,6 +265,8 @@ pub struct SimDrive {
     turn: Option<(usize, SimPath)>,
     /// The whole second of the last fix (or tunnel-dropped fix).
     last_fix_s: u64,
+    /// The clock (ms) after the step that ended the path.
+    finished_at_ms: Option<u64>,
 }
 
 impl SimDrive {
@@ -278,6 +282,7 @@ impl SimDrive {
             tunnel_end_s: 0.0,
             turn: None,
             last_fix_s: 0,
+            finished_at_ms: None,
         }
     }
 
@@ -369,6 +374,8 @@ impl SimDrive {
         self.seg = seg;
         self.off = off;
         self.turn = None;
+        // The car moves again, whatever the old path's end.
+        self.finished_at_ms = None;
     }
 
     /// Moves the car by `dt_sim_s` simulated seconds. Gives at most one fix:
@@ -389,6 +396,9 @@ impl SimDrive {
             self.step(dt);
             None
         };
+        if self.finished() && self.finished_at_ms.is_none() {
+            self.finished_at_ms = Some(self.now_ms());
+        }
         if self.quality == GpsQuality::Tunnel && self.time_s >= self.tunnel_end_s {
             self.quality = self.before_tunnel;
         }
@@ -587,6 +597,18 @@ impl SimCar {
     /// under way).
     pub fn on_route_path(&self) -> bool {
         self.on_route_path
+    }
+
+    /// Whether the car still moves in a trip at `state`. False once arrived,
+    /// or once its path ended and its last fixes had [`FINISH_GRACE_S`]
+    /// simulated seconds to arrive (a dead end after a wrong turn never
+    /// arrives): then only the clock runs, with [`SimDrive::idle`].
+    pub fn can_move(&self, state: &NavState) -> bool {
+        state.status != NavStatus::Arrived
+            && self
+                .sim
+                .finished_at_ms
+                .is_none_or(|t| self.now_ms() < t + FINISH_GRACE_S * 1000)
     }
 
     /// True when the route changed and the car still drives the old one.
@@ -1203,5 +1225,45 @@ mod tests {
         // After following a route again the car may turn.
         car.follow_if_needed(&mut g, route, &state(1, 0, None));
         assert!(car.turn(&mut g, route, &state(1, 0, None), SimTurn::SideExit));
+    }
+
+    #[test]
+    fn the_car_moves_until_arrival_or_its_path_ended() {
+        let pack = clermont();
+        let src = pack.routing().expect("routing");
+        let cards = route_choices(
+            &src,
+            JAUDE,
+            STATION,
+            Opts::ALLOW_ALL,
+            &mut SearchScratch::new(),
+        )
+        .expect("choices");
+        let route = &cards[0].route;
+        let mut g = Graph::new(&src);
+        let mut car = SimCar::start(&mut g, route, 0, 1);
+        let on_route = state(0, 0, Some(0));
+        let arrived = NavState {
+            status: NavStatus::Arrived,
+            ..on_route
+        };
+        assert!(car.can_move(&on_route) && !car.can_move(&arrived));
+        // A path of 6 s.
+        let end = shift(JAUDE, 60.0, 0.0);
+        *car.sim() = SimDrive::new(SimPath::from_points(vec![JAUDE, end], vec![10.0]), 1);
+        let mut stopped = None;
+        for _ in 0..200 {
+            car.sim().advance(0.1);
+            if !car.can_move(&on_route) {
+                stopped = Some(car.now_ms());
+                break;
+            }
+        }
+        // 5 s later, for the last fixes.
+        let stopped = stopped.expect("the car stops");
+        assert!((10_900..=11_200).contains(&stopped), "after {stopped} ms");
+        // A new path moves it again.
+        car.follow(&mut g, route, &on_route);
+        assert!(car.can_move(&on_route));
     }
 }

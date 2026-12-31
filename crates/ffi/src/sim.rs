@@ -38,8 +38,6 @@ use crate::nav::{NavError, Navigator, SimGps, SimInfo};
 
 /// How often the thread advances the car.
 pub(crate) const TICK: Duration = Duration::from_millis(50);
-/// Simulated seconds a finished path still delivers fixes, for arrival.
-const FINISH_GRACE_S: u64 = 5;
 /// A tick moves the car by at most this much wall time (× the time speed):
 /// after a stall the simulated clock skips the gap instead of the car
 /// leaping ahead.
@@ -85,8 +83,6 @@ fn sim_gps(q: GpsQuality) -> SimGps {
 pub(crate) struct SimTrip {
     car: SimCar,
     clock: SimClock,
-    /// The simulator's clock when its path ended.
-    finished_at_ms: Option<u64>,
 }
 
 impl SimTrip {
@@ -107,7 +103,6 @@ impl SimTrip {
                 base_wall_ms: wall_ms,
                 speed: TIME_SPEEDS[0],
             },
-            finished_at_ms: None,
         })
     }
 
@@ -122,14 +117,9 @@ impl SimTrip {
         self.car.now_ms()
     }
 
-    /// False once arrived, or once the path ended and its last fixes had
-    /// [`FINISH_GRACE_S`] simulated seconds to arrive (a dead end after a
-    /// wrong turn never arrives): the car stops, only the clock runs.
+    /// False once the car stopped for good: see [`SimCar::can_move`].
     pub(crate) fn moving(&self, view: &DriveView) -> bool {
-        view.state().status != brumie_core::nav::NavStatus::Arrived
-            && self
-                .finished_at_ms
-                .is_none_or(|t| self.car.now_ms() < t + FINISH_GRACE_S * 1000)
+        self.car.can_move(&view.state())
     }
 
     pub(crate) fn info(&self) -> SimInfo {
@@ -157,8 +147,6 @@ impl SimTrip {
             && let Some(src) = pack.routing()
         {
             self.car.follow(&mut Graph::new(&src), view.route(), &state);
-            // A new path: the car moves again, whatever the old one's end.
-            self.finished_at_ms = None;
         }
         let car_ms = self.car.now_ms();
         let limit = car_ms.saturating_add(MAX_STEP_MS * u64::from(self.clock.speed));
@@ -172,11 +160,7 @@ impl SimTrip {
             self.car.sim().idle(dt_s);
             return None;
         }
-        let fix = self.car.sim().advance(dt_s);
-        if self.car.sim().finished() && self.finished_at_ms.is_none() {
-            self.finished_at_ms = Some(self.car.now_ms());
-        }
-        let fix = fix?;
+        let fix = self.car.sim().advance(dt_s)?;
         view.on_fix(&fix, workers);
         Some(fix)
     }
@@ -325,16 +309,14 @@ mod tests {
         assert_eq!(n.snapshot().unwrap().sim.unwrap().time_speed, 4);
         n.sim_set_time_speed(16).expect("simulated");
         let mut on_route = false;
-        loop {
+        // 10 simulated minutes, 0.8 s a tick.
+        let arrived = (0..750).any(|_| {
             n.sim_advance_ms(50);
-            let s = n.snapshot().expect("a trip");
-            on_route |= s.status == TripStatus::OnRoute;
-            if s.status == TripStatus::Arrived {
-                break;
-            }
-            let t = n.sim_now_ms().expect("simulated");
-            assert!(t <= 600_000, "not arrived within 10 simulated min");
-        }
+            let status = n.snapshot().expect("a trip").status;
+            on_route |= status == TripStatus::OnRoute;
+            status == TripStatus::Arrived
+        });
+        assert!(arrived, "not arrived within 10 simulated min");
         assert!(on_route);
         n.close();
     }
@@ -439,8 +421,9 @@ mod tests {
         let before = n.snapshot().unwrap();
         assert!(before.last_reroute_ms.is_none());
         assert!(n.sim_wrong_turn().expect("simulated"), "a target");
-        let start = n.sim_now_ms().unwrap();
-        let after = loop {
+        let mut after = None;
+        // 90 simulated seconds.
+        for _ in 0..1800 {
             n.sim_advance_ms(50);
             let mut s = n.snapshot().unwrap();
             if s.status == TripStatus::Rerouting {
@@ -453,17 +436,17 @@ mod tests {
                 }
             }
             if s.generation > before.generation {
-                break s;
+                after = Some(s);
+                break;
             }
-            let t = n.sim_now_ms().unwrap() - start;
-            assert!(t <= 90_000, "no reroute within 90 simulated s");
-        };
+        }
+        let after = after.expect("a reroute within 90 simulated s");
         assert!(after.last_reroute_ms.is_some());
         // The car follows the new route to the destination (without it,
         // it would drive the wrong road to its end and stop there).
         n.sim_set_time_speed(16).expect("simulated");
-        let start = n.sim_now_ms().unwrap();
-        loop {
+        // 10 simulated minutes, 0.8 s a tick.
+        let arrived = (0..750).any(|_| {
             n.sim_advance_ms(50);
             let s = n.snapshot().unwrap();
             if s.status == TripStatus::Rerouting {
@@ -474,12 +457,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            if s.status == TripStatus::Arrived {
-                break;
-            }
-            let t = n.sim_now_ms().unwrap() - start;
-            assert!(t <= 600_000, "not arrived after the reroute");
-        }
+            s.status == TripStatus::Arrived
+        });
+        assert!(arrived, "not arrived after the reroute");
         n.close();
     }
 
@@ -510,7 +490,7 @@ mod tests {
         };
         let mut view = DriveView::start(route.clone(), trip, &workers);
         let mut sim = super::SimTrip::start(&pack, &view, 0).expect("routing");
-        while sim.cycle_gps() != SimGps::Clean {}
+        assert!((0..4).any(|_| sim.cycle_gps() == SimGps::Clean));
         // The "wrong road" from point 1 is a stretch of the route itself,
         // which ends about halfway.
         let mid = route.shape.len() / 2;
@@ -551,7 +531,7 @@ mod tests {
                 let s = n.snapshot().unwrap();
                 assert_ne!(s.status, TripStatus::GpsLost, "x{speed}, no tunnel");
             }
-            while n.sim_cycle_gps().expect("simulated") != SimGps::Tunnel {}
+            assert!((0..4).any(|_| n.sim_cycle_gps() == Ok(SimGps::Tunnel)));
             let start = n.sim_now_ms().unwrap();
             let step = |until: TripStatus| {
                 loop {
@@ -622,6 +602,23 @@ mod tests {
             assert_eq!(n.sim_ticks(), ticks, "the thread still runs");
             assert!(n.snapshot().is_none());
             n.close();
+        });
+    }
+
+    /// Kotlin may drop its handle without `shutdown`, mid-drive: the thread
+    /// holds none that lasts, so everything goes.
+    #[test]
+    fn dropping_the_navigator_stops_the_thread() {
+        bounded(|| {
+            // The last handle may be the thread's own, inside a tick.
+            for _ in 0..5 {
+                let n = nav();
+                n.start_trip(planned(&n), true).expect("starts");
+                wait_for(|| n.sim_ticks() > 0);
+                let weak = Arc::downgrade(&n);
+                drop(n);
+                wait_for(|| weak.strong_count() == 0);
+            }
         });
     }
 

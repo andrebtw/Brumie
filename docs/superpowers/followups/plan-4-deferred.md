@@ -711,7 +711,8 @@ Bugs found, fixed on 2026-12-30 (branch `fix-plan-4-4a-bugs`):
 
 Still to check on the phone:
 - The refresh rate request while standing still with live fixes, also near a
-  turn (see the carry-over on jitter): needs real GPS. And its return on a
+  turn (jitter no longer moves the zoom since Plan 4.4b, Task 12): needs real
+  GPS. And its return on a
   touch.
 - Go with location off, approximate location only, Go after the phone slept
   for over 30 s, the 1 s and 5 s GPS intervals.
@@ -756,11 +757,12 @@ For 4.4b:
   `distance_to_maneuver_m`, so the follow zoom eases and the display goes to its
   fast rate part of the time (measured on the desktop with jitter along the
   route, 55 m before a turn: ±1 m 1 %, ±2 m 3 %, ±3 m 11 %, ±5 m 50 % of the
-  time; none without jitter). Fix idea: hold the distance together with the puck
-  in `crates/host/src/drive.rs`.
+  time; none without jitter): fixed (Plan 4.4b, Task 12). The distance is held
+  together with the puck.
 - Starting a trip on a route from another pack answers "no route", which
   misleads.
-- A toll toggle whose reroute fails goes back silently: no message says why.
+- A toll toggle whose reroute failed went back silently: fixed (Plan 4.4b,
+  Task 12). The driving screen says so for 4 s.
 - French "Tournez fortement" was stiff: fixed (Plan 4.4b, Task 9). Exits past the 20th
   read "21th" in English. The "21th" is left as it is: no roundabout has 21 exits (Plan 4.4b, Task 9).
 - Test gaps, strings: the `noMiddleDot` test missed escaped dots (`\u00B7`,
@@ -770,12 +772,12 @@ For 4.4b:
   renderer, a second trip; the `still_car` test starts at follow zoom, so it
   does not cover the zoom of a real stop; dropping the `Navigator` without
   `shutdown()` while the simulator runs; two simulator tests loop without a
-  bound.
+  bound: all fixed (Plan 4.4b, Task 12).
 - Test gaps, host: `clip_by` with an empty route, one point or no margin. The
-  doc of `segment_touches` is wrong about NaN points.
+  doc of `segment_touches` is wrong about NaN points. Fixed (Plan 4.4b, Task 12).
 - The rule for when a simulated car still moves (arrived, or the grace after
-  its path ends) is written twice: `ffi/src/sim.rs` and the viewer's
-  `drive_ui.rs`.
+  its path ends) was written twice: fixed (Plan 4.4b, Task 12), it is
+  `SimCar::can_move`.
 
 For 4.4c:
 - `scripts/check-apk.sh` refuses `FOREGROUND_SERVICE_LOCATION`; allow it on

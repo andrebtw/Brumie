@@ -113,6 +113,20 @@ class DriveModelTest {
         assertEquals(R.string.toll_avoided, tollDescription(false))
     }
 
+    @Test fun tollFailureShowsOnce() {
+        fun trip(failures: Int, allowed: Boolean) = snapshot(TripStatus.ON_ROUTE)
+            .copy(tollFailures = failures.toUInt(), tollsAllowed = allowed)
+        // Avoiding them failed: they are allowed again.
+        assertEquals(R.string.toll_failed_without, tollFailure(trip(0, false), trip(1, true)))
+        assertEquals(R.string.toll_failed_with, tollFailure(trip(1, true), trip(2, false)))
+        // The next reads of the same trip say nothing new.
+        assertNull(tollFailure(trip(1, true), trip(1, true)))
+        // A switch that worked, the first read, and a new trip.
+        assertNull(tollFailure(trip(1, true), trip(1, false)))
+        assertNull(tollFailure(null, trip(1, true)))
+        assertNull(tollFailure(trip(2, true), trip(0, true)))
+    }
+
     @Test fun timeSpeedsCycle() {
         assertEquals(listOf(2u, 4u, 8u, 16u, 1u), listOf(1u, 2u, 4u, 8u, 16u).map(::nextTimeSpeed))
         assertEquals(1u, nextTimeSpeed(3u))
