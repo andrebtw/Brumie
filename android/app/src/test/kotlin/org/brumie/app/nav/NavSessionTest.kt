@@ -364,6 +364,17 @@ class NavSessionTest {
         nav.searchable = false
         assertFalse(session.hasSearch)
         assertEquals(R.string.search_no_index, session.searchMessage)
+        session.close({}, {})
+        assertNull("a closed pack is not a pack without search", session.searchMessage)
+    }
+
+    @Test fun theReferenceIsThePositionElseTheMapCenter() {
+        assertEquals(center, session.reference(center))
+        nav.position = true
+        session.onFix(fix)
+        assertEquals(GeoPoint(3.0, 4.0), session.reference(center))
+        now += 30_001
+        assertEquals(center, session.reference(center))
     }
 
     /** A done plan answers at once whatever was seen: the loop must stop there. */

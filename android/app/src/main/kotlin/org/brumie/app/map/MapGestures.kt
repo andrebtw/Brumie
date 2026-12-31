@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.brumie.app.map
 
+import android.os.SystemClock
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -9,6 +10,7 @@ import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -18,8 +20,21 @@ import kotlin.math.atan2
 import org.brumie.ffi.MapView
 
 /**
- * Pan, fling, pinch and double-tap zoom on [map]. Put it on a box that covers the map surface
- * exactly, so pointer positions (Compose px) are surface px, the space the map's camera uses.
+ * Who gets the single taps and long presses on the map. Main thread only, set by what is drawn
+ * over the map.
+ */
+internal class MapTaps {
+    /** Places can be picked right now; else [onTap] is not called. */
+    var picks: () -> Boolean = { false }
+
+    /** Never called with a double tap: the map zooms on those itself. */
+    var onTap: (MapTap) -> Unit = {}
+}
+
+/**
+ * Pan, fling, pinch and double-tap zoom on [map], other taps to [taps]. Put it on a box that
+ * covers the map surface exactly, so pointer positions (Compose px) are surface px, the space the
+ * map's camera uses.
  *
  * One gesture runs from the first finger down to the last finger up:
  * - First down: stops a fling or zoom animation.
@@ -33,9 +48,8 @@ import org.brumie.ffi.MapView
  *   with no slop.
  * - Last up after a one-finger drag: fling with the finger's velocity (px/s). The map ignores
  *   a slow release.
- * - A tap (no drag, no second finger, shorter than a long press) followed by a second tap that
- *   goes down within the double-tap timeout and near the first: zoom in one level about the
- *   second tap, on its release.
+ * - Taps and long presses: [TapPolicy]. A double tap zooms in one level about the second tap, on
+ *   its release; the others go to [taps].
  *
  * Every call only queues input in the map (it never waits for the render thread) and is
  * followed by [RenderThread.requestFrame]. Positions are never logged.
@@ -46,30 +60,38 @@ import org.brumie.ffi.MapView
 internal fun Modifier.mapGestures(
     map: MapView,
     frames: RenderThread,
+    taps: MapTaps,
     doubleTapSlopPx: Float,
-): Modifier = pointerInput(map, frames, doubleTapSlopPx) {
-    // The last single tap, while it can still become a double tap.
-    var tapUpTime = 0L
-    var tapPosition = Offset.Zero
-    var tapValid = false
+): Modifier = pointerInput(map, frames, taps, doubleTapSlopPx) {
+    val policy = TapPolicy(
+        viewConfiguration.touchSlop,
+        doubleTapSlopPx,
+        viewConfiguration.doubleTapTimeoutMillis,
+        viewConfiguration.longPressTimeoutMillis,
+    ) { taps.picks() }
+    fun act(tap: MapTap?) {
+        when (tap) {
+            null -> Unit
+            is MapTap.DoubleTap -> {
+                map.animateZoomBy(2f, tap.at.x, tap.at.y)
+                frames.requestFrame()
+            }
+            is MapTap.Tap, is MapTap.LongPress -> taps.onTap(tap)
+        }
+    }
     val maxFling = viewConfiguration.maximumFlingVelocity
     val pxPerDp = density
 
     awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
+        val down = awaitWith(policy, ::act) { awaitFirstDown(requireUnconsumed = false) }
         map.stopMotion()
         frames.requestFrame()
-
-        val secondTap = tapValid &&
-            down.uptimeMillis - tapUpTime <= viewConfiguration.doubleTapTimeoutMillis &&
-            (down.position - tapPosition).getDistance() <= doubleTapSlopPx
-        tapValid = false
+        act(policy.down(down.uptimeMillis, down.position))
 
         val velocity = VelocityTracker()
         velocity.addPosition(down.uptimeMillis, down.position)
         var slop = Offset.Zero
         var dragging = false
-        var multiTouch = false
         // A one-finger drag since the last change of finger count: only that can fling.
         var singleDrag = false
         var lastPosition = down.position
@@ -83,11 +105,13 @@ internal fun Modifier.mapGestures(
         var lastTime = down.uptimeMillis
 
         while (true) {
-            val event = awaitPointerEvent()
+            val event = awaitWith(policy, ::act) { awaitPointerEvent() }
             val pressed = event.changes.count { it.pressed }
             if (pressed == 0) {
                 val up = event.changes.firstOrNull()
                 if (up != null) {
+                    // The system took the touch over (a swipe from the edge): no finger went up.
+                    if (up.isConsumed) policy.noTap()
                     lastPosition = up.position
                     lastTime = up.uptimeMillis
                     // The release can carry a last move.
@@ -101,7 +125,7 @@ internal fun Modifier.mapGestures(
                 break
             }
             if (pressed >= 2) {
-                multiTouch = true
+                policy.noTap()
                 dragging = true
                 singleDrag = false
                 velocity.resetTracking()
@@ -186,6 +210,7 @@ internal fun Modifier.mapGestures(
             twoIds = null
             val change = event.changes.first { it.pressed }
             val delta = change.positionChange()
+            policy.moved(change.position)
             velocity.addPosition(change.uptimeMillis, change.position)
             if (delta == Offset.Zero) continue
             if (!dragging) {
@@ -206,17 +231,19 @@ internal fun Modifier.mapGestures(
             val v = velocity.calculateVelocity(Velocity(maxFling, maxFling))
             map.fling(v.x, v.y)
             frames.requestFrame()
-        } else if (!dragging && !multiTouch &&
-            lastTime - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis
-        ) {
-            if (secondTap) {
-                map.animateZoomBy(2f, lastPosition.x, lastPosition.y)
-                frames.requestFrame()
-            } else {
-                tapValid = true
-                tapUpTime = lastTime
-                tapPosition = down.position
-            }
         }
+        act(policy.up(lastTime, lastPosition))
     }
+}
+
+/** What [block] waits for. If [policy] has something to say before that, [act] hears it in time. */
+private suspend fun <T : Any> AwaitPointerEventScope.awaitWith(
+    policy: TapPolicy,
+    act: (MapTap?) -> Unit,
+    block: suspend AwaitPointerEventScope.() -> T,
+): T {
+    val deadline = policy.deadline() ?: return block()
+    withTimeoutOrNull(deadline - SystemClock.uptimeMillis(), block)?.let { return it }
+    act(policy.time(deadline))
+    return block()
 }

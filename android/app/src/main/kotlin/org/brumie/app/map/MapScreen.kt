@@ -31,11 +31,12 @@ object MapDebug {
  * [overlays] is drawn on top of the gesture layer, so its controls stay tappable: the map only
  * gets the touches nothing above it takes. It receives the map and its [RenderThread] (to follow
  * a trip and ask for frames; both end with this composition), the frame stats overlay (debug builds;
- * draws nothing in release builds) to place where it fits, and the [CoveredAreas] its other
- * elements mark with [coversMap] so map labels keep clear of them.
+ * draws nothing in release builds) to place where it fits, the [CoveredAreas] its other
+ * elements mark with [coversMap] so map labels keep clear of them, and the [MapTaps] to set when
+ * places can be picked on the map.
  */
 @Composable
-fun MapScreen(
+internal fun MapScreen(
     handle: PackHandle,
     modifier: Modifier = Modifier,
     overlays: @Composable (
@@ -43,7 +44,8 @@ fun MapScreen(
         frames: RenderThread,
         frameStats: @Composable (Modifier) -> Unit,
         covered: CoveredAreas,
-    ) -> Unit = { _, _, _, _ -> },
+        taps: MapTaps,
+    ) -> Unit = { _, _, _, _, _ -> },
 ) {
     key(handle) {
         val context = LocalContext.current
@@ -53,6 +55,7 @@ fun MapScreen(
             RenderThread(map, (context as? Activity)?.let { RefreshRateVote(it) })
         }
         val covered = remember { CoveredAreas(renderThread::setCovered) }
+        val taps = remember { MapTaps() }
         val doubleTapSlop = remember { ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat() }
         DisposableEffect(Unit) {
             if (BuildConfig.DEBUG) MapDebug.current = map
@@ -69,12 +72,13 @@ fun MapScreen(
                 modifier = Modifier.fillMaxSize(),
                 onRelease = { view -> view.holder.removeCallback(renderThread) },
             )
-            Box(Modifier.matchParentSize().mapGestures(map, renderThread, doubleTapSlop))
+            Box(Modifier.matchParentSize().mapGestures(map, renderThread, taps, doubleTapSlop))
             overlays(
                 map,
                 renderThread,
                 { m -> FrameStatsOverlay(map, renderThread, m.coversMap(covered)) },
                 covered,
+                taps,
             )
         }
     }

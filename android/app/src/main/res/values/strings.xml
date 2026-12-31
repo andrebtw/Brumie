@@ -88,6 +88,14 @@
     <string name="hit_street">Street</string>
     <string name="hit_town">Town</string>
     <string name="hit_area">Area</string>
+    <string name="search_category">Shows them on the map</string>
+    <string name="place_directions">Directions</string>
+    <string name="menu_open">Menu</string>
+    <string name="menu_pack">Map pack</string>
+    <string name="action_close">Close</string>
+    <string name="position_denied">Allow location to see your position.</string>
+    <string name="position_approximate">Allow precise location to see your position.</string>
+    <string name="position_off">Turn on location to see your position.</string>
     <string name="search_no_index">This map pack has no search this version can read. Load a newer pack.</string>
     <string name="route_fastest">Fastest</string>
     <string name="route_eco">Eco</string>
@@ -168,7 +176,7 @@
     <string name="category_all_26">All campsites nearby</string>
     <string name="category_all_27">All hostels nearby</string>
     <string name="category_all_28">All guesthouses nearby</string>
-    <string name="category_all_29">All parking lots nearby</string>
+    <string name="category_all_29">All parking nearby</string>
     <string name="category_all_30">All toilets nearby</string>
     <string name="category_all_31">All town halls nearby</string>
     <string name="category_all_32">All post offices nearby</string>

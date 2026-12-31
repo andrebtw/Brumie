@@ -206,7 +206,7 @@ class RenderThread(
         const val TAG = "BrumieRender"
         const val WAIT_TIMEOUT_MS = 2_000L
 
-        /** How long the fast refresh rate is kept after the last frame. */
+        /** How long the fast refresh rate is kept after the last motion. */
         const val IDLE_HOLD_MS = 500L
     }
 }

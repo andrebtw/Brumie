@@ -39,8 +39,9 @@ private const val MAX_FIX_AGE_MS = 30_000L
  * The navigator of one open pack, safe to call until and after the pack is closed.
  *
  * Main thread, except [onFix] (the GPS thread). Calls that search or plan do their blocking part
- * on [background]; [plan] waits for its routes on [waiting]. UniFFI keeps a navigator alive while a call runs in it, and refuses a call made
- * after it was freed with an [IllegalStateException]: here that reads as "closed".
+ * on [background]; [plan] waits for its routes on [waiting]. UniFFI keeps a navigator alive while
+ * a call runs in it, and refuses a call made after it was freed with an [IllegalStateException]:
+ * here that reads as "closed".
  *
  * The latest fix is kept in memory only, as the search reference. Nothing here is logged.
  */
@@ -84,8 +85,8 @@ class NavSession(
     /** False when the pack has no search index this version can read. */
     val hasSearch: Boolean get() = call(false) { navigator.hasSearch() }
 
-    /** Why a search finds nothing on this pack; null when it can search. */
-    val searchMessage: Int? get() = if (hasSearch) null else R.string.search_no_index
+    /** Why a search finds nothing on this pack; null when it can search, and once closed. */
+    val searchMessage: Int? get() = if (closed || hasSearch) null else R.string.search_no_index
 
     /** Places matching [query], near the position if there is one, else near [center]. */
     suspend fun search(query: String, center: GeoPoint): SearchAnswer {
@@ -106,11 +107,16 @@ class NavSession(
     suspend fun point(at: GeoPoint, center: GeoPoint): SearchHit? =
         near(center, null) { navigator.point(at, it) }
 
-    /** [block] on [background], with the position as reference if there is one, else [center]. */
+    /** Where distances are measured from: the position if there is one, else [center]. */
+    fun reference(center: GeoPoint): GeoPoint {
+        val fix = lastFix?.fix?.takeIf { hasPosition() }
+        return if (fix != null) GeoPoint(fix.lon, fix.lat) else center
+    }
+
+    /** [block] on [background], with the [reference]. */
     private suspend fun <T> near(center: GeoPoint, otherwise: T, block: (GeoPoint) -> T): T =
         withContext(background) {
-            val fix = lastFix?.fix?.takeIf { hasPosition() }
-            val near = if (fix != null) GeoPoint(fix.lon, fix.lat) else center
+            val near = reference(center)
             call(otherwise) { block(near) }
         }
 

@@ -758,18 +758,14 @@ For 4.4b:
   route, 55 m before a turn: ±1 m 1 %, ±2 m 3 %, ±3 m 11 %, ±5 m 50 % of the
   time; none without jitter). Fix idea: hold the distance together with the puck
   in `crates/host/src/drive.rs`.
-- `RenderThread.kt:203`: the `IDLE_HOLD_MS` comment says the rate is kept "after
-  the last frame"; it is now after the last motion.
 - `map.center()` takes the render lock on the main thread when a tap needs it.
-- Search: the list keeps its scroll position on a new query, and the cursor is
-  at the start of the query after Back from a place.
 - Starting a trip on a route from another pack answers "no route", which
   misleads.
 - A toll toggle whose reroute fails goes back silently: no message says why.
-- French "Tournez fortement" is stiff ("franchement"?); exits past the 20th
+- French "Tournez fortement" was stiff: fixed (Plan 4.4b, Task 9). Exits past the 20th
   read "21th" in English. The "21th" is left as it is: no roundabout has 21 exits (Plan 4.4b, Task 9).
-- Test gaps, strings: the `noMiddleDot` test misses escaped dots (`\u00B7`,
-  `&#183;`).
+- Test gaps, strings: the `noMiddleDot` test missed escaped dots (`\u00B7`,
+  `&#183;`): fixed (Plan 4.4b, Task 9).
 - Test gaps, ffi: a roundabout with exit number 0, a ready switch
   (`last_reroute_ms` of `Some(0)`), the then turn, the overlay reaching the
   renderer, a second trip; the `still_car` test starts at follow zoom, so it
