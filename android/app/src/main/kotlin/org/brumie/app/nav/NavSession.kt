@@ -64,6 +64,12 @@ class NavSession(
     /** The plan of the last [plan], kept open for [start] and the map. Main thread. */
     private var lastPlan: RoutePlan? = null
 
+    /** Counts the [plan] calls: only the latest one still speaks. Main thread. */
+    private var planRequest = 0
+
+    /** One at a time, first come first: the navigator keeps the plan asked for last. */
+    private val planning = background.limitedParallelism(1)
+
     fun onFix(fix: GpsFix) = call(Unit) {
         lastFix = TimedFix(fix, clock())
         navigator.onFix(fix)
@@ -121,6 +127,9 @@ class NavSession(
      *
      * A finished plan stays usable, for [start] and the map, until the next [plan] or [close]
      * frees it: the caller does not. One that fails or whose caller is cancelled is freed here.
+     *
+     * Once a newer [plan] was asked for or the session closed, [onState] is not called again:
+     * a state may arrive late, its plan already freed.
      */
     suspend fun plan(from: GeoPoint?, to: GeoPoint, onState: (PlanState, RoutePlan) -> Unit): Int? {
         if (closed) return R.string.nav_err_closed
@@ -129,8 +138,10 @@ class NavSession(
         var made: RoutePlan? = null
         var mine: RoutePlan? = null
         var done = false
+        val request = ++planRequest
         return try {
-            withContext(background) { made = navigator.planRoutes(from, to) }
+            withContext(planning) { made = navigator.planRoutes(from, to) }
+            outdated(request)?.let { return it }
             val plan = checkNotNull(made)
             freePlan()
             lastPlan = plan
@@ -139,6 +150,7 @@ class NavSession(
             var seen = 0u
             do {
                 val state = waitChange(plan, seen)
+                outdated(request)?.let { return it }
                 onState(state, plan)
                 seen = state.version
                 // A finished plan answers at once whatever was seen.
@@ -160,6 +172,13 @@ class NavSession(
             // Failed. A newer plan or [close] may have freed it already.
             if (!done && mine != null && mine === lastPlan) freePlan()
         }
+    }
+
+    /** Why the [plan] call numbered [request] has nothing more to say; null while it has. */
+    private fun outdated(request: Int): Int? = when {
+        closed -> R.string.nav_err_closed
+        request != planRequest -> R.string.nav_err_superseded
+        else -> null
     }
 
     /** [RoutePlan.waitChange], which blocks: cancelling the caller ends it through [freePlan]. */
@@ -184,9 +203,14 @@ class NavSession(
         return drive(simulated) { navigator.planFastest(from, to) }
     }
 
-    /** Starts the trip on card [card] of [plan]. Answers as [go]. */
-    suspend fun start(plan: RoutePlan, card: UInt, simulated: Boolean): Int? =
-        drive(simulated) { plan.route(card) }
+    /**
+     * Starts the trip on card [card] of [plan]. Answers as [go], but a [plan] that was freed
+     * while the session is open was replaced.
+     */
+    suspend fun start(plan: RoutePlan, card: UInt, simulated: Boolean): Int? {
+        val reason = drive(simulated) { plan.route(card) }
+        return if (reason == R.string.nav_err_closed && !closed) R.string.nav_err_superseded else reason
+    }
 
     /** Starts the trip on the route [route] gives, on [background]. */
     private suspend fun drive(simulated: Boolean, route: () -> PlannedRoute?): Int? {

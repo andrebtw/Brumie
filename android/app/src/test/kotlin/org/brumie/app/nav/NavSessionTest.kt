@@ -3,9 +3,16 @@ package org.brumie.app.nav
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -109,8 +116,14 @@ private class FakePlan(vararg answers: PlanState) : RoutePlan(NoHandle) {
     var failure: Exception? = null
     var card: PlannedRoute? = PlannedRoute(NoHandle)
 
+    /** Holds the next [waitChange] until counted down. */
+    var gate: CountDownLatch? = null
+    val entered = CountDownLatch(1)
+
     override fun waitChange(seen: UInt): PlanState {
         this.seen += seen
+        entered.countDown()
+        gate?.let { check(it.await(10, TimeUnit.SECONDS)) { "never released" } }
         answers.removeFirstOrNull()?.let { return it }
         failure?.let { throw it }
         waiting.countDown()
@@ -125,7 +138,35 @@ private class FakePlan(vararg answers: PlanState) : RoutePlan(NoHandle) {
 
     override fun close() { closes++ }
 
-    override fun route(card: UInt): PlannedRoute? = this.card
+    /** As a plan the session already freed. */
+    var destroyed = false
+
+    override fun route(card: UInt): PlannedRoute? {
+        check(!destroyed) { "destroyed" }
+        return this.card
+    }
+}
+
+/** A caller's thread that runs nothing until told: its coroutines resume when the test says. */
+private class Held : CoroutineDispatcher() {
+    private val queue = LinkedBlockingQueue<Runnable>()
+
+    private var free = false
+
+    @Synchronized
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        if (free) Dispatchers.Default.dispatch(context, block) else queue.put(block)
+    }
+
+    /** Runs everything from now on, so that a test that fails here ends. */
+    @Synchronized
+    fun letGo() {
+        free = true
+        while (true) Dispatchers.Default.dispatch(Dispatchers.Default, queue.poll() ?: break)
+    }
+
+    /** Runs the next resumption, waiting for it to be queued. */
+    fun runOne() = checkNotNull(queue.poll(10, TimeUnit.SECONDS)) { "nothing to run" }.run()
 }
 
 class NavSessionTest {
@@ -443,5 +484,110 @@ class NavSessionTest {
         assertEquals(R.string.nav_err_superseded, answer.await())
         assertEquals(1, plan.cancels)
         assertEquals(1, plan.closes)
+    }
+
+    /**
+     * [meanwhile] runs after a state has come back from [FakePlan.waitChange] but before [plan]'s
+     * caller, on the test's thread, gets to see it.
+     */
+    private fun lateState(meanwhile: CoroutineScope.(NavSession) -> Job?) = runBlocking {
+        Executors.newSingleThreadExecutor().use { thread ->
+            val session = NavSession(nav, clock = { now }, waiting = thread.asCoroutineDispatcher()) {}
+            val gate = CountDownLatch(1)
+            val plan = FakePlan(state(1, done = true)).apply { this.gate = gate }
+            nav.routes = { plan }
+            val states = mutableListOf<PlanState>()
+            val answer = async { session.plan(center, center) { s, _ -> states += s } }
+            withContext(Dispatchers.IO) { assertTrue(plan.entered.await(10, TimeUnit.SECONDS)) }
+            gate.countDown()
+            // Blocks this thread until the wait has answered and queued the caller's resumption.
+            thread.submit {}.get(10, TimeUnit.SECONDS)
+            val other = meanwhile(session)
+            val reason = answer.await()
+            // It waits on [thread] too.
+            other?.join()
+            assertEquals("no stale state", emptyList<PlanState>(), states)
+            assertEquals(1, plan.cancels)
+            assertEquals(1, plan.closes)
+            reason
+        }
+    }
+
+    @Test fun aStateArrivingAfterCloseIsDropped() {
+        val reason = lateState {
+            it.close({}, {})
+            null
+        }
+        assertEquals(R.string.nav_err_closed, reason)
+    }
+
+    @Test fun aStateArrivingAfterANewerPlanIsDropped() {
+        val newer = FakePlan(state(7, done = true))
+        val states = mutableListOf<PlanState>()
+        val reason = lateState { session ->
+            nav.routes = { newer }
+            launch(start = CoroutineStart.UNDISPATCHED) { session.plan(center, center) { s, _ -> states += s } }
+        }
+        assertEquals(R.string.nav_err_superseded, reason)
+        assertEquals(listOf(state(7, done = true)), states)
+        assertEquals(0, newer.cancels + newer.closes)
+    }
+
+    /** The older call resumes after the newer one has its plan. */
+    @Test fun anOlderPlanResumingLateLeavesTheNewerOneAlone() = runBlocking {
+        val older = FakePlan(state(1, done = true))
+        val newer = FakePlan(state(1, done = false), state(2, done = true))
+        val plans = ArrayDeque(listOf(older, newer))
+        nav.routes = { plans.removeFirst() }
+        val held = Held()
+        val olderStates = mutableListOf<PlanState>()
+        val olderAnswer = async(held) { session.plan(center, center) { s, _ -> olderStates += s } }
+        held.runOne()
+        val newerStates = mutableListOf<PlanState>()
+        assertNull(session.plan(center, center) { s, _ -> newerStates += s })
+        // Only now does the older call hear that its plan was made.
+        held.runOne()
+        held.letGo()
+        assertEquals(R.string.nav_err_superseded, olderAnswer.await())
+        assertEquals(emptyList<PlanState>(), olderStates)
+        assertEquals(listOf(state(1, false), state(2, true)), newerStates)
+        assertEquals(1, older.cancels)
+        assertEquals(1, older.closes)
+        assertEquals(0, newer.cancels + newer.closes)
+    }
+
+    /** The newest request must be the last one the navigator sees: it keeps only that one. */
+    @Test fun plansReachTheNavigatorInTheOrderAsked() = runBlocking {
+        val firstIn = CountDownLatch(1)
+        val firstOut = CountDownLatch(1)
+        val secondIn = CountDownLatch(1)
+        val plans = listOf(FakePlan(state(1, done = true)), FakePlan(state(1, done = true)))
+        val asked = AtomicInteger()
+        nav.routes = {
+            val n = asked.getAndIncrement()
+            if (n == 0) {
+                firstIn.countDown()
+                firstOut.await(10, TimeUnit.SECONDS)
+            } else {
+                secondIn.countDown()
+            }
+            plans[n]
+        }
+        val first = async { session.plan(center, center) { _, _ -> } }
+        withContext(Dispatchers.IO) { assertTrue(firstIn.await(10, TimeUnit.SECONDS)) }
+        val second = async { session.plan(center, center) { _, _ -> } }
+        withContext(Dispatchers.IO) {
+            assertFalse("overtook the first", secondIn.await(300, TimeUnit.MILLISECONDS))
+        }
+        firstOut.countDown()
+        assertEquals(R.string.nav_err_superseded, first.await())
+        assertNull(second.await())
+    }
+
+    @Test fun startingAReplacedPlanSaysSo() = runBlocking {
+        val plan = FakePlan().apply { destroyed = true }
+        assertEquals(R.string.nav_err_superseded, session.start(plan, 0u, false))
+        close()
+        assertEquals(R.string.nav_err_closed, session.start(plan, 0u, false))
     }
 }
