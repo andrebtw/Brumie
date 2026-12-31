@@ -17,9 +17,10 @@
 //!   (`submit`, `set_generation`, `try_recv`) or alone (`cancel_choices`),
 //!   never the other way round: the workers call `notify` without their
 //!   lock held.
-//! * A route plan's lock is taken inside the navigator lock (to hand it an
-//!   answer or to end it) or alone, never the other way round. Its waiting
-//!   call holds no other lock.
+//! * A route plan's locks are taken inside the navigator lock (to hand it
+//!   an answer or to end it) or alone, never the other way round. Its
+//!   waiting call holds no other lock. The answers are made into cards after
+//!   the navigator lock is released: that takes long on long routes.
 //! * `search` guards the one reused search scratch; a search holds it, not
 //!   the navigator lock.
 //!
@@ -403,6 +404,9 @@ struct Running {
     drawn_generation: Option<u32>,
     /// Toll switches that found no route.
     toll_failures: u32,
+    /// `State::options` has its toll choice from this trip's switch, not
+    /// from a later `set_options`: a failed switch takes it back.
+    set_toll_option: bool,
     /// The simulated car and clock of a simulated trip.
     #[cfg(feature = "sim-drive")]
     sim: Option<crate::sim::SimTrip>,
@@ -806,6 +810,7 @@ impl Navigator {
             return;
         };
         let mut answered = false;
+        let mut plan: Option<Arc<RoutePlan>> = None;
         while let Some(result) = workers.try_recv() {
             match result {
                 JobResult::Route { id, result, .. } => {
@@ -824,12 +829,14 @@ impl Navigator {
                     ..
                 } => {
                     if let Some(p) = s.plan(id) {
-                        p.add(route_type, route);
+                        p.push(route_type, route);
+                        plan = Some(p);
                     }
                 }
                 JobResult::ChoicesDone { id, error } => {
                     if let Some(p) = s.plan(id) {
                         p.finish(error.map(NavError::from));
+                        plan = Some(p);
                     }
                 }
                 nav => {
@@ -841,7 +848,10 @@ impl Navigator {
                         if allowed != before {
                             // A toll switch found no route and went back.
                             t.toll_failures = t.toll_failures.saturating_add(1);
-                            s.options.tolls_allowed = allowed;
+                            // Unless the choice was set again meanwhile.
+                            if t.set_toll_option {
+                                s.options.tolls_allowed = allowed;
+                            }
                         }
                     }
                 }
@@ -850,6 +860,11 @@ impl Navigator {
         drop(s);
         if answered {
             self.plan_cv.notify_all();
+        }
+        // After the lock: it takes long, and the render thread waits for
+        // the lock. Only one plan gets answers while it is held.
+        if let Some(p) = plan {
+            p.fold();
         }
         // Dropped after the lock: if `close` ran meanwhile this may be the
         // last handle; its drop (on this routing thread) joins only the
@@ -1054,7 +1069,11 @@ impl Navigator {
 
     /// Sets what the next plans may use. A running trip is untouched.
     pub fn set_options(&self, o: TripOptions) {
-        self.lock().options = o.into();
+        let mut s = self.lock();
+        s.options = o.into();
+        if let Some(t) = s.trip.as_mut() {
+            t.set_toll_option = false;
+        }
     }
 
     /// Starts searching the routes of every type from `from` (`None`: the
@@ -1208,6 +1227,7 @@ impl Navigator {
             usable_fix_ms: None,
             drawn_generation: None,
             toll_failures: 0,
+            set_toll_option: false,
             #[cfg(feature = "sim-drive")]
             sim,
         });
@@ -1284,6 +1304,7 @@ impl Navigator {
             (Some(t), Some(w)) => {
                 let switched = t.view.toggle_tolls(w);
                 options.tolls_allowed = t.view.trip().options.tolls_allowed;
+                t.set_toll_option = true;
                 switched
             }
             _ => {
@@ -2011,6 +2032,24 @@ pub(crate) mod tests {
         // The next trip starts from zero.
         real_trip(&n);
         assert_eq!(n.snapshot().expect("a trip").toll_failures, 0);
+        n.close();
+    }
+
+    #[test]
+    fn a_failed_toll_toggle_keeps_options_set_meanwhile() {
+        let n = trip_without_toll_alternative(|_| fix_at(OUTSIDE, 0.0));
+        // The answer waits until the options are set.
+        n.hold_notify(true);
+        assert!(!n.toggle_tolls(), "not at once");
+        let set = TripOptions {
+            tolls_allowed: false,
+            highways_allowed: false,
+        };
+        n.set_options(set);
+        n.hold_notify(false);
+        spin_until(|| n.snapshot().expect("a trip").toll_failures == 1);
+        assert!(n.snapshot().expect("a trip").tolls_allowed, "went back");
+        assert_eq!(n.options(), set);
         n.close();
     }
 

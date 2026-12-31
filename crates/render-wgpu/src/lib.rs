@@ -10,7 +10,7 @@ mod text;
 
 pub use cache::{CacheKey, MAX_CACHED_TILES, TileCache};
 pub use overlay::{
-    MIN_ACCURACY_RADIUS_PX, MapOverlay, PlacePin, PositionDot, Puck, RouteTag, place_pin_box,
+    MapOverlay, PlacePin, PositionDot, Puck, RouteTag, accuracy_radius, place_pin_box,
 };
 pub use prep::{PREP_RESULTS_CAP, PrepJob, PreparedTile, TilePrep};
 pub use tessellate::{

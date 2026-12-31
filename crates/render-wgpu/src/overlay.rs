@@ -157,7 +157,7 @@ const DOT_RADIUS_PX: f32 = 12.0;
 const DOT_BORDER_PX: f32 = 4.5;
 /// The smallest accuracy disc's radius, in logical px: 9 px of it show beyond
 /// the dot's border.
-pub const MIN_ACCURACY_RADIUS_PX: f32 = DOT_RADIUS_PX + DOT_BORDER_PX + 9.0;
+const MIN_ACCURACY_RADIUS_PX: f32 = DOT_RADIUS_PX + DOT_BORDER_PX + 9.0;
 /// 18 % opacity.
 const ACCURACY_ALPHA: u8 = 46;
 /// The dot when the fix is old.
@@ -259,6 +259,24 @@ pub(crate) fn puck_mesh(camera: &Camera, p: Puck, fill: Rgba) -> TileMesh {
     mesh
 }
 
+/// Radius of the accuracy disc `camera` shows for `dot`, in world units;
+/// `None` for no disc. [`MIN_ACCURACY_RADIUS_PX`] at least.
+pub fn accuracy_radius(dot: &PositionDot, camera: &Camera) -> Option<f64> {
+    if !dot.accuracy_m.is_finite() {
+        return None;
+    }
+    // World units per meter grow with the latitude (Mercator).
+    let lat = unproject(dot.pos).lat.to_radians();
+    let ground = f64::from(dot.accuracy_m.max(0.0)) / (EARTH_CIRCUMFERENCE_M * lat.cos());
+    let px_per_unit = camera.world_to_local(WorldPoint {
+        x: dot.pos.x + 1.0,
+        ..dot.pos
+    })[0]
+        - camera.world_to_local(dot.pos)[0];
+    let min_px = f64::from(MIN_ACCURACY_RADIUS_PX) * camera.effective_pixel_ratio();
+    Some(ground.max(min_px / px_per_unit))
+}
+
 /// The position of `dot` in screen px: its accuracy disc on the ground, then
 /// the dot, filled with `nav` when the fix is fresh. Empty when the position
 /// is behind the camera.
@@ -269,16 +287,7 @@ pub(crate) fn position_mesh(camera: &Camera, dot: PositionDot, nav: Rgba) -> Til
     };
     let k = camera.effective_pixel_ratio() as f32;
     let fill = if dot.fresh { nav } else { OLD_FIX_GREY };
-    if dot.accuracy_m.is_finite() {
-        // World units per meter grow with the latitude (Mercator).
-        let lat = unproject(dot.pos).lat.to_radians();
-        let ground = f64::from(dot.accuracy_m.max(0.0)) / (EARTH_CIRCUMFERENCE_M * lat.cos());
-        let px_per_unit = camera.world_to_local(WorldPoint {
-            x: dot.pos.x + 1.0,
-            ..dot.pos
-        })[0]
-            - camera.world_to_local(dot.pos)[0];
-        let radius = ground.max(f64::from(MIN_ACCURACY_RADIUS_PX * k) / px_per_unit);
+    if let Some(radius) = accuracy_radius(&dot, camera) {
         // Points behind a tilted camera are left out: the disc is cut there.
         let rim: Vec<[f32; 2]> = (0..CIRCLE_STEPS)
             .filter_map(|i| {

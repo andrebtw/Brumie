@@ -4,17 +4,23 @@
 //!
 //! # Locks
 //!
-//! A plan has one lock of its own, taken after the navigator's or alone,
-//! never held while calling anything else. Waiting on it holds no other
-//! lock. The navigator hands it the routing answers and keeps only a `Weak`
-//! to it: a plan nobody holds any more cancels its search.
+//! A plan's `found` and `inbox` are taken after the navigator's lock or
+//! `folding`, or alone, only to copy or move handles, and never held while
+//! calling anything else: the render thread takes `found`. Waiting on
+//! `found` holds no other lock. The navigator hands the routing answers over
+//! under its lock ([`RoutePlan::push`]) and folds them after releasing it
+//! ([`RoutePlan::fold`], under `folding`): comparing routes and making the
+//! map's lines takes milliseconds on long ones, on the routing thread that
+//! brought the answer. The navigator keeps only a `Weak` to the plan: a
+//! plan nobody holds any more cancels its search.
 //!
 //! Nothing here logs, and the `Debug` of [`RoutePlan`] prints `<hidden>`.
 
 use brumie_core::geo::LonLat;
 use brumie_core::nav::Trip;
 use brumie_core::routing::{Route, RouteCard, RouteOptions, RouteType, add_choice};
-use brumie_host::{LoadedPack, RoutingWorkers};
+use brumie_host::{LoadedPack, PlanView, RoutingWorkers};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
@@ -96,16 +102,32 @@ pub struct RoutePlan {
     options: RouteOptions,
     pack: Weak<LoadedPack>,
     workers: Weak<RoutingWorkers>,
+    /// Answers still to fold, oldest first.
+    inbox: Mutex<VecDeque<Answer>>,
+    /// Held while folding: both routing threads may, and the answers must
+    /// stay in order.
+    folding: Mutex<()>,
     found: Mutex<Found>,
     /// Wakes `wait_change`.
     changed: Condvar,
+    /// Test only: times a `wait_change` found nothing new, and waits.
+    #[cfg(test)]
+    waits: std::sync::atomic::AtomicUsize,
 }
 
-#[derive(Default)]
+/// What the routing threads found.
+enum Answer {
+    Route(RouteType, Route),
+    /// Every type was searched; the error when none gave a route.
+    Done(Option<NavError>),
+}
+
 struct Found {
     version: u32,
     done: bool,
-    cards: Vec<RouteCard>,
+    cards: Arc<Vec<RouteCard>>,
+    /// What the map shows of `cards`.
+    view: Arc<PlanView>,
     /// Why the plan ended without all its routes. Final.
     error: Option<NavError>,
 }
@@ -157,8 +179,18 @@ impl RoutePlan {
             options,
             pack,
             workers,
-            found: Mutex::default(),
+            inbox: Mutex::default(),
+            folding: Mutex::new(()),
+            found: Mutex::new(Found {
+                version: 0,
+                done: false,
+                cards: Arc::default(),
+                view: Arc::new(PlanView::new(&[])),
+                error: None,
+            }),
             changed: Condvar::new(),
+            #[cfg(test)]
+            waits: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -166,17 +198,60 @@ impl RoutePlan {
         self.id
     }
 
-    /// Takes the route found for `t`.
-    pub(crate) fn add(&self, t: RouteType, route: Route) {
-        self.change(|f| add_choice(&mut f.cards, t, route));
+    /// Queues the route found for `t`. [`Self::fold`] must follow.
+    pub(crate) fn push(&self, t: RouteType, route: Route) {
+        lock(&self.inbox).push_back(Answer::Route(t, route));
     }
 
-    /// Every type was searched; `error` when none gave a route.
+    /// Queues the end: every type was searched; `error` when none gave a
+    /// route. [`Self::fold`] must follow.
     pub(crate) fn finish(&self, error: Option<NavError>) {
+        lock(&self.inbox).push_back(Answer::Done(error));
+    }
+
+    /// Makes cards, and the map's lines, of the queued answers. Takes
+    /// milliseconds on long routes: call it without any lock, never on the
+    /// UI or render thread.
+    pub(crate) fn fold(&self) {
+        let _in_order = lock(&self.folding);
+        loop {
+            // The lock is free again after this statement.
+            let next = lock(&self.inbox).pop_front();
+            match next {
+                Some(Answer::Route(t, route)) => self.add(t, route),
+                Some(Answer::Done(error)) => self.change(|f| {
+                    f.done = true;
+                    f.error = error;
+                }),
+                None => return,
+            }
+        }
+    }
+
+    /// Adds one route, from a copy of the cards: the ones there stay
+    /// readable meanwhile. Under `folding`.
+    fn add(&self, t: RouteType, route: Route) {
+        let (old, old_view) = {
+            let found = lock(&self.found);
+            if found.error.is_some() {
+                return;
+            }
+            (found.cards.clone(), found.view.clone())
+        };
+        let mut cards = Vec::clone(&old);
+        add_choice(&mut cards, t, route);
+        // A type joining a card changes nothing on the map.
+        let view = if cards.len() == old.len() {
+            old_view.clone()
+        } else {
+            Arc::new(PlanView::new(&cards))
+        };
+        let cards = Arc::new(cards);
         self.change(|f| {
-            f.done = true;
-            f.error = error;
+            f.cards = cards;
+            f.view = view;
         });
+        // `old` and `old_view` are freed here, after the lock.
     }
 
     /// Ends the plan early: every `wait_change` fails with `why` from now on.
@@ -184,11 +259,10 @@ impl RoutePlan {
         self.change(|f| f.error = Some(why));
     }
 
-    /// A copy of the cards, unless there are still `known` of them. Cards are
-    /// only ever added; a type joining a card changes nothing on the map.
-    pub(crate) fn cards_unless(&self, known: usize) -> Option<Vec<RouteCard>> {
-        let found = lock(&self.found);
-        (found.cards.len() != known).then(|| found.cards.clone())
+    /// What the map shows of the cards found so far: another one after
+    /// every new card.
+    pub(crate) fn view(&self) -> Arc<PlanView> {
+        lock(&self.found).view.clone()
     }
 
     /// Runs `change` unless the plan failed or was ended, and wakes the
@@ -215,7 +289,12 @@ impl RoutePlan {
         let found = self
             .changed
             .wait_while(lock(&self.found), |f| {
-                f.version == seen && !f.done && f.error.is_none()
+                let nothing_new = f.version == seen && !f.done && f.error.is_none();
+                #[cfg(test)]
+                if nothing_new {
+                    self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                nothing_new
             })
             .unwrap_or_else(PoisonError::into_inner);
         match found.error {
@@ -227,8 +306,9 @@ impl RoutePlan {
     /// The route of card `card`, ready to drive with the card's first type
     /// and the plan's options. `None` without such a card.
     pub fn route(&self, card: u32) -> Option<Arc<PlannedRoute>> {
-        let found = lock(&self.found);
-        let card = found.cards.get(card as usize)?;
+        // Copied outside the lock: a route can be long.
+        let cards = lock(&self.found).cards.clone();
+        let card = cards.get(card as usize)?;
         Some(Arc::new(PlannedRoute {
             route: card.route.clone(),
             trip: Trip {
@@ -271,6 +351,7 @@ mod tests {
     use crate::nav::{GeoPoint, TripStatus};
     use crate::pack::PackHandle;
     use brumie_host::{Gate, JobResult, WorkerOptions};
+    use std::sync::atomic::Ordering::SeqCst;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -302,13 +383,17 @@ mod tests {
         (n, gate)
     }
 
-    /// The result of `wait_change(0)` on a thread of its own.
+    /// The result of `wait_change(0)` on a thread of its own, which waits
+    /// when this returns: what the test does next must wake it.
     fn waiter(plan: &Arc<RoutePlan>) -> mpsc::Receiver<Result<PlanState, NavError>> {
         let (tx, rx) = mpsc::channel();
-        let plan = plan.clone();
+        let before = plan.waits.load(SeqCst);
+        let waiting = plan.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(plan.wait_change(0));
+            let _ = tx.send(waiting.wait_change(0));
         });
+        // Counted under the plan's lock, which only the wait gives back.
+        spin_until(|| plan.waits.load(SeqCst) > before);
         rx
     }
 
@@ -518,6 +603,75 @@ mod tests {
         let result = n.next_result().expect("an answer");
         assert!(matches!(result, JobResult::Superseded { .. }), "{result:?}");
         n.hold_notify(false);
+        n.close();
+    }
+
+    #[test]
+    fn a_new_card_wakes_a_waiting_plan() {
+        let (n, gate) = gated();
+        let plan = n.plan_routes(Some(JAUDE), STATION).expect("a plan");
+        let waiting = waiter(&plan);
+        gate.open();
+        assert_eq!(answer(&waiting).expect("a card").cards.len(), 1);
+        n.close();
+    }
+
+    /// Making cards takes long on long routes: neither the navigator's lock
+    /// nor the plan's, which the render thread takes, may be held for it.
+    #[test]
+    fn cards_are_made_without_a_lock_the_map_takes() {
+        let (n, gate) = gated();
+        let plan = n.plan_routes(Some(JAUDE), STATION).expect("a plan");
+        let folding = lock(&plan.folding);
+        gate.open();
+        spin_until(|| !lock(&plan.inbox).is_empty());
+        // The routing thread is about to fold, or waits to.
+        bounded({
+            let (n, plan) = (n.clone(), plan.clone());
+            move || {
+                n.on_fix(fix_at(JAUDE, 0.0));
+                assert!(n.position().is_some());
+                assert_eq!(plan.view().bounds(), None);
+                assert!(plan.route(0).is_none());
+            }
+        });
+        drop(folding);
+        states(&plan).expect("routes");
+        assert!(plan.view().bounds().is_some());
+        n.close();
+    }
+
+    #[test]
+    fn the_map_view_changes_only_with_a_new_card() {
+        let n = nav();
+        let route = bounded({
+            let n = n.clone();
+            move || n.plan_fastest(Some(JAUDE), STATION)
+        })
+        .expect("a route");
+        let to = STATION.into();
+        let plan = RoutePlan::new(1, to, RouteOptions::ALLOW_ALL, Weak::new(), Weak::new());
+        let none = plan.view();
+        plan.push(RouteType::Fastest, route.route.clone());
+        assert!(Arc::ptr_eq(&plan.view(), &none), "not folded yet");
+        plan.fold();
+        let one = plan.view();
+        assert!(!Arc::ptr_eq(&one, &none));
+        // The same route: a type more on the card.
+        plan.push(RouteType::Eco, route.route.clone());
+        plan.finish(None);
+        plan.fold();
+        assert!(Arc::ptr_eq(&plan.view(), &one));
+        let state = plan.wait_change(0).expect("a state");
+        assert!(state.done && state.version == 3);
+        assert_eq!(state.cards.len(), 1);
+        assert_eq!(state.cards[0].kinds, [RouteKind::Fastest, RouteKind::Eco]);
+        // Nothing is added to an ended plan.
+        plan.end(NavError::Closed);
+        plan.push(RouteType::Shortest, route.route.clone());
+        plan.finish(None);
+        plan.fold();
+        assert_eq!(plan.wait_change(0), Err(NavError::Closed));
         n.close();
     }
 

@@ -11,7 +11,7 @@ use brumie_core::style::{LabelPalette, OverlayColors};
 use brumie_core::view::{Camera, CameraPose};
 use brumie_host::PlanView;
 use brumie_render_wgpu::{
-    MIN_ACCURACY_RADIUS_PX, MapOverlay, PlacePin, PositionDot, TappedLabel, place_pin_box,
+    MapOverlay, PlacePin, PositionDot, TappedLabel, accuracy_radius, place_pin_box,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -36,7 +36,6 @@ const JUMP_SCREENS: f64 = 3.0;
 /// A change of the position or its accuracy disc smaller than this, in
 /// logical px, is not drawn.
 const STILL_PX: f64 = 1.0;
-const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
 
 /// A place of the category shown.
 #[derive(Clone, Copy, PartialEq, uniffi::Record)]
@@ -146,9 +145,8 @@ pub(crate) struct Browse {
 
 struct ShownPlan {
     plan: Arc<RoutePlan>,
-    /// Of the plan's first `cards` cards.
-    view: PlanView,
-    cards: usize,
+    /// Made by the plan, off the render thread.
+    view: Arc<PlanView>,
     selected: usize,
     tags: Vec<String>,
 }
@@ -192,9 +190,8 @@ impl Browse {
             (new, shown) => {
                 self.changed |= new.is_some() || shown.is_some();
                 let new = new.map(|r| ShownPlan {
+                    view: r.plan.view(),
                     plan: r.plan,
-                    view: PlanView::new(&[]),
-                    cards: 0,
                     selected: r.selected,
                     tags: r.tags,
                 });
@@ -205,13 +202,12 @@ impl Browse {
 
     /// Takes the cards found since the last call.
     pub(crate) fn refresh_plan(&mut self) {
-        if let Some(p) = &mut self.plan
-            && let Some(cards) = p.plan.cards_unless(p.cards)
-        {
-            // Built from a copy: the plan's lock is free again.
-            p.view = PlanView::new(&cards);
-            p.cards = cards.len();
-            self.changed = true;
+        if let Some(p) = &mut self.plan {
+            let view = p.plan.view();
+            if !Arc::ptr_eq(&view, &p.view) {
+                p.view = view;
+                self.changed = true;
+            }
         }
     }
 
@@ -353,14 +349,7 @@ impl Browse {
 /// `a` and `b` are drawn less than [`STILL_PX`] apart.
 fn looks_same(a: &PositionDot, b: &PositionDot, camera: &Camera) -> bool {
     let px_per_unit = 256.0 * camera.pose().zoom.exp2();
-    let radius = |d: &PositionDot| {
-        if !d.accuracy_m.is_finite() {
-            return 0.0;
-        }
-        let lat = brumie_core::geo::unproject(d.pos).lat.to_radians();
-        (f64::from(d.accuracy_m) / (EARTH_CIRCUMFERENCE_M * lat.cos()) * px_per_unit)
-            .max(f64::from(MIN_ACCURACY_RADIUS_PX))
-    };
+    let radius = |d| accuracy_radius(d, camera).unwrap_or(0.0) * px_per_unit;
     a.fresh == b.fresh
         && (a.pos.x - b.pos.x).hypot(a.pos.y - b.pos.y) * px_per_unit < STILL_PX
         && (radius(a) - radius(b)).abs() < STILL_PX

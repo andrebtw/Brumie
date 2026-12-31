@@ -18,7 +18,7 @@
 //! The locks of others taken while holding `inner`, one at a time, by
 //! `render_frame`: the navigator's (`Navigator::drive_frame`, then
 //! `Navigator::position` without a trip) and the shown plan's
-//! (`RoutePlan::cards_unless`). The order is always `inner`, then navigator,
+//! (`RoutePlan::view`). The order is always `inner`, then navigator,
 //! then the plan's; neither takes a `MapView` lock. A plan's last handle
 //! takes locks when dropped, so plans are dropped with none held.
 //!
@@ -1894,7 +1894,7 @@ mod tests {
         }
 
         #[test]
-        fn recenter_without_a_trip_does_nothing() {
+        fn recenter_without_a_position_does_nothing() {
             let m = sized_map();
             m.recenter();
             assert!(!m.step_for_test(0));
@@ -2403,6 +2403,29 @@ mod tests {
             assert!(o.pin.is_none() && o.pins.is_empty());
             m.step_for_test(0);
             assert!(made(&m).is_none());
+        }
+
+        /// `PlaceIcon` indexes the palette, which has the order of core's
+        /// `PoiClass`.
+        #[test]
+        fn pins_have_the_color_of_their_category() {
+            let colors = [
+                (PlaceIcon::Pharmacy, [0x2E, 0x8B, 0x57]),
+                (PlaceIcon::Grocery, [0x7A, 0x6A, 0x9E]),
+                (PlaceIcon::Bakery, [0x9A, 0x7B, 0x4F]),
+                (PlaceIcon::Restaurant, [0x9A, 0x7B, 0x4F]),
+                (PlaceIcon::Fuel, [0x5B, 0x64, 0x72]),
+                (PlaceIcon::Parking, [0x3D, 0x63, 0xC9]),
+                (PlaceIcon::Other, [0x7D, 0x85, 0x90]),
+            ];
+            let m = map_at(16.0);
+            m.show_pins(colors.iter().map(|&(icon, _)| pin(JAUDE, icon)).collect());
+            m.step_for_test(0);
+            let pins = made(&m).expect("pins").pins;
+            assert_eq!(pins.len(), colors.len());
+            for (pin, (icon, [r, g, b])) in pins.iter().zip(colors) {
+                assert_eq!(pin.color.0, [r, g, b, 0xFF], "{icon:?}");
+            }
         }
 
         #[test]
