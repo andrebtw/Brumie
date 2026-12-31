@@ -298,7 +298,7 @@ fn run<'a>(
 }
 
 /// Cuts `s` to at most `max` bytes at a char boundary.
-fn cut(s: &str, max: usize) -> &str {
+pub(super) fn cut(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -308,7 +308,7 @@ fn cut(s: &str, max: usize) -> &str {
 
 /// The last run of letters and digits in `s` (the raw last word, as
 /// `tokenize` splits it).
-fn last_word(s: &str) -> &str {
+pub(super) fn last_word(s: &str) -> &str {
     let s = s.trim_end_matches(|c: char| !c.is_alphanumeric());
     let start = s
         .char_indices()
@@ -451,7 +451,7 @@ fn locate(
 }
 
 /// Equirectangular distance in metres; `cos_lat` is the cosine of `a`'s latitude.
-fn distance_cos(a: LonLat, b: LonLat, cos_lat: f64) -> f64 {
+pub(super) fn distance_cos(a: LonLat, b: LonLat, cos_lat: f64) -> f64 {
     let mut dlon = b.lon - a.lon;
     if dlon > 180.0 {
         dlon -= 360.0;

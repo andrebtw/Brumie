@@ -40,6 +40,7 @@ class DriveModelTest {
             remainingM = 31_000.0,
             remainingS = 1380.0,
             tollsAllowed = true,
+            tollFailures = 0u,
             generation = 0u,
             lastRerouteMs = null,
             sim = null,

@@ -2,7 +2,10 @@
 #![no_main]
 
 use brumie_core::geo::LonLat;
-use brumie_core::search::{MAX_RESULTS, SearchIndex, SearchScratch, search};
+use brumie_core::search::{
+    MAX_NEARBY, MAX_RESULTS, SearchIndex, SearchScratch, category_of_query, nearest_in_category,
+    search,
+};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -66,5 +69,14 @@ fuzz_target!(|data: &[u8]| {
     ] {
         let results = search(&ix, q, reference, &mut scratch, MAX_RESULTS);
         assert!(results.len() <= MAX_RESULTS);
+        let _ = category_of_query(q);
+    }
+    for category in [0, 1, 45, u16::MAX] {
+        let near = nearest_in_category(&ix, category, reference, MAX_NEARBY);
+        assert!(near.len() <= MAX_NEARBY);
+        assert!(
+            near.iter()
+                .all(|&id| ix.entry(id).is_some_and(|e| e.category == category))
+        );
     }
 });

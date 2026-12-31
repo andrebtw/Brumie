@@ -66,7 +66,7 @@ class NavSession(
         return withContext(background) {
             val fix = lastFix?.fix?.takeIf { hasPosition() }
             val near = if (fix != null) GeoPoint(fix.lon, fix.lat) else center
-            call(emptyList()) { navigator.search(query, near, MAX_HITS) }
+            call(emptyList()) { navigator.search(query, near, MAX_HITS).hits }
         }
     }
 

@@ -10,15 +10,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.brumie.app.R
+import org.brumie.app.search.searchHit
 import org.brumie.ffi.GeoPoint
 import org.brumie.ffi.GpsFix
+import org.brumie.ffi.HitKind
 import org.brumie.ffi.InternalException
+import org.brumie.ffi.MapLabel
 import org.brumie.ffi.NavException
 import org.brumie.ffi.NavigatorInterface
 import org.brumie.ffi.NoHandle
 import org.brumie.ffi.PlannedRoute
+import org.brumie.ffi.RoutePlan
+import org.brumie.ffi.SearchAnswer
 import org.brumie.ffi.SearchHit
 import org.brumie.ffi.SimGps
+import org.brumie.ffi.TripOptions
 import org.brumie.ffi.TripSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,8 +56,20 @@ private class FakeNavigator : NavigatorInterface {
     override fun hasRouting() = call { true }
     override fun onFix(fix: GpsFix) = call { events += "onFix"; Unit }
     override fun planFastest(from: GeoPoint?, to: GeoPoint) = call { plan() }
-    override fun search(query: String, near: GeoPoint, max: UInt): List<SearchHit> =
-        call { this.near = near; assertEquals(20u, max); listOf(SearchHit(query, "", near, 0.0)) }
+    override fun hasSearch() = call { true }
+    override fun search(query: String, near: GeoPoint, max: UInt): SearchAnswer = call {
+        this.near = near
+        assertEquals(20u, max)
+        SearchAnswer(listOf(searchHit(HitKind.PLACE, query, place = near)), null)
+    }
+    override fun placesInCategory(category: UShort, near: GeoPoint, max: UInt): List<SearchHit> =
+        call { emptyList() }
+    override fun describe(label: MapLabel, near: GeoPoint) =
+        call { searchHit(HitKind.PLACE, label.text, place = label.place) }
+    override fun point(at: GeoPoint, near: GeoPoint) = call { searchHit(HitKind.POINT, place = at) }
+    override fun options() = call { TripOptions(tollsAllowed = true, highwaysAllowed = true) }
+    override fun setOptions(o: TripOptions) = call { }
+    override fun planRoutes(from: GeoPoint?, to: GeoPoint): RoutePlan = call { throw NavException.NotAvailable() }
     override fun shutdown() = call { events += "shutdown"; Unit }
     override fun simCycleGps(): SimGps = call { throw NavException.NotAvailable() }
     override fun simSetTimeSpeed(speed: UInt) = call { throw NavException.NotAvailable() }

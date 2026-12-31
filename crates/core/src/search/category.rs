@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! French category table: OSM tags to a label and search words.
+//! French category table: OSM tags to a label and search words. Also which
+//! category a query names, and the icon class of a category.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::query::{MAX_QUERY_BYTES, cut, last_word};
+use super::{fold_into, is_stop_word, tokenize};
+use crate::labels::PoiClass;
+
+/// Fewest letters (bytes, once folded) that stand for the start of a word.
+const MIN_PREFIX: usize = 3;
 
 /// One category of point of interest.
 ///
@@ -13,6 +24,10 @@ pub struct Category {
     pub label: &'static str,
     /// Search words, in `tokenize` normal form (one token each).
     pub words: &'static [&'static str],
+    /// English words, in the same form. Only [`category_of_query`] knows
+    /// them: they are neither indexed nor ranked. One of another category's
+    /// words, in either language, must not be repeated here.
+    pub words_en: &'static [&'static str],
     /// OSM `(key, value)` tags that map to this category (any one of them).
     pub osm: &'static [(&'static str, &'static str)],
     /// A second `(key, value)` tag the object must also carry, if any
@@ -24,21 +39,23 @@ pub struct Category {
 }
 
 macro_rules! cat {
-    ($id:expr, $label:expr, [$($w:expr),+], [$(($k:expr, $v:expr)),+], $unnamed:expr) => {
+    ($id:expr, $label:expr, [$($w:expr),+], [$($e:expr),+], [$(($k:expr, $v:expr)),+], $unnamed:expr) => {
         Category {
             id: $id,
             label: $label,
             words: &[$($w),+],
+            words_en: &[$($e),+],
             osm: &[$(($k, $v)),+],
             also: None,
             findable_unnamed: $unnamed,
         }
     };
-    ($id:expr, $label:expr, [$($w:expr),+], [$(($k:expr, $v:expr)),+], also ($ak:expr, $av:expr), $unnamed:expr) => {
+    ($id:expr, $label:expr, [$($w:expr),+], [$($e:expr),+], [$(($k:expr, $v:expr)),+], also ($ak:expr, $av:expr), $unnamed:expr) => {
         Category {
             id: $id,
             label: $label,
             words: &[$($w),+],
+            words_en: &[$($e),+],
             osm: &[$(($k, $v)),+],
             also: Some(($ak, $av)),
             findable_unnamed: $unnamed,
@@ -53,12 +70,14 @@ pub const CATEGORIES: &[Category] = &[
         1,
         "Boulangerie",
         ["boulangerie", "pain"],
+        ["bakery", "bread"],
         [("shop", "bakery")],
         false
     ),
     cat!(
         2,
         "Restaurant",
+        ["restaurant"],
         ["restaurant"],
         [("amenity", "restaurant")],
         false
@@ -67,6 +86,7 @@ pub const CATEGORIES: &[Category] = &[
         3,
         "Fast-food",
         ["fastfood", "burger"],
+        ["fastfood", "fast", "food", "burger"],
         [("amenity", "fast_food")],
         false
     ),
@@ -74,15 +94,24 @@ pub const CATEGORIES: &[Category] = &[
         4,
         "Café",
         ["cafe", "bar"],
+        ["cafe", "coffee", "bar", "pub"],
         [("amenity", "cafe"), ("amenity", "bar")],
         false
     ),
-    cat!(5, "Boucherie", ["boucherie"], [("shop", "butcher")], false),
+    cat!(
+        5,
+        "Boucherie",
+        ["boucherie"],
+        ["butcher"],
+        [("shop", "butcher")],
+        false
+    ),
     // Fuel and charging
     cat!(
         6,
         "Station-service",
         ["station", "essence", "carburant", "service", "gazole"],
+        ["fuel", "petrol", "gas", "gasoline", "diesel", "station"],
         [("amenity", "fuel")],
         true
     ),
@@ -90,6 +119,7 @@ pub const CATEGORIES: &[Category] = &[
         7,
         "Borne de recharge",
         ["borne", "recharge", "electrique"],
+        ["charging", "charger", "electric"],
         [("amenity", "charging_station")],
         true
     ),
@@ -98,6 +128,7 @@ pub const CATEGORIES: &[Category] = &[
         8,
         "Pharmacie",
         ["pharmacie"],
+        ["pharmacy", "chemist", "drugstore"],
         [("amenity", "pharmacy")],
         true
     ),
@@ -105,6 +136,7 @@ pub const CATEGORIES: &[Category] = &[
         9,
         "Hôpital",
         ["hopital", "urgences"],
+        ["hospital", "emergency"],
         [("amenity", "hospital")],
         false
     ),
@@ -112,6 +144,7 @@ pub const CATEGORIES: &[Category] = &[
         10,
         "Médecin",
         ["medecin", "docteur"],
+        ["doctor", "doctors"],
         [("amenity", "doctors")],
         false
     ),
@@ -119,14 +152,23 @@ pub const CATEGORIES: &[Category] = &[
         11,
         "Dentiste",
         ["dentiste"],
+        ["dentist"],
         [("amenity", "dentist")],
         false
     ),
-    cat!(12, "Clinique", ["clinique"], [("amenity", "clinic")], false),
+    cat!(
+        12,
+        "Clinique",
+        ["clinique"],
+        ["clinic"],
+        [("amenity", "clinic")],
+        false
+    ),
     cat!(
         13,
         "Vétérinaire",
         ["veterinaire"],
+        ["veterinary", "vet"],
         [("amenity", "veterinary")],
         false
     ),
@@ -135,6 +177,7 @@ pub const CATEGORIES: &[Category] = &[
         14,
         "Supermarché",
         ["supermarche", "courses"],
+        ["supermarket", "grocery", "groceries"],
         [("shop", "supermarket")],
         false
     ),
@@ -142,6 +185,7 @@ pub const CATEGORIES: &[Category] = &[
         15,
         "Supérette",
         ["superette", "epicerie"],
+        ["convenience", "minimarket"],
         [("shop", "convenience")],
         false
     ),
@@ -149,6 +193,7 @@ pub const CATEGORIES: &[Category] = &[
         16,
         "Centre commercial",
         ["commercial", "galerie"],
+        ["mall", "shopping"],
         [("shop", "mall")],
         false
     ),
@@ -156,6 +201,7 @@ pub const CATEGORIES: &[Category] = &[
         17,
         "Bricolage",
         ["bricolage", "brico"],
+        ["hardware", "diy"],
         [("shop", "doityourself")],
         false
     ),
@@ -163,15 +209,31 @@ pub const CATEGORIES: &[Category] = &[
         18,
         "Magasin de vêtements",
         ["vetements"],
+        ["clothes", "clothing"],
         [("shop", "clothes")],
         false
     ),
-    cat!(19, "Tabac", ["tabac"], [("shop", "tobacco")], false),
-    cat!(20, "Librairie", ["librairie"], [("shop", "books")], false),
+    cat!(
+        19,
+        "Tabac",
+        ["tabac"],
+        ["tobacco", "tobacconist"],
+        [("shop", "tobacco")],
+        false
+    ),
+    cat!(
+        20,
+        "Librairie",
+        ["librairie"],
+        ["bookshop", "bookstore", "books"],
+        [("shop", "books")],
+        false
+    ),
     cat!(
         21,
         "Garage",
         ["garage", "mecanicien"],
+        ["garage", "mechanic", "repair"],
         [("shop", "car_repair")],
         false
     ),
@@ -179,6 +241,7 @@ pub const CATEGORIES: &[Category] = &[
         22,
         "Lavage auto",
         ["lavage"],
+        ["carwash", "wash"],
         [("amenity", "car_wash")],
         false
     ),
@@ -187,16 +250,32 @@ pub const CATEGORIES: &[Category] = &[
         23,
         "Distributeur de billets",
         ["distributeur", "billets", "atm"],
+        ["atm", "cash"],
         [("amenity", "atm")],
         true
     ),
-    cat!(24, "Banque", ["banque"], [("amenity", "bank")], false),
+    cat!(
+        24,
+        "Banque",
+        ["banque"],
+        ["bank"],
+        [("amenity", "bank")],
+        false
+    ),
     // Lodging
-    cat!(25, "Hôtel", ["hotel"], [("tourism", "hotel")], false),
+    cat!(
+        25,
+        "Hôtel",
+        ["hotel"],
+        ["hotel"],
+        [("tourism", "hotel")],
+        false
+    ),
     cat!(
         26,
         "Camping",
         ["camping"],
+        ["campsite", "campground", "camping"],
         [("tourism", "camp_site")],
         false
     ),
@@ -204,6 +283,7 @@ pub const CATEGORIES: &[Category] = &[
         27,
         "Auberge de jeunesse",
         ["auberge", "hostel"],
+        ["hostel"],
         [("tourism", "hostel")],
         false
     ),
@@ -211,25 +291,49 @@ pub const CATEGORIES: &[Category] = &[
         28,
         "Chambre d'hôtes",
         ["chambre", "gite"],
+        ["guesthouse"],
         [("tourism", "guest_house")],
         false
     ),
     // Parking and toilets
-    cat!(29, "Parking", ["parking"], [("amenity", "parking")], true),
+    cat!(
+        29,
+        "Parking",
+        ["parking"],
+        ["parking", "carpark"],
+        [("amenity", "parking")],
+        true
+    ),
     cat!(
         30,
         "Toilettes",
         ["toilettes", "wc"],
+        ["toilets", "toilet"],
         [("amenity", "toilets")],
         true
     ),
     // Public services
-    cat!(31, "Mairie", ["mairie"], [("amenity", "townhall")], false),
-    cat!(32, "Poste", ["poste"], [("amenity", "post_office")], false),
+    cat!(
+        31,
+        "Mairie",
+        ["mairie"],
+        ["townhall", "town", "hall"],
+        [("amenity", "townhall")],
+        false
+    ),
+    cat!(
+        32,
+        "Poste",
+        ["poste"],
+        ["post"],
+        [("amenity", "post_office")],
+        false
+    ),
     cat!(
         33,
         "Police",
         ["police", "gendarmerie"],
+        ["police"],
         [("amenity", "police")],
         false
     ),
@@ -237,6 +341,7 @@ pub const CATEGORIES: &[Category] = &[
         34,
         "Pompiers",
         ["pompiers"],
+        ["fire", "firefighters"],
         [("amenity", "fire_station")],
         false
     ),
@@ -244,6 +349,7 @@ pub const CATEGORIES: &[Category] = &[
         35,
         "École",
         ["ecole", "college", "lycee"],
+        ["school"],
         [("amenity", "school")],
         false
     ),
@@ -251,6 +357,7 @@ pub const CATEGORIES: &[Category] = &[
         36,
         "Bibliothèque",
         ["bibliotheque", "mediatheque"],
+        ["library"],
         [("amenity", "library")],
         false
     ),
@@ -259,6 +366,7 @@ pub const CATEGORIES: &[Category] = &[
         37,
         "Gare",
         ["gare", "train"],
+        ["train", "railway"],
         [("railway", "station")],
         false
     ),
@@ -266,6 +374,7 @@ pub const CATEGORIES: &[Category] = &[
         38,
         "Arrêt de bus",
         ["arret", "bus"],
+        ["bus", "stop"],
         [("highway", "bus_stop")],
         false
     ),
@@ -273,25 +382,49 @@ pub const CATEGORIES: &[Category] = &[
         39,
         "Aéroport",
         ["aeroport"],
+        ["airport"],
         [("aeroway", "aerodrome")],
         false
     ),
     // Tourism and leisure
-    cat!(40, "Musée", ["musee"], [("tourism", "museum")], false),
+    cat!(
+        40,
+        "Musée",
+        ["musee"],
+        ["museum"],
+        [("tourism", "museum")],
+        false
+    ),
     cat!(
         41,
         "Office de tourisme",
         ["tourisme", "information"],
+        ["tourist", "tourism", "office", "information"],
         [("tourism", "information")],
         also("information", "office"),
         false
     ),
-    cat!(42, "Parc", ["parc", "jardin"], [("leisure", "park")], false),
-    cat!(43, "Cinéma", ["cinema"], [("amenity", "cinema")], false),
+    cat!(
+        42,
+        "Parc",
+        ["parc", "jardin"],
+        ["park", "garden"],
+        [("leisure", "park")],
+        false
+    ),
+    cat!(
+        43,
+        "Cinéma",
+        ["cinema"],
+        ["cinema", "movies"],
+        [("amenity", "cinema")],
+        false
+    ),
     cat!(
         44,
         "Piscine",
         ["piscine"],
+        ["swimming", "pool"],
         [("leisure", "swimming_pool")],
         false
     ),
@@ -305,6 +438,14 @@ pub const CATEGORIES: &[Category] = &[
             "synagogue",
             "temple",
             "chapelle"
+        ],
+        [
+            "church",
+            "worship",
+            "mosque",
+            "synagogue",
+            "temple",
+            "chapel"
         ],
         [("amenity", "place_of_worship")],
         false
@@ -322,12 +463,86 @@ pub fn is_category_word(token: &str) -> bool {
     CATEGORIES.iter().any(|c| c.words.contains(&token))
 }
 
+/// The one category that `query` names, in French or English ("pharmacie",
+/// "gas station").
+///
+/// Every query word but stop words must be a word of the category. The last
+/// word is still being typed: the first [`MIN_PREFIX`] letters or more of a
+/// word are enough, but a category with the whole word goes before those
+/// with only its start. `None` when no category or more than one is left.
+pub fn category_of_query(query: &str) -> Option<u16> {
+    let query = cut(query, MAX_QUERY_BYTES);
+    let mut words: Vec<String> = Vec::new();
+    tokenize(query, &mut words);
+    let mut folded = String::new();
+    fold_into(query, &mut folded);
+    // As typed: `tokenize` may have expanded it as an abbreviation.
+    let typed = last_word(&folded);
+    if let Some(last) = words.last_mut() {
+        last.clear();
+        last.push_str(typed);
+    }
+    words.retain(|w| !is_stop_word(w));
+    let (last, before) = words.split_last()?;
+    // When the query ends with a stop word, no word is unfinished.
+    let prefix = last == typed && last.len() >= MIN_PREFIX;
+
+    let mut whole = Only::default();
+    let mut started = Only::default();
+    for c in CATEGORIES {
+        let has = |w: &String| c.words.iter().chain(c.words_en).any(|x| x == w);
+        if !before.iter().all(has) {
+            continue;
+        }
+        if has(last) {
+            whole.add(c.id);
+        } else if prefix && (c.words.iter().chain(c.words_en)).any(|x| x.starts_with(last.as_str()))
+        {
+            started.add(c.id);
+        }
+    }
+    if whole.count > 0 {
+        whole.id()
+    } else {
+        started.id()
+    }
+}
+
+/// Counts ids and keeps one.
+#[derive(Default)]
+struct Only {
+    last: u16,
+    count: usize,
+}
+
+impl Only {
+    fn add(&mut self, id: u16) {
+        self.last = id;
+        self.count += 1;
+    }
+
+    /// The id, when there was exactly one.
+    fn id(&self) -> Option<u16> {
+        (self.count == 1).then_some(self.last)
+    }
+}
+
+/// The map icon class of a category; `Other` for an unknown id.
+pub fn category_class(id: u16) -> PoiClass {
+    match id {
+        1 => PoiClass::Bakery,
+        2 | 3 => PoiClass::Restaurant,
+        6 => PoiClass::Fuel,
+        8 => PoiClass::Pharmacy,
+        14 | 15 => PoiClass::Grocery,
+        29 => PoiClass::Parking,
+        _ => PoiClass::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::tokenize;
-    use alloc::string::String;
-    use alloc::vec::Vec;
 
     #[test]
     fn categories_well_formed() {
@@ -405,5 +620,83 @@ mod tests {
                 seen.push(*t);
             }
         }
+    }
+
+    #[test]
+    fn category_of_query_cases() {
+        for (q, id) in [
+            ("pharm", Some(8)),
+            ("pharmacie", Some(8)),
+            ("pharmacy", Some(8)),
+            ("Pharmacie ", Some(8)),
+            ("station service", Some(6)),
+            ("station-serv", Some(6)),
+            ("gas station", Some(6)),
+            ("borne de recharge", Some(7)),
+            ("medecin", Some(10)),
+            ("Médecin", Some(10)),
+            ("parc", Some(42)),
+            // The whole word, though "parking" starts with it.
+            ("park", Some(42)),
+            // French words are not hidden by English ones.
+            ("rest", Some(2)),
+            ("parki", Some(29)),
+            // Short, but whole words.
+            ("wc", Some(30)),
+            ("atm", Some(23)),
+            // Too short to be the start of a word.
+            ("ph", None),
+            // Parc or parking.
+            ("par", None),
+            // Only the last word may be unfinished.
+            ("stat service", None),
+            // Words of two categories, a word of none.
+            ("pharmacie de la gare", None),
+            ("pharmacie lafayette", None),
+            ("rue", None),
+            // Nothing to go by: not every category.
+            ("", None),
+            (" -", None),
+            ("de la", None),
+        ] {
+            assert_eq!(category_of_query(q), id, "{q:?}");
+        }
+        // Long queries end quickly.
+        assert_eq!(category_of_query(&"é ".repeat(100_000)), None);
+    }
+
+    #[test]
+    fn every_category_has_english_words() {
+        let mut toks: Vec<String> = Vec::new();
+        let mut owner: Vec<(&str, u16)> = Vec::new();
+        for c in CATEGORIES {
+            assert!(!c.words_en.is_empty(), "category {}", c.id);
+            for w in c.words.iter().chain(c.words_en) {
+                tokenize(w, &mut toks);
+                assert_eq!(toks, [*w], "one token, in normal form");
+                let other = owner.iter().find(|(o, id)| o == w && *id != c.id);
+                assert!(other.is_none(), "{w} is in {} and {other:?}", c.id);
+                owner.push((w, c.id));
+            }
+        }
+    }
+
+    #[test]
+    fn classes_of_categories() {
+        use PoiClass::*;
+        for c in CATEGORIES {
+            let class = match c.id {
+                1 => Bakery,
+                2 | 3 => Restaurant,
+                6 => Fuel,
+                8 => Pharmacy,
+                14 | 15 => Grocery,
+                29 => Parking,
+                _ => Other,
+            };
+            assert_eq!(category_class(c.id), class, "{}", c.label);
+        }
+        assert_eq!(category_class(0), Other);
+        assert_eq!(category_class(u16::MAX), Other);
     }
 }

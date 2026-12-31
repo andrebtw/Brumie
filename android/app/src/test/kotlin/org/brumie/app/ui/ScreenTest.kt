@@ -2,8 +2,9 @@
 package org.brumie.app.ui
 
 import org.brumie.app.search.SearchState
+import org.brumie.app.search.searchHit
 import org.brumie.ffi.GeoPoint
-import org.brumie.ffi.SearchHit
+import org.brumie.ffi.HitKind
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -11,7 +12,7 @@ import org.junit.Test
 
 class ScreenTest {
     private val search = SearchState(GeoPoint(0.0, 0.0))
-    private val hit = SearchHit("Rue Blatin", "", GeoPoint(0.0, 0.0), 0.0)
+    private val hit = searchHit(HitKind.STREET, "Rue Blatin")
 
     @Test fun backGoesOneStep() {
         val place = Screen.Place(search, hit)

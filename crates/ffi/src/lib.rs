@@ -7,6 +7,7 @@ mod gpu_errors;
 mod map;
 mod nav;
 mod pack;
+mod plan;
 mod search;
 #[cfg(feature = "sim-drive")]
 mod sim;
@@ -21,5 +22,6 @@ pub use nav::{
     TripStatus, TurnInfo, TurnKind,
 };
 pub use pack::{PackHandle, PackInfo, PackOpenError, Signature, open_pack};
-pub use search::SearchHit;
+pub use plan::{PlanState, RouteCardInfo, RouteKind, RoutePlan, TripOptions};
+pub use search::{HitKind, MapLabel, PlaceIcon, SearchAnswer, SearchHit};
 pub use stats::{FrameStats, STATS_GAP_RESET_MS, STATS_WINDOW};

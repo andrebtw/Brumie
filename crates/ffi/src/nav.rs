@@ -2,8 +2,9 @@
 //! Position, planning and trips for the phone apps.
 //!
 //! One [`Navigator`] per opened pack. It keeps the latest GPS fix (only the
-//! latest: no trace), plans a Fastest route on the pack's routing threads,
-//! and drives one trip at a time with a [`DriveView`].
+//! latest: no trace), plans routes on the pack's routing threads (one
+//! Fastest route, or every type with a [`RoutePlan`]), and drives one trip at
+//! a time with a [`DriveView`].
 //!
 //! # Threads and locks
 //!
@@ -13,14 +14,19 @@
 //!   results and queueing jobs. No search or routing runs under it. It is
 //!   taken after the `MapView` lock (render thread) and never takes one.
 //! * The workers' own lock is only ever taken inside the navigator lock
-//!   (`submit`, `set_generation`, `try_recv`), never the other way round:
-//!   the workers call `notify` without their lock held.
+//!   (`submit`, `set_generation`, `try_recv`) or alone (`cancel_choices`),
+//!   never the other way round: the workers call `notify` without their
+//!   lock held.
+//! * A route plan's lock is taken inside the navigator lock (to hand it an
+//!   answer or to end it) or alone, never the other way round. Its waiting
+//!   call holds no other lock.
 //! * `search` guards the one reused search scratch; a search holds it, not
 //!   the navigator lock.
 //!
 //! `notify` holds a `Weak` to the navigator. It takes the navigator lock and
 //! drains every result: plan answers wake the waiting `plan_fastest` (one
-//! condvar, answers keyed by job id), navigation results go to the trip.
+//! condvar, answers keyed by job id), route choices go to the last
+//! [`RoutePlan`], navigation results go to the trip.
 //! [`Navigator::close`] (and the navigator's drop) never waits for the
 //! routing threads: it hands the workers to a short-lived thread,
 //! `brumie-nav-close`, whose drop joins them. A running search may take a
@@ -38,7 +44,7 @@ use brumie_core::nav::{Fix, NavStatus, Trip};
 use brumie_core::routing::{
     Lane, Maneuver, ManeuverKind, Route, RouteError, RouteOptions, RouteType,
 };
-use brumie_core::search::SearchScratch;
+use brumie_core::search::{SearchIndex, SearchScratch, category_of_query};
 use brumie_core::view::{Camera, FollowInput};
 use brumie_host::{
     DriveView, Job, JobResult, LoadedPack, RerouteTiming, RoutingWorkers, WorkerOptions,
@@ -49,7 +55,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use crate::pack::PackHandle;
-use crate::search::{self, SearchHit};
+use crate::plan::{RoutePlan, TripOptions};
+use crate::search::{self, MapLabel, SearchAnswer, SearchHit};
 
 /// Accuracy given to a fix that has none (m).
 const DEFAULT_ACCURACY_M: f32 = 50.0;
@@ -271,6 +278,8 @@ pub struct TripSnapshot {
     pub remaining_m: f64,
     pub remaining_s: f64,
     pub tolls_allowed: bool,
+    /// +1 when a toll switch found no route and went back.
+    pub toll_failures: u32,
     /// +1 on every route switch.
     pub generation: u32,
     /// How long the last reroute took; `Some(0)` for a ready (pre-computed)
@@ -331,7 +340,7 @@ pub struct PlannedRoute {
     pub(crate) route: Route,
     pub(crate) trip: Trip,
     /// The pack it was planned on: a trip only starts on that pack.
-    pack: Weak<LoadedPack>,
+    pub(crate) pack: Weak<LoadedPack>,
 }
 
 impl fmt::Debug for PlannedRoute {
@@ -364,7 +373,22 @@ pub(crate) struct DriveFrame {
     pub active: bool,
 }
 
-/// The answer to one plan.
+/// Where the phone is, from its latest fix.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the map's position dot"))]
+pub(crate) struct Position {
+    pub pos: LonLat,
+    pub accuracy_m: f32,
+    /// At most [`STALE_FIX_S`] old.
+    pub fresh: bool,
+}
+
+impl fmt::Debug for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Position(<hidden>)")
+    }
+}
+
+/// The answer to one `plan_fastest`.
 enum PlanAnswer {
     Route(Result<Route, RouteError>),
     Superseded,
@@ -378,6 +402,8 @@ struct Running {
     usable_fix_ms: Option<u64>,
     /// The route generation of the last frame drawn.
     drawn_generation: Option<u32>,
+    /// Toll switches that found no route.
+    toll_failures: u32,
     /// The simulated car and clock of a simulated trip.
     #[cfg(feature = "sim-drive")]
     sim: Option<crate::sim::SimTrip>,
@@ -454,10 +480,14 @@ struct State {
     /// The latest fix only.
     last_fix: Option<Fix>,
     trip: Option<Running>,
-    /// The last toll choice, for the next plan.
-    tolls_allowed: bool,
+    /// For the next plans. The toll choice follows the running trip's
+    /// switch.
+    options: RouteOptions,
+    /// The next id of a `Route` or `Choices` job.
     next_plan: u64,
-    /// Plans waiting: job id and, once it came, the answer.
+    /// The last route plan.
+    plan: Weak<RoutePlan>,
+    /// `plan_fastest` calls waiting: job id and, once it came, the answer.
     plans: Vec<(u64, Option<PlanAnswer>)>,
     /// The thread of the simulated trip. Taken out (and signalled) under
     /// the lock, joined after it.
@@ -486,8 +516,21 @@ impl State {
         self.plans.swap_remove(at).1
     }
 
+    /// The last route plan, when `id` is its job.
+    fn plan(&self, id: u64) -> Option<Arc<RoutePlan>> {
+        self.plan.upgrade().filter(|p| p.id() == id)
+    }
+
     fn forget(&mut self, id: u64) {
         self.plans.retain(|(i, _)| *i != id);
+    }
+
+    /// Ends the last route plan with `Closed`: once the workers stop, no
+    /// answer comes for it.
+    fn end_plan(&mut self) {
+        if let Some(p) = self.plan.upgrade() {
+            p.end(NavError::Closed);
+        }
     }
 
     /// Ends the trip (its queued jobs never start) and takes out the
@@ -529,6 +572,7 @@ impl SimStop {
 pub struct Navigator {
     pack: Arc<PackHandle>,
     has_routing: bool,
+    has_search: bool,
     /// The trip clock: fixes and frames are stamped in ms since this.
     clock: Instant,
     /// Test only: added to the clock.
@@ -562,14 +606,27 @@ pub struct Navigator {
     sim_ticks: std::sync::atomic::AtomicU64,
 }
 
+/// Drops `workers` (or the last handle to them) on a short-lived thread:
+/// their drop joins the routing threads, which may be busy with a search
+/// (or, on a routing thread, be the caller). No caller ever waits for that.
+/// `None` when the thread cannot start: they are then dropped here, which
+/// blocks but is correct.
+pub(crate) fn drop_elsewhere(workers: impl Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("brumie-nav-close".into())
+        .spawn(move || drop(workers))
+        .ok()
+}
+
 /// Locks `m`, carrying on after a panic elsewhere.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Navigator {
     fn build(pack: Arc<PackHandle>, options: WorkerOptions) -> Arc<Navigator> {
         let has_routing = pack.loaded().routing().is_some();
+        let has_search = pack.loaded().search().is_some();
         Arc::new_cyclic(|me: &Weak<Navigator>| {
             let workers = has_routing.then(|| {
                 let me = me.clone();
@@ -582,6 +639,7 @@ impl Navigator {
             });
             Navigator {
                 has_routing,
+                has_search,
                 clock: Instant::now(),
                 #[cfg(test)]
                 skew_ms: std::sync::atomic::AtomicU64::new(0),
@@ -596,8 +654,9 @@ impl Navigator {
                     workers,
                     last_fix: None,
                     trip: None,
-                    tolls_allowed: true,
+                    options: RouteOptions::ALLOW_ALL,
                     next_plan: 1,
+                    plan: Weak::new(),
                     plans: Vec::new(),
                     #[cfg(feature = "sim-drive")]
                     sim_thread: None,
@@ -655,37 +714,57 @@ impl Navigator {
         lock(&self.state).last_fix
     }
 
+    /// Test only: the oldest routing answer not taken yet.
+    #[cfg(test)]
+    pub(crate) fn next_result(&self) -> Option<JobResult> {
+        self.lock().workers.as_ref()?.try_recv()
+    }
+
     /// Test only: plans waiting for an answer.
     #[cfg(test)]
     pub(crate) fn waiting_plans(&self) -> usize {
         lock(&self.state).plans.len()
     }
 
-    /// The latest fix, unless older than [`STALE_FIX_S`].
-    fn fresh_fix(&self, s: &State) -> Option<Fix> {
-        let now = self.now_ms();
-        s.last_fix
-            .filter(|f| (now.saturating_sub(f.time_ms) as f64) <= STALE_FIX_S * 1000.0)
+    /// `fix` is at most [`STALE_FIX_S`] old.
+    fn is_fresh(&self, fix: &Fix) -> bool {
+        (self.now_ms().saturating_sub(fix.time_ms) as f64) <= STALE_FIX_S * 1000.0
     }
 
-    /// Stops `workers` on a short-lived thread of its own: their drop
-    /// joins the routing threads, which may be busy with a search (or, on
-    /// a routing thread, be the caller). No caller ever waits for that.
+    /// The latest fix, unless older than [`STALE_FIX_S`].
+    fn fresh_fix(&self, s: &State) -> Option<Fix> {
+        s.last_fix.filter(|f| self.is_fresh(f))
+    }
+
+    /// The latest fix, fresh or not; `None` before the first and once
+    /// closed.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the map's position dot"))]
+    pub(crate) fn position(&self) -> Option<Position> {
+        let s = self.lock();
+        s.last_fix.map(|f| Position {
+            pos: f.pos,
+            accuracy_m: f.accuracy_m,
+            fresh: self.is_fresh(&f),
+        })
+    }
+
+    /// Where a plan starts: `from`, else the latest fix.
+    fn start_of(&self, s: &State, from: Option<GeoPoint>) -> Result<LonLat, NavError> {
+        match from {
+            Some(p) => Ok(p.into()),
+            None => Ok(self.fresh_fix(s).ok_or(NavError::NoPosition)?.pos),
+        }
+    }
+
+    /// Stops `workers` without waiting for them (see [`drop_elsewhere`]).
     fn stop_workers(&self, workers: Option<Arc<RoutingWorkers>>) {
-        let Some(workers) = workers else {
-            return;
-        };
-        // If the thread cannot start, the closure (and the workers) is
-        // dropped here instead: blocking, but correct.
-        let spawned = std::thread::Builder::new()
-            .name("brumie-nav-close".into())
-            .spawn(move || drop(workers));
+        let closer = workers.and_then(drop_elsewhere);
         #[cfg(test)]
-        if let Ok(t) = spawned {
-            *lock(&self.closer) = Some(t);
+        if closer.is_some() {
+            *lock(&self.closer) = closer;
         }
         #[cfg(not(test))]
-        drop(spawned);
+        drop(closer);
     }
 
     /// Ms on the trip clock. Read under the navigator lock, so fixes and
@@ -736,14 +815,36 @@ impl Navigator {
                 }
                 JobResult::Superseded { id } => {
                     answered |= s.answer(id, PlanAnswer::Superseded);
+                    if let Some(p) = s.plan(id) {
+                        p.end(NavError::Superseded);
+                    }
+                }
+                JobResult::Choice {
+                    id,
+                    route_type,
+                    route,
+                    ..
+                } => {
+                    if let Some(p) = s.plan(id) {
+                        p.add(route_type, route);
+                    }
+                }
+                JobResult::ChoicesDone { id, error } => {
+                    if let Some(p) = s.plan(id) {
+                        p.finish(error.map(NavError::from));
+                    }
                 }
                 nav => {
                     if let Some(t) = s.trip.as_mut() {
-                        // Route choices are never asked: nothing comes back.
+                        let before = t.view.trip().options.tolls_allowed;
+                        // Only the trip's own results: nothing comes back.
                         let _ = t.view.accept(nav, &workers);
-                        // A failed toll reroute put the old choice back.
                         let allowed = t.view.trip().options.tolls_allowed;
-                        s.tolls_allowed = allowed;
+                        if allowed != before {
+                            // A toll switch found no route and went back.
+                            t.toll_failures = t.toll_failures.saturating_add(1);
+                            s.options.tolls_allowed = allowed;
+                        }
                     }
                 }
             }
@@ -827,6 +928,14 @@ impl Navigator {
         self.sim_ticks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The pack's search index; `None` once closed.
+    fn index(&self) -> Option<SearchIndex<'_>> {
+        if self.lock().closed {
+            return None;
+        }
+        self.pack.loaded().search()
+    }
+
     /// What the map draws for the trip at the trip clock's now, for
     /// `camera`; `None` without a trip. Short: one overlay build.
     pub(crate) fn drive_frame(&self, camera: &Camera, night: bool) -> Option<DriveFrame> {
@@ -863,6 +972,12 @@ impl Navigator {
         self.has_routing
     }
 
+    /// False when the pack has no search index, or one this version cannot
+    /// read.
+    pub fn has_search(&self) -> bool {
+        self.has_search
+    }
+
     /// Takes a GPS fix: kept as the latest (only that one) and fed to a
     /// running trip. Stamped with the trip clock.
     pub fn on_fix(&self, fix: GpsFix) {
@@ -896,21 +1011,95 @@ impl Navigator {
     }
 
     /// Places matching `query`, ranked near `near`; at most `max` (clamped
-    /// to 20). Blocking: call it off the UI thread. Empty without a search
-    /// index and once closed.
-    pub fn search(&self, query: String, near: GeoPoint, max: u32) -> Vec<SearchHit> {
-        if self.lock().closed {
-            return Vec::new();
-        }
-        let Some(index) = self.pack.loaded().search() else {
-            return Vec::new();
+    /// to 20), and the category the query names. Blocking: call it off the
+    /// UI thread. Empty without a search index and once closed.
+    pub fn search(&self, query: String, near: GeoPoint, max: u32) -> SearchAnswer {
+        let Some(index) = self.index() else {
+            return SearchAnswer {
+                hits: Vec::new(),
+                category: None,
+            };
         };
         let mut scratch = lock(&self.search);
-        search::hits(&index, &mut scratch, &query, near, max)
+        SearchAnswer {
+            hits: search::hits(&index, &mut scratch, &query, near, max),
+            category: category_of_query(&query),
+        }
+    }
+
+    /// The places of a category (an id of [`SearchAnswer`]) nearest to
+    /// `near`, nearest first; at most `max` (clamped to 100). Blocking: call
+    /// it off the UI thread. Empty without a search index and once closed.
+    pub fn places_in_category(&self, category: u16, near: GeoPoint, max: u32) -> Vec<SearchHit> {
+        self.index()
+            .map(|index| search::nearby(&index, category, near, max))
+            .unwrap_or_default()
+    }
+
+    /// The place of a label tapped on the map: its search entry, else what
+    /// the label shows. `near` is the reference of its distance. Call it off
+    /// the UI thread.
+    pub fn describe(&self, label: MapLabel, near: GeoPoint) -> SearchHit {
+        search::of_label(self.index().as_ref(), label, near)
+    }
+
+    /// A point picked on the map. `near` is the reference of its distance.
+    pub fn point(&self, at: GeoPoint, near: GeoPoint) -> SearchHit {
+        search::point(at, near)
+    }
+
+    /// What the next plans may use (everything by default). The toll choice
+    /// also follows [`Self::toggle_tolls`] and the trip started last.
+    pub fn options(&self) -> TripOptions {
+        self.lock().options.into()
+    }
+
+    /// Sets what the next plans may use. A running trip is untouched.
+    pub fn set_options(&self, o: TripOptions) {
+        self.lock().options = o.into();
+    }
+
+    /// Starts searching the routes of every type from `from` (`None`: the
+    /// latest fix) to `to`, with the current [`Self::options`]. Returns at
+    /// once. It replaces the last plan, which ends with `Superseded`.
+    pub fn plan_routes(
+        &self,
+        from: Option<GeoPoint>,
+        to: GeoPoint,
+    ) -> Result<Arc<RoutePlan>, NavError> {
+        let to = LonLat::from(to);
+        let mut s = self.lock();
+        if s.closed {
+            return Err(NavError::Closed);
+        }
+        let workers = s.workers.as_ref().ok_or(NavError::NoRouting)?;
+        let from = self.start_of(&s, from)?;
+        let (id, options) = (s.next_plan, s.options);
+        let plan = RoutePlan::new(
+            id,
+            to,
+            options,
+            Arc::downgrade(&self.pack.shared()),
+            Arc::downgrade(workers),
+        );
+        // Under the lock, so the last plan is also the last job. `submit`
+        // never calls `notify`.
+        workers.submit(Job::Choices {
+            id,
+            from,
+            to,
+            options,
+        });
+        s.next_plan += 1;
+        let last = std::mem::replace(&mut s.plan, Arc::downgrade(&plan));
+        if let Some(last) = last.upgrade() {
+            last.end(NavError::Superseded);
+        }
+        Ok(plan)
     }
 
     /// The Fastest route from `from` (`None`: the latest fix) to `to`, with
-    /// tolls as last chosen (allowed by default). Blocks until the routing
+    /// the current [`Self::options`]. Blocks until the routing
     /// thread answers: call it off the UI thread. A newer plan replaces one
     /// still queued (`Superseded`); `close` ends the wait (`Closed`).
     pub fn plan_fastest(
@@ -925,18 +1114,11 @@ impl Navigator {
                 return Err(NavError::Closed);
             }
             let workers = s.workers.clone().ok_or(NavError::NoRouting)?;
-            let from = match from {
-                Some(p) => LonLat::from(p),
-                None => self.fresh_fix(&s).ok_or(NavError::NoPosition)?.pos,
-            };
+            let from = self.start_of(&s, from)?;
             let id = s.next_plan;
             s.next_plan += 1;
             s.plans.push((id, None));
-            let options = RouteOptions {
-                tolls_allowed: s.tolls_allowed,
-                ..RouteOptions::ALLOW_ALL
-            };
-            (id, workers, from, options)
+            (id, workers, from, s.options)
         };
         // `submit` never calls `notify`; the lock is free anyway.
         workers.submit(Job::Route {
@@ -979,7 +1161,7 @@ impl Navigator {
     /// Starts driving `route` (ending a running trip first). A simulated
     /// trip drives a simulated car from the route's start (debug builds;
     /// `NotAvailable` in builds without the simulator). A route planned on
-    /// another pack is `NoRoute`.
+    /// another pack is `Closed`: that pack was.
     pub fn start_trip(&self, route: Arc<PlannedRoute>, simulated: bool) -> Result<(), NavError> {
         if self.lock().closed {
             return Err(NavError::Closed);
@@ -988,7 +1170,7 @@ impl Navigator {
             return Err(NavError::NotAvailable);
         }
         if !Weak::ptr_eq(&route.pack, &Arc::downgrade(&self.pack.shared())) {
-            return Err(NavError::NoRoute);
+            return Err(NavError::Closed);
         }
         let planned = route.route.clone();
         let mut s = self.lock();
@@ -997,7 +1179,7 @@ impl Navigator {
         }
         let workers = s.workers.clone().ok_or(NavError::NoRouting)?;
         let old = s.end_trip();
-        s.tolls_allowed = route.trip.options.tolls_allowed;
+        s.options.tolls_allowed = route.trip.options.tolls_allowed;
         let view = DriveView::start(planned, route.trip, &workers);
         #[cfg(feature = "sim-drive")]
         let (sim, sim_thread) = if simulated {
@@ -1027,6 +1209,7 @@ impl Navigator {
             view,
             usable_fix_ms: None,
             drawn_generation: None,
+            toll_failures: 0,
             #[cfg(feature = "sim-drive")]
             sim,
         });
@@ -1076,6 +1259,7 @@ impl Navigator {
             remaining_m: state.remaining_m,
             remaining_s: state.remaining_s,
             tolls_allowed: t.view.trip().options.tolls_allowed,
+            toll_failures: t.toll_failures,
             generation: state.generation,
             last_reroute_ms: t.view.last_reroute().map(|r| match r {
                 RerouteTiming::Ready => 0,
@@ -1095,17 +1279,17 @@ impl Navigator {
         let State {
             trip,
             workers,
-            tolls_allowed,
+            options,
             ..
         } = &mut *s;
         match (trip.as_mut(), workers.as_ref()) {
             (Some(t), Some(w)) => {
                 let switched = t.view.toggle_tolls(w);
-                *tolls_allowed = t.view.trip().options.tolls_allowed;
+                options.tolls_allowed = t.view.trip().options.tolls_allowed;
                 switched
             }
             _ => {
-                *tolls_allowed = !*tolls_allowed;
+                options.tolls_allowed = !options.tolls_allowed;
                 false
             }
         }
@@ -1166,6 +1350,7 @@ impl Navigator {
             s.closed = true;
             s.last_fix = None;
             s.plans.clear();
+            s.end_plan();
             let sim = s.end_trip();
             (s.workers.take(), sim)
         };
@@ -1183,6 +1368,7 @@ impl Navigator {
 impl Drop for Navigator {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        state.end_plan();
         // The simulator's thread can only be waiting to upgrade its `Weak`,
         // which fails now; on that thread itself, it is not joined.
         let sim = state.end_trip();
@@ -1209,6 +1395,11 @@ pub(crate) mod tests {
     pub(crate) const STATION: GeoPoint = GeoPoint {
         lon: 3.1003,
         lat: 45.7787,
+    };
+    /// 300 m from [`JAUDE`].
+    pub(crate) const NORTH_OF_JAUDE: GeoPoint = GeoPoint {
+        lat: JAUDE.lat + 0.0027,
+        ..JAUDE
     };
     /// About 5 km east of the fixture's bounds (3.05 to 3.12 E, 45.76 to
     /// 45.80 N).
@@ -1331,16 +1522,17 @@ pub(crate) mod tests {
             n.plan_fastest(None, STATION).err(),
             Some(NavError::NoRouting)
         );
-        assert!(n.search("jaude".into(), JAUDE, 20).is_empty());
+        assert!(!n.has_search());
+        assert!(n.search("jaude".into(), JAUDE, 20).hits.is_empty());
         assert!(n.snapshot().is_none());
         assert!(!n.toggle_tolls());
         n.close();
     }
 
-    #[test]
-    fn version_1_search_section_only_loses_search() {
+    /// The fixture with another version number on its Search section.
+    pub(crate) fn resigned_with_search_version(version: u16) -> Arc<PackHandle> {
         use brumie_core::pack::SectionKind;
-        let pack = PackHandle::resigned_fixture(
+        PackHandle::resigned_fixture(
             &[
                 SectionKind::MapTiles,
                 SectionKind::Routing,
@@ -1348,18 +1540,25 @@ pub(crate) mod tests {
             ],
             |kind, data| {
                 if kind == SectionKind::Search {
-                    data[4..6].copy_from_slice(&1u16.to_le_bytes());
+                    data[4..6].copy_from_slice(&version.to_le_bytes());
                 }
             },
-        );
-        assert!(!pack.info().attribution.is_empty(), "map opens");
-        let n = Navigator::new(pack);
-        assert!(n.search("jaude".into(), JAUDE, 20).is_empty());
-        assert!(n.has_routing());
-        let n2 = n.clone();
-        let r = bounded(move || n2.plan_fastest(Some(JAUDE), STATION));
-        assert!(r.is_ok(), "{:?}", r.err());
-        n.close();
+        )
+    }
+
+    /// A route across the fixture.
+    pub(crate) fn planned(n: &Arc<Navigator>) -> Arc<PlannedRoute> {
+        let n = n.clone();
+        bounded(move || n.plan_fastest(Some(JAUDE), STATION)).expect("a route")
+    }
+
+    /// Waits for what another thread does; fails after 30 s.
+    pub(crate) fn spin_until(done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "never happened");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1784,7 +1983,7 @@ pub(crate) mod tests {
         });
         assert!(!n.toggle_tolls(), "not at once");
         let s = wait_for_trip(&n, |s| s.generation == 1);
-        assert!(!s.tolls_allowed);
+        assert!(!s.tolls_allowed && s.toll_failures == 0);
         assert!(!next_plan_tolls(&n));
         n.close();
     }
@@ -1799,6 +1998,77 @@ pub(crate) mod tests {
         assert_eq!(s.generation, 0, "the same route");
         assert!(next_plan_tolls(&n));
         n.close();
+    }
+
+    #[test]
+    fn failed_toll_switch_is_counted() {
+        let n = trip_without_toll_alternative(|_| fix_at(OUTSIDE, 0.0));
+        assert_eq!(n.snapshot().expect("a trip").toll_failures, 0);
+        for failures in 1..=2 {
+            assert!(!n.toggle_tolls(), "not at once");
+            spin_until(|| n.snapshot().expect("a trip").toll_failures == failures);
+            let s = n.snapshot().expect("a trip");
+            assert!(s.tolls_allowed && s.generation == 0, "went back");
+        }
+        // The next trip starts from zero.
+        real_trip(&n);
+        assert_eq!(n.snapshot().expect("a trip").toll_failures, 0);
+        n.close();
+    }
+
+    #[test]
+    fn options_are_for_the_next_plans() {
+        let n = nav();
+        let all = TripOptions {
+            tolls_allowed: true,
+            highways_allowed: true,
+        };
+        let none = TripOptions {
+            tolls_allowed: false,
+            highways_allowed: false,
+        };
+        assert_eq!(n.options(), all);
+        n.toggle_tolls();
+        assert!(!n.options().tolls_allowed, "the same toll choice");
+        n.set_options(all);
+        real_trip(&n);
+        n.set_options(none);
+        // Route again: a routing answer for the trip leaves the choice alone.
+        for _ in 0..10 {
+            n.advance_clock_ms(1000);
+            n.on_fix(fix_at(NORTH_OF_JAUDE, 270.0));
+        }
+        let s = wait_for_trip(&n, |s| s.generation > 0);
+        assert!(s.tolls_allowed, "the trip is untouched");
+        assert_eq!(n.options(), none);
+        let options = planned(&n).trip.options;
+        assert!(!options.tolls_allowed && !options.highways_allowed);
+        n.close();
+    }
+
+    #[test]
+    fn position_is_the_latest_fix() {
+        let n = nav();
+        assert!(n.position().is_none());
+        n.on_fix(fix_at(STATION, 0.0));
+        n.on_fix(fix_at(JAUDE, 0.0));
+        let p = n.position().expect("a position");
+        assert!(p.fresh && p.pos == JAUDE.into() && p.accuracy_m == 5.0);
+        n.advance_clock_ms(31_000);
+        let p = n.position().expect("kept");
+        assert!(!p.fresh && p.pos == JAUDE.into());
+        n.close();
+        assert!(n.position().is_none());
+    }
+
+    #[test]
+    fn a_route_of_another_pack_does_not_start() {
+        let (n, other) = (nav(), nav());
+        let route = planned(&other);
+        assert_eq!(n.start_trip(route, false), Err(NavError::Closed));
+        assert!(n.snapshot().is_none());
+        n.close();
+        other.close();
     }
 
     #[cfg(not(feature = "sim-drive"))]
@@ -1837,14 +2107,13 @@ pub(crate) mod tests {
             bearing_deg: None,
             accuracy_m: Some(7.0),
         };
-        let hit = SearchHit {
-            name: "Place de Jaude".into(),
-            context: "Clermont-Ferrand".into(),
-            place: p,
-            distance_m: 12.5,
+        let position = Position {
+            pos: p.into(),
+            accuracy_m: 7.0,
+            fresh: true,
         };
-        let text = format!("{p:?} {fix:?} {hit:?}");
-        for n in ["3.08", "45.77", "3,08", "45,77", "Jaude", "Clermont"] {
+        let text = format!("{p:?} {fix:?} {position:?}");
+        for n in ["3.08", "45.77", "3,08", "45,77"] {
             assert!(!text.contains(n), "a coordinate is printed: {text}");
         }
         assert!(text.contains("<hidden>"));

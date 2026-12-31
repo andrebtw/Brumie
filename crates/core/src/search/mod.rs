@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline search: text rules, the French category table, the search section
-//! format and the query engine ([`search`]).
+//! format, the query engine ([`search`]) and the places of one category near
+//! a point ([`nearest_in_category`]).
 //!
 //! # Entry model
 //!
@@ -26,17 +27,21 @@
 mod category;
 mod format;
 mod fuzzy;
+mod nearby;
 mod query;
 mod text;
 #[cfg(feature = "write")]
 mod write;
 
-pub use category::{CATEGORIES, Category, category, is_category_word};
+pub use category::{
+    CATEGORIES, Category, category, category_class, category_of_query, is_category_word,
+};
 pub use format::{
     DictIter, Entry, EntryKind, HouseNumber, HouseNumbers, Postings, PostingsIter, SearchError,
     SearchIndex, format_house, parse_suffix,
 };
 pub use fuzzy::{MAX_WORD_CANDIDATES, Tier, distance, prefix_distance};
+pub use nearby::{MAX_NEARBY, nearest_in_category};
 pub use query::{
     MAX_POSTINGS_SCANNED, MAX_QUERY_BYTES, MAX_QUERY_WORDS, MAX_RESULTS, SearchResult,
     SearchScratch, search,

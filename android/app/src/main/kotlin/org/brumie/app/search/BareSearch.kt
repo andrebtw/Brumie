@@ -80,8 +80,17 @@ internal class SearchState(
     var hits by mutableStateOf(emptyList<SearchHit>())
 }
 
-/** The pack separates the parts of a context with a middle dot; the app writes commas. */
-internal fun contextLine(context: String): String = context.replace(" \u00B7 ", ", ")
+private fun address(hit: SearchHit): String = "${hit.house} ${hit.street}".trim()
+
+/** The name, else the address, else the town. */
+internal fun titleLine(hit: SearchHit): String =
+    hit.name.ifEmpty { address(hit) }.ifEmpty { hit.town }
+
+/** What [titleLine] leaves out: the address of a named place, the postcode and the town. */
+internal fun contextLine(hit: SearchHit): String {
+    val address = if (hit.name.isEmpty()) "" else address(hit)
+    return listOf(address, "${hit.detail} ${hit.town}".trim()).filter { it.isNotEmpty() }.joinToString(", ")
+}
 
 /** Opens the search. One line, whatever the language. */
 @Composable
@@ -164,14 +173,15 @@ private fun HitRow(hit: SearchHit, onClick: () -> Unit) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                hit.name,
+                titleLine(hit),
                 style = MaterialTheme.typography.bodyLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (hit.context.isNotEmpty()) {
+            val context = contextLine(hit)
+            if (context.isNotEmpty()) {
                 Text(
-                    contextLine(hit.context),
+                    context,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -271,14 +281,15 @@ internal fun PlaceSheet(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                hit.name,
+                titleLine(hit),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (hit.context.isNotEmpty()) {
-                Text(contextLine(hit.context), style = MaterialTheme.typography.bodyMedium)
+            val context = contextLine(hit)
+            if (context.isNotEmpty()) {
+                Text(context, style = MaterialTheme.typography.bodyMedium)
             }
             DistanceText(hit)
             (if (planning) R.string.search_planning else message)?.let {
