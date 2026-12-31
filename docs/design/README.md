@@ -47,6 +47,16 @@ day `#7C3AED` with casing `#4C1D95`; night `#9B6BFF` with casing `#2E1065`.
 - Recenter button after panning away; follow mode returns on its own.
 - Hazard alert and report button come with hazards (Plan 5). No mute button.
 
+## Toll icon
+
+A gate with a € coin, on the driving screen and the route selector: icon A of
+`plan-4-4/7-toll-icon.html`, chosen by the owner (2026-12-31). Violet when tolls
+are allowed, struck through when avoided.
+
+The € coin is for Europe only. Outside Europe the icon must change (owner's
+decision, 2026-12-31), to be built with the first map outside Europe: only a map
+of France exists today.
+
 ## Arrival
 
 A card: "You've arrived", the place, its address, trip time and distance,

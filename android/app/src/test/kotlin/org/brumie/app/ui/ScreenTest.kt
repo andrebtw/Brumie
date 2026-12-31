@@ -64,7 +64,7 @@ class ScreenTest {
 
     private val place = Screen.Place(hit, searching)
     private val routes = Screen.Routes(
-        RoutePlanner(NoRoutes, CoroutineScope(Dispatchers.Unconfined), { null }, { null }, permitted = true), place,
+        RoutePlanner(NoRoutes, CoroutineScope(Dispatchers.Unconfined), { null }, { null }, permitted = { true }), place,
     )
     private val field = Screen.Searching(SearchState(GeoPoint(0.0, 0.0)), SearchTarget.TripEnd(routes, Field.FROM))
     private val picking = Screen.PickPoint(routes, Field.TO)

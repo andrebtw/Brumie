@@ -9,6 +9,7 @@ import org.brumie.ffi.SearchAnswer
 import org.brumie.ffi.SearchHit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -59,17 +60,20 @@ class SearchRowsTest {
 
     @Test fun saysWhenNothingWasFound() {
         val state = SearchState(GeoPoint(0.0, 0.0))
-        fun found(query: String, vararg hits: SearchHit, category: UShort? = null): Boolean {
+        fun line(query: String, vararg hits: SearchHit, category: UShort? = null): Int? {
             state.answer(query, SearchAnswer(hits.toList(), category))
-            return !state.foundNothing(state.rows)
+            return state.emptyLine(state.rows)
         }
-        assertFalse("not before an answer", state.foundNothing(state.rows))
-        assertTrue("an empty field looks for nothing", found(""))
-        assertFalse(found("xyz"))
-        assertTrue(found("  "))
-        assertTrue(found("rue", street))
-        assertTrue(found("pharmacie", category = PHARMACY))
-        assertTrue("the category is not offered here", state.foundNothing(state.rows.filterIsInstance<SearchRow.Hit>()))
+        fun lineOfAField() = state.emptyLine(state.rows.filterIsInstance<SearchRow.Hit>())
+        assertNull("not before an answer", state.emptyLine(state.rows))
+        assertNull("an empty field looks for nothing", line(""))
+        assertEquals(R.string.search_nothing, line("xyz"))
+        assertEquals(R.string.search_nothing, lineOfAField())
+        assertNull(line("  "))
+        assertNull(line("rue", street))
+        assertNull(lineOfAField())
+        assertNull(line("pharmacie", category = PHARMACY))
+        assertEquals("a category is no end of a trip", R.string.search_no_category, lineOfAField())
     }
 
     @Test fun nothingPrintsTheSearch() {

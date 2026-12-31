@@ -53,6 +53,7 @@ import org.brumie.app.nav.GpsSource
 import org.brumie.app.nav.NavSession
 import org.brumie.app.nav.formatDuration
 import org.brumie.app.nav.rememberGoAction
+import org.brumie.app.nav.rememberLocationRequest
 import org.brumie.app.pack.PackStore
 import org.brumie.app.pack.messageRes
 import org.brumie.app.place.CategoryBar
@@ -203,7 +204,7 @@ private fun MapWithOverlays(
             val planner = RoutePlanner(
                 session, scope, session::position,
                 simulateFrom = { if (BuildConfig.DEBUG && simulated) start else null },
-                permitted = gps.permitted,
+                permitted = gps::permitted,
             )
             if (to != null) planner.setEnd(Field.TO, RouteEnd.Picked(to))
             open(Screen.Routes(planner, from))
@@ -324,8 +325,22 @@ private fun MapWithOverlays(
                             target.routes.planner.setEnd(target.field, end)
                             open(target.routes)
                         }
-                        val myLocation = FirstRow(R.string.route_my_location, R.drawable.ic_my_location, "my_location") {
-                            pick(RouteEnd.MyLocation)
+                        var refusal by remember { mutableStateOf<Int?>(null) }
+                        val ask = rememberLocationRequest(
+                            gps,
+                            onGranted = {
+                                grants++
+                                pick(RouteEnd.MyLocation)
+                            },
+                            onRefused = { approximate ->
+                                refusal = if (approximate) R.string.gps_approximate else R.string.gps_denied
+                            },
+                        )
+                        val myLocation = FirstRow(
+                            R.string.route_my_location, R.drawable.ic_my_location, "my_location", refusal,
+                        ) {
+                            val permitted = gps.permitted || target.routes.planner.simulateFrom() != null
+                            if (permitted) pick(RouteEnd.MyLocation) else ask()
                         }
                         val onMap = FirstRow(R.string.route_on_map, R.drawable.ic_map_point, "choose_on_map") {
                             open(Screen.PickPoint(target.routes, target.field))
@@ -334,7 +349,7 @@ private fun MapWithOverlays(
                             s.search, session,
                             onHit = { hit -> pick(RouteEnd.Picked(hit)) },
                             onCategory = null,
-                            first = if (gps.permitted || simulated) listOf(myLocation, onMap) else listOf(onMap),
+                            first = listOf(myLocation, onMap),
                         )
                     }
                 }
@@ -371,12 +386,7 @@ private fun MapWithOverlays(
                         onPermission = { grants++ },
                         onStarted = ::drive,
                     ) { from ->
-                        val plan = s.planner.plan
-                        if (plan == null) {
-                            R.string.nav_err_superseded
-                        } else {
-                            session.start(plan, s.planner.selected.toUInt(), simulated = from != null)
-                        }
+                        s.planner.start { plan, card -> session.start(plan, card, simulated = from != null) }
                     },
                     map, frames, gps, covered, taps, info.attribution,
                     onField = { field ->

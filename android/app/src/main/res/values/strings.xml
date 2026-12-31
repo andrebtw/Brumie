@@ -103,6 +103,7 @@
     <string name="route_tolls">tolls</string>
     <string name="route_fuel_saved">%1$.1f L saved</string>
     <string name="search_nothing">Nothing found</string>
+    <string name="search_no_category">Search for a place or an address</string>
     <string name="route_plan">Plan a route</string>
     <string name="route_from">From</string>
     <string name="route_to">To</string>

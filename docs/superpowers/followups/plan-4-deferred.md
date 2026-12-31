@@ -758,8 +758,6 @@ For 4.4b:
   route, 55 m before a turn: ±1 m 1 %, ±2 m 3 %, ±3 m 11 %, ±5 m 50 % of the
   time; none without jitter). Fix idea: hold the distance together with the puck
   in `crates/host/src/drive.rs`.
-- `map.center()` takes the render lock on the main thread when a tap needs it:
-  fixed (Plan 4.4b, Task 8), it reads a copy of the last frame's camera.
 - Starting a trip on a route from another pack answers "no route", which
   misleads.
 - A toll toggle whose reroute fails goes back silently: no message says why.
@@ -787,6 +785,11 @@ For 4.4c:
   the map drawing while stopped.
 - Android's bold text setting still recreates the activity and ends the trip
   (`fontWeightAdjustment` is not in `configChanges`).
+
+With the first map outside Europe:
+- The toll icon shows a € coin, which is for Europe only: it must change outside
+  Europe (owner's decision, 2026-12-31, in `docs/design/README.md`). Not built:
+  only a map of France exists today.
 
 When France-long routes are measured:
 - `clip_by` scans every point of the route on each frame.

@@ -98,6 +98,7 @@
     <string name="route_tolls">péages</string>
     <string name="route_fuel_saved">%1$.1f L de moins</string>
     <string name="search_nothing">Aucun résultat</string>
+    <string name="search_no_category">Cherchez un lieu ou une adresse</string>
     <string name="route_plan">Préparer un itinéraire</string>
     <string name="route_from">Départ</string>
     <string name="route_to">Arrivée</string>

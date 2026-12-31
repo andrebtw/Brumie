@@ -34,7 +34,7 @@ internal sealed interface RouteEnd {
  * one before still answers is dropped. Main thread.
  *
  * "My location" is where [simulateFrom] says (debug builds), else the [position]. It is the start
- * at first, unless location is not [permitted].
+ * at first, unless location is not [permitted]; an empty start becomes it once it is.
  *
  * [session] owns the plans: [plan] is only ever one it has not freed.
  */
@@ -43,10 +43,10 @@ internal class RoutePlanner(
     private val scope: CoroutineScope,
     private val position: () -> GeoPoint?,
     val simulateFrom: () -> GeoPoint?,
-    permitted: Boolean,
+    private val permitted: () -> Boolean,
 ) {
     var from by mutableStateOf<RouteEnd?>(
-        if (permitted || simulateFrom() != null) RouteEnd.MyLocation else null,
+        if (permitted() || simulateFrom() != null) RouteEnd.MyLocation else null,
     )
         private set
 
@@ -85,7 +85,13 @@ internal class RoutePlanner(
         private set
 
     /** Here, not in the screen: Back from a field's search leaves a moved map where it is. */
-    val fit = RouteFit()
+    private val fit = RouteFit()
+
+    /** Location was permitted at the last look. */
+    private var allowed = permitted()
+
+    /** [start] runs. */
+    private var starting = false
 
     private var job: Job? = null
 
@@ -110,6 +116,7 @@ internal class RoutePlanner(
         get() = ((to as? RouteEnd.Picked) ?: (from as? RouteEnd.Picked))?.hit?.place
 
     fun swap() {
+        if (starting) return
         val start = from
         from = to
         to = start
@@ -117,6 +124,7 @@ internal class RoutePlanner(
     }
 
     fun setEnd(field: Field, end: RouteEnd) {
+        if (starting) return
         // From the position to itself is no trip: the other end takes what was here.
         when (field) {
             Field.FROM -> {
@@ -133,18 +141,45 @@ internal class RoutePlanner(
 
     /** They stay the session's, for the next trips too. */
     fun setOptions(o: TripOptions) {
+        if (starting) return
         chosen.value = o
         session.setOptions(o)
         replan()
     }
 
     fun select(card: Int) {
-        selected = card
+        if (!starting) selected = card
     }
 
-    /** Starts the search that waits for a position, if there is one now. */
+    /** The camera should go to the routes now. [touches]: see [RouteFit]. */
+    fun wantsFit(touches: Int): Boolean = plan?.let { fit.wants(it, touches) } == true
+
+    /**
+     * Has [run] start the trip on the selected card of the plan and answers what it does. Until
+     * then nothing about the trip changes: it would start on routes just given up.
+     */
+    suspend fun start(run: suspend (RoutePlan, card: UInt) -> Int?): Int? {
+        val ready = plan ?: return R.string.nav_err_superseded
+        starting = true
+        return try {
+            run(ready, selected.toUInt())
+        } finally {
+            starting = false
+        }
+    }
+
+    /**
+     * Takes in what has come meanwhile: the location permission, for a start still empty, and the
+     * position a search waits for.
+     */
     fun look() {
-        if (waiting && position() != null) replan()
+        val granted = !allowed && permitted()
+        if (granted) allowed = true
+        if (granted && from == null && to != RouteEnd.MyLocation) {
+            setEnd(Field.FROM, RouteEnd.MyLocation)
+        } else if (waiting && position() != null) {
+            replan()
+        }
     }
 
     /** The selector is left: nothing is searched or shown any more. */

@@ -105,8 +105,15 @@ internal class SearchState(
 
     private var answered by mutableStateOf<String?>(null)
 
-    /** [shown], the rows on screen, are the answer to a query, and there are none. */
-    fun foundNothing(shown: List<SearchRow>): Boolean = shown.isEmpty() && !answered.isNullOrBlank()
+    /** What to say in place of [shown], the rows on screen; null: nothing. */
+    @StringRes
+    fun emptyLine(shown: List<SearchRow>): Int? =
+        when {
+            shown.isNotEmpty() || answered.isNullOrBlank() -> null
+            rows.isEmpty() -> R.string.search_nothing
+            // Only a category, where none is offered.
+            else -> R.string.search_no_category
+        }
 
     /** [rows] are those of [query]: coming back from a place finds the list as it was. */
     fun isAnswered(query: String): Boolean = query == answered
@@ -119,11 +126,12 @@ internal class SearchState(
     }
 }
 
-/** A row above the results, whatever the query. */
+/** A row above the results, whatever the query. [note]: why a tap on it did nothing. */
 internal class FirstRow(
     @param:StringRes val title: Int,
     @param:DrawableRes val icon: Int,
     val tag: String,
+    @param:StringRes val note: Int? = null,
     val onClick: () -> Unit,
 )
 
@@ -156,11 +164,19 @@ internal fun SearchScreen(
         Column(Modifier.safeDrawingPadding()) {
             SearchField(search, Modifier.focusRequester(focus))
             val rows = if (onCategory != null) search.rows else search.rows.filterIsInstance<SearchRow.Hit>()
-            val line = message ?: R.string.search_nothing.takeIf { search.foundNothing(rows) }
+            val line = message ?: search.emptyLine(rows)
             LazyColumn(Modifier.fillMaxSize(), state = search.list) {
                 items(first) { row ->
                     val style = IconStyle(row.icon, NavViolet)
                     ResultRow(style, stringResource(row.title), line = null, distance = null, row.tag, row.onClick)
+                    row.note?.let {
+                        Text(
+                            stringResource(it),
+                            Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+                            color = mutedText(isSystemInDarkTheme()),
+                            style = driveText(16.5.sp),
+                        )
+                    }
                     HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = colors.badge)
                 }
                 items(rows) { row ->

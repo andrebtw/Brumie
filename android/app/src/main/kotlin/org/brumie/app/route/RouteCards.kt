@@ -56,11 +56,11 @@ private const val MINUTE_MS = 60_000L
 
 /** One card per route; a tap selects it. */
 @Composable
-internal fun RouteCards(cards: List<RouteCardInfo>, selected: Int, onSelect: (Int) -> Unit) {
+internal fun RouteCards(cards: List<RouteCardInfo>, selected: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
     val now = currentMinute()
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         cards.forEachIndexed { i, card ->
-            RouteCardRow(card, arrivalFrom = now.takeIf { i == selected }) { onSelect(i) }
+            RouteCardRow(card, arrivalFrom = now.takeIf { i == selected }, enabled) { onSelect(i) }
         }
     }
 }
@@ -83,7 +83,7 @@ private fun currentMinute(): Long {
 
 /** Type icon, time and distance, then what sets the route apart. [arrivalFrom] null: not selected. */
 @Composable
-private fun RouteCardRow(card: RouteCardInfo, arrivalFrom: Long?, onSelect: () -> Unit) {
+private fun RouteCardRow(card: RouteCardInfo, arrivalFrom: Long?, enabled: Boolean, onSelect: () -> Unit) {
     val dark = isSystemInDarkTheme()
     val locale = LocalConfiguration.current.locales[0]
     val is24h = DateFormat.is24HourFormat(LocalContext.current)
@@ -99,7 +99,7 @@ private fun RouteCardRow(card: RouteCardInfo, arrivalFrom: Long?, onSelect: () -
             .testTag("route_card")
             .clip(RoundedCornerShape(18.dp))
             .background(if (arrivalFrom != null) driveColors(dark).badge else Color.Transparent)
-            .selectable(arrivalFrom != null, role = Role.RadioButton, onClick = onSelect)
+            .selectable(arrivalFrom != null, enabled, role = Role.RadioButton, onClick = onSelect)
             .heightIn(min = 57.dp)
             .padding(horizontal = 9.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,

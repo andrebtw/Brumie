@@ -4,9 +4,15 @@ package org.brumie.app.route
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.brumie.app.R
 import org.brumie.app.nav.RouteSource
+import org.brumie.app.search.SearchState
 import org.brumie.app.search.searchHit
+import org.brumie.app.ui.Screen
+import org.brumie.app.ui.SearchTarget
 import org.brumie.ffi.GeoPoint
 import org.brumie.ffi.HitKind
 import org.brumie.ffi.NoHandle
@@ -58,9 +64,12 @@ class RoutePlannerTest {
     private val source = FakeSource()
     private var position: GeoPoint? = here
     private var simulated: GeoPoint? = null
+    private var allowed = true
 
-    private fun planner(permitted: Boolean = true) =
-        RoutePlanner(source, CoroutineScope(Dispatchers.Unconfined), { position }, { simulated }, permitted)
+    private fun planner(permitted: Boolean = true): RoutePlanner {
+        allowed = permitted
+        return RoutePlanner(source, CoroutineScope(Dispatchers.Unconfined), { position }, { simulated }, { allowed })
+    }
 
     /** From the position to the station, asked for. */
     private fun planned() = planner().apply { setEnd(Field.TO, station) }
@@ -145,6 +154,108 @@ class RoutePlannerTest {
         assertEquals(RouteEnd.MyLocation, planner(permitted = true).from)
         simulated = here
         assertEquals("a simulated drive needs none", RouteEnd.MyLocation, planner(permitted = false).from)
+    }
+
+    @Test fun aPermissionGrantedLaterFillsAnEmptyStart() {
+        val planner = planner(permitted = false).apply { setEnd(Field.TO, station) }
+        planner.look()
+        assertNull(planner.from)
+        allowed = true
+        planner.look()
+        assertEquals(RouteEnd.MyLocation to station, ends(planner))
+        assertEquals("plans", 1, source.asked.size)
+        planner.look()
+        assertEquals("once", 1, source.asked.size)
+    }
+
+    @Test fun aPermissionGrantedLaterChangesNoEndThatIsSet() {
+        val picked = planner(permitted = false).apply { setEnd(Field.FROM, square) }
+        allowed = true
+        picked.look()
+        assertEquals(square to null, ends(picked))
+
+        val back = planner(permitted = false).apply { setEnd(Field.TO, RouteEnd.MyLocation) }
+        allowed = true
+        back.look()
+        assertEquals("never both ends", null to RouteEnd.MyLocation, ends(back))
+    }
+
+    /** The user emptied it, by a swap: it stays so. */
+    @Test fun anEmptyStartStaysEmptyWithThePermissionHeldAllAlong() {
+        val planner = planner().apply { setEnd(Field.FROM, station) }
+        planner.swap()
+        planner.look()
+        assertEquals(null to station, ends(planner))
+    }
+
+    @Test fun myLocationWithoutAFixWaitsForIt() {
+        position = null
+        val planner = planner(permitted = false).apply { setEnd(Field.TO, station) }
+        allowed = true
+        planner.setEnd(Field.FROM, RouteEnd.MyLocation)
+        assertTrue(planner.waiting)
+        position = here
+        planner.look()
+        assertEquals(here, source.asked.single().from)
+    }
+
+    @Test fun nothingChangesWhileTheTripStarts() {
+        val planner = planned()
+        val asked = source.asked.single()
+        asked.show(RouteKind.FASTEST, RouteKind.ECO)
+        planner.select(1)
+        val started = CompletableDeferred<Int?>()
+        var on: Pair<RoutePlan, UInt>? = null
+        var answer: Int? = null
+        CoroutineScope(Dispatchers.Unconfined).launch {
+            answer = planner.start { plan, card ->
+                on = plan to card
+                started.await()
+            }
+        }
+        assertEquals(asked.plan to 1u, on)
+        planner.setOptions(TripOptions(tollsAllowed = false, highwaysAllowed = true))
+        planner.swap()
+        planner.setEnd(Field.TO, square)
+        planner.select(0)
+        assertTrue("the toll choice stays the route's", source.current.tollsAllowed)
+        assertTrue(planner.options.tollsAllowed)
+        assertEquals(RouteEnd.MyLocation to station, ends(planner))
+        assertEquals(1, planner.selected)
+        assertEquals(1, source.asked.size)
+
+        started.complete(R.string.nav_err_failed)
+        assertEquals(R.string.nav_err_failed, answer)
+        planner.swap()
+        assertEquals("it did not start: free again", station to RouteEnd.MyLocation, ends(planner))
+    }
+
+    @Test fun aCancelledStartFreesTheSelector() {
+        val planner = planned()
+        source.asked.single().show(RouteKind.FASTEST)
+        val job = CoroutineScope(Dispatchers.Unconfined).launch { planner.start { _, _ -> awaitCancellation() } }
+        job.cancel()
+        planner.swap()
+        assertEquals(station to RouteEnd.MyLocation, ends(planner))
+    }
+
+    @Test fun withoutAPlanNothingStarts() = runBlocking {
+        assertEquals(R.string.nav_err_superseded, planned().start { _, _ -> throw AssertionError("no plan") })
+    }
+
+    /** Opening a field's search and going Back changes no end. */
+    @Test fun theFitSurvivesTheSearchOfAField() {
+        val planner = planned()
+        assertFalse("no card yet", planner.wantsFit(touches = 3))
+        source.asked.single().show(RouteKind.FASTEST)
+        assertTrue(planner.wantsFit(touches = 3))
+        val selector = Screen.Routes(planner, Screen.Browsing)
+        val search = Screen.Searching(SearchState(here), SearchTarget.TripEnd(selector, Field.FROM))
+        val back = (search.back() as Screen.Routes).planner
+        assertFalse("the user has moved the map", back.wantsFit(touches = 4))
+        back.setEnd(Field.TO, square)
+        source.asked.last().show(RouteKind.FASTEST)
+        assertTrue("other routes", back.wantsFit(touches = 4))
     }
 
     @Test fun failedPlanShowsItsReason() {

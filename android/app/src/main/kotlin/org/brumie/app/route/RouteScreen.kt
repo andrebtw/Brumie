@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
@@ -98,11 +99,16 @@ internal fun RouteScreen(
 ) {
     var showsOptions by remember { mutableStateOf(false) }
     if (showsOptions) BackHandler { showsOptions = false }
+    // Location may have been permitted in the settings, or for the other end.
+    LifecycleStartEffect(planner) {
+        planner.look()
+        onStopOrDispose {}
+    }
     val locationOff = waitForPosition(planner, gps)
 
     val top: @Composable () -> Unit = {
-        TripEnds(planner, onField)
-        TripControls(planner, onOptions = { showsOptions = !showsOptions })
+        TripEnds(planner, enabled = !go.busy, onField)
+        TripControls(planner, enabled = !go.busy, onOptions = { showsOptions = !showsOptions })
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight
@@ -115,8 +121,7 @@ internal fun RouteScreen(
             // At the first card, and again when all are there.
             refit = planner.plan?.let { it to planner.computing },
             onFree = { free ->
-                val plan = planner.plan
-                if (plan != null && free.bottom > free.top && planner.fit.wants(plan, taps.touches)) {
+                if (free.bottom > free.top && planner.wantsFit(taps.touches)) {
                     map.fitPlan(free)
                     frames.requestFrame()
                 }
@@ -131,7 +136,7 @@ internal fun RouteScreen(
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
                     if (wide) top()
-                    Routes(planner, locationOff)
+                    Routes(planner, enabled = !go.busy, locationOff)
                 }
                 StartButton(planner, go)
             }
@@ -179,9 +184,9 @@ private fun waitForPosition(planner: RoutePlanner, gps: GpsSource): Boolean {
 
 /** The routes, or in their place what they wait for or why there are none. */
 @Composable
-private fun Routes(planner: RoutePlanner, locationOff: Boolean) {
+private fun Routes(planner: RoutePlanner, enabled: Boolean, locationOff: Boolean) {
     if (planner.cards.isNotEmpty()) {
-        RouteCards(planner.cards, planner.selected, planner::select)
+        RouteCards(planner.cards, planner.selected, enabled, planner::select)
         return
     }
     val line = when {
@@ -218,17 +223,18 @@ private fun StartButton(planner: RoutePlanner, go: GoAction) {
 
 /** From and To, each a button that opens its search, and ⇅. */
 @Composable
-private fun TripEnds(planner: RoutePlanner, onField: (Field) -> Unit) {
+private fun TripEnds(planner: RoutePlanner, enabled: Boolean, onField: (Field) -> Unit) {
     val colors = driveColors(isSystemInDarkTheme())
     val swap = stringResource(R.string.route_swap)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.5.dp)) {
-            EndField(Field.FROM, planner.from, R.string.route_from, R.string.route_choose_from, "route_from", onField)
-            EndField(Field.TO, planner.to, R.string.route_to, R.string.route_choose_to, "route_to", onField)
+            EndField(Field.FROM, planner.from, R.string.route_from, R.string.route_choose_from, "route_from", enabled, onField)
+            EndField(Field.TO, planner.to, R.string.route_to, R.string.route_choose_to, "route_to", enabled, onField)
         }
         Surface(
             planner::swap,
             Modifier.size(48.dp).testTag("route_swap").semantics { contentDescription = swap },
+            enabled = enabled,
             shape = CircleShape,
             color = colors.badge,
             contentColor = colors.accent,
@@ -245,6 +251,7 @@ private fun EndField(
     @StringRes label: Int,
     @StringRes hint: Int,
     tag: String,
+    enabled: Boolean,
     onField: (Field) -> Unit,
 ) {
     val dark = isSystemInDarkTheme()
@@ -257,7 +264,7 @@ private fun EndField(
             .testTag(tag)
             .clip(shape)
             .border(1.5.dp, if (dark) Color(0xFF3A404A) else Color(0xFFE3E0EF), shape)
-            .clickable(role = Role.Button) { onField(field) }
+            .clickable(enabled, role = Role.Button) { onField(field) }
             .heightIn(min = 48.dp)
             .padding(horizontal = 13.5.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -304,7 +311,7 @@ private fun EndMark(field: Field, color: Color) {
 
 /** ⚙, the toll switch and the vehicle. */
 @Composable
-private fun TripControls(planner: RoutePlanner, onOptions: () -> Unit) {
+private fun TripControls(planner: RoutePlanner, enabled: Boolean, onOptions: () -> Unit) {
     val colors = driveColors(isSystemInDarkTheme())
     val name = stringResource(R.string.route_options)
     val active = stringResource(R.string.route_avoid_highways)
@@ -316,6 +323,7 @@ private fun TripControls(planner: RoutePlanner, onOptions: () -> Unit) {
                 contentDescription = name
                 if (!options.highwaysAllowed) stateDescription = active
             },
+            enabled = enabled,
             shape = RoundedCornerShape(18.dp),
             color = colors.badge,
             contentColor = colors.text,
@@ -336,6 +344,7 @@ private fun TripControls(planner: RoutePlanner, onOptions: () -> Unit) {
             onToggle = { planner.setOptions(options.copy(tollsAllowed = !options.tollsAllowed)) },
             Modifier.testTag("route_tolls"),
             avoided = colors.badge,
+            enabled = enabled,
         )
         Row(
             Modifier

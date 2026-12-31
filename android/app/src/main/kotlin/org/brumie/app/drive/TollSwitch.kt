@@ -30,6 +30,7 @@ internal fun TollSwitch(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
     avoided: Color = colors.panel,
+    enabled: Boolean = true,
 ) {
     val description = stringResource(tollDescription(allowed))
     val content = if (allowed) Color.White else colors.text
@@ -37,6 +38,7 @@ internal fun TollSwitch(
     Surface(
         onClick = onToggle,
         modifier = modifier.size(60.dp).semantics { contentDescription = description },
+        enabled = enabled,
         shape = RoundedCornerShape(18.dp),
         color = background,
         contentColor = content,
