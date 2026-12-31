@@ -109,4 +109,34 @@ class TapPolicyTest {
         picks = true
         assertNull("not kept for later", policy.time(9000))
     }
+
+    /** The caller sets no timer while nothing can be picked: only the next touch comes. */
+    @Test fun aTapWhileDrivingIsNoTapOnceTheTripEnded() {
+        picks = false
+        assertNull(tap(1000))
+        assertNull(policy.deadline())
+        picks = true
+        assertNull("nor is there a timer for it now", policy.deadline())
+        assertNull(policy.down(60_000, at))
+        assertNull(policy.up(60_050, at))
+        assertEquals("the new tap is one", MapTap.Tap(at), policy.time(60_350))
+    }
+
+    @Test fun aTapJustBeforeATripIsDropped() {
+        assertNull(tap(1000))
+        picks = false
+        assertEquals("its timer still runs", 1350L, policy.deadline())
+        assertNull(policy.time(1350))
+        picks = true
+        assertNull("gone for good", policy.down(60_000, at))
+    }
+
+    @Test fun aTouchDuringTheTripDropsTheTapBeforeIt() {
+        assertNull(tap(1000))
+        picks = false
+        assertNull(policy.down(5000, at))
+        assertNull(policy.up(5050, at))
+        picks = true
+        assertNull(policy.down(60_000, at))
+    }
 }

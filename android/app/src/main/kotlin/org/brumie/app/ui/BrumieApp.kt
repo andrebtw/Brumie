@@ -250,7 +250,7 @@ private fun MapWithOverlays(
         key(screen) {
             when (val s = screen) {
                 Screen.Browsing -> BrowsingScreen(
-                    map, frames, session, gps, covered, info, error, onDismissError, onChange,
+                    map, frames, session, gps, covered, taps, info, error, onDismissError, onChange,
                     simulated, { simulated = it },
                     onPermission = { grants++ },
                     // A drag may ask twice.

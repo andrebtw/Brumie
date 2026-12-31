@@ -32,7 +32,8 @@ internal class TapPolicy(
         var still = true
     }
 
-    private class Released(val atMs: Long, val at: Offset)
+    /** [picked]: places could be picked then. If not, it can only become a double tap. */
+    private class Released(val atMs: Long, val at: Offset, val picked: Boolean)
 
     /** The finger on the map. */
     private var press: Press? = null
@@ -42,9 +43,9 @@ internal class TapPolicy(
 
     /** When [time] has something to do; null: not before the next touch. */
     fun deadline(): Long? {
-        if (!picks()) return null
-        val press = press ?: return waiting?.let { it.atMs + doubleTapMs }
-        return if (press.still) press.atMs + longPressMs else null
+        // Also when a trip has started since: the tap must go in time, not wait for its end.
+        val press = press ?: return waiting?.takeIf { it.picked }?.let { it.atMs + doubleTapMs }
+        return if (press.still && picks()) press.atMs + longPressMs else null
     }
 
     /** The first finger goes down. Gives a tap whose time was over but not asked for yet. */
@@ -74,7 +75,7 @@ internal class TapPolicy(
         press = null
         if (ended == null || !ended.still || ms - ended.atMs >= longPressMs) return overdue
         if (ended.second) return MapTap.DoubleTap(at)
-        waiting = Released(ms, ended.at)
+        waiting = Released(ms, ended.at, picks())
         return null
     }
 
@@ -88,6 +89,6 @@ internal class TapPolicy(
         }
         val tap = waiting?.takeIf { ms - it.atMs >= doubleTapMs } ?: return null
         waiting = null
-        return if (picks()) MapTap.Tap(tap.at) else null
+        return if (tap.picked && picks()) MapTap.Tap(tap.at) else null
     }
 }

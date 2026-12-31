@@ -41,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,16 +59,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Job
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.brumie.app.R
 import org.brumie.app.drive.RecenterButton
 import org.brumie.app.drive.driveColors
 import org.brumie.app.drive.driveText
 import org.brumie.app.drive.panelColumn
 import org.brumie.app.map.CoveredAreas
+import org.brumie.app.map.MapTaps
 import org.brumie.app.map.RenderThread
 import org.brumie.app.map.coversMap
 import org.brumie.app.nav.GpsSource
@@ -82,9 +82,9 @@ import org.brumie.ffi.ScreenRect
 /** The sheet is dragged up at least this far to open the search. */
 private val OPEN_DRAG = 24.dp
 
-/** How long the recenter button waits for a first position, and how often it looks. */
-private const val RECENTER_WAIT_MS = 30_000L
+/** The recenter button looks for a fresh position this often, for 30 s on screen. */
 private const val RECENTER_POLL_MS = 250L
+private const val RECENTER_LOOKS = 120
 
 /** Second lines: distances, streets. */
 internal fun mutedText(dark: Boolean): Color = if (dark) Color(0xFFA9B0BB) else Color(0xFF6B717C)
@@ -107,6 +107,7 @@ internal fun BrowsingScreen(
     session: NavSession,
     gps: GpsSource,
     covered: CoveredAreas,
+    taps: MapTaps,
     info: PackInfo,
     @StringRes error: Int?,
     onDismissError: () -> Unit,
@@ -118,29 +119,35 @@ internal fun BrowsingScreen(
     frameStats: @Composable (Modifier) -> Unit,
 ) {
     val colors = driveColors(isSystemInDarkTheme())
-    val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     /** Why there is no position to go to. */
     var message by remember { mutableStateOf<Int?>(null) }
-    var waiting by remember { mutableStateOf<Job?>(null) }
+    var wait by remember { mutableStateOf<RecenterWait?>(null) }
 
     fun recenter() {
-        waiting?.cancel()
         message = if (gps.locationOn) null else R.string.position_off
-        val before = map.center()
-        // To the last known position, if there is one.
+        // To the last known position, if there is one; to the new one once it comes.
         map.recenter()
         frames.requestFrame()
-        if (session.hasPosition()) return
-        waiting = scope.launch {
-            withTimeoutOrNull(RECENTER_WAIT_MS) {
-                while (!session.hasPosition()) delay(RECENTER_POLL_MS)
-                message = null
-                // Not under the fingers of a user who has moved the map since.
-                if (map.center() == before) {
-                    map.recenter()
-                    frames.requestFrame()
+        wait = if (session.hasPosition()) null else RecenterWait(taps.touches, RECENTER_LOOKS)
+    }
+    // Ends with this screen: a place or a category moves the camera itself.
+    wait?.let { waiting ->
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(waiting, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val found = session.hasPosition()
+                    val step = waiting.look(found, taps.touches)
+                    if (found) message = null
+                    if (step == RecenterStep.RECENTER) {
+                        map.recenter()
+                        frames.requestFrame()
+                    }
+                    if (step != RecenterStep.WAIT) break
+                    delay(RECENTER_POLL_MS)
                 }
+                wait = null
             }
         }
     }

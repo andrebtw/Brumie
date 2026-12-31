@@ -20,10 +20,18 @@ import kotlin.math.atan2
 import org.brumie.ffi.MapView
 
 /**
- * Who gets the single taps and long presses on the map. Main thread only, set by what is drawn
- * over the map.
+ * Who gets the single taps and long presses on the map, set by what is drawn over the map, and
+ * whether the user touches it at all. Main thread only.
  */
 internal class MapTaps {
+    /** How often a first finger went down on the map: the user has taken it over since. */
+    var touches = 0
+        private set
+
+    fun touched() {
+        touches++
+    }
+
     /** Places can be picked right now; else [onTap] is not called. */
     var picks: () -> Boolean = { false }
 
@@ -84,6 +92,7 @@ internal fun Modifier.mapGestures(
 
     awaitEachGesture {
         val down = awaitWith(policy, ::act) { awaitFirstDown(requireUnconsumed = false) }
+        taps.touched()
         map.stopMotion()
         frames.requestFrame()
         act(policy.down(down.uptimeMillis, down.position))
