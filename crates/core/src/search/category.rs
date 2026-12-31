@@ -564,6 +564,14 @@ mod tests {
         assert!(!is_category_word("xyzzy"));
     }
 
+    /// The phone app names every category in French and English: a new one
+    /// also needs its two names in `strings.xml` and its ids in
+    /// `android/app/src/main/kotlin/org/brumie/app/place/CategoryNames.kt`.
+    #[test]
+    fn category_count_is_the_apps() {
+        assert_eq!(CATEGORIES.len(), 45);
+    }
+
     #[test]
     fn unnamed_findable_exactly_for_the_spec_list() {
         let ids: Vec<u16> = CATEGORIES

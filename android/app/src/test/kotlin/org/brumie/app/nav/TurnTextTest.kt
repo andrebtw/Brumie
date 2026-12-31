@@ -63,4 +63,12 @@ class TurnTextTest {
             assertFalse("\"·\" in $path", File(path).readText().contains('·'))
         }
     }
+
+    @Test fun noMiddleDotEscapedEither() {
+        val escaped = listOf("\\u00B7", "&#183;", "&#xB7;")
+        for (path in listOf("src/main/res/values/strings.xml", "src/main/res/values-fr/strings.xml")) {
+            val text = File(path).readText()
+            for (dot in escaped) assertFalse("$dot in $path", text.contains(dot, ignoreCase = true))
+        }
+    }
 }

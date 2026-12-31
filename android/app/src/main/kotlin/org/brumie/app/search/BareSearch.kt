@@ -134,7 +134,7 @@ internal fun SearchScreen(search: SearchState, session: NavSession, onPick: (Sea
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     LaunchedEffect(search, session) {
-        snapshotFlow { search.query }.collectLatest { search.hits = session.search(it, search.center) }
+        snapshotFlow { search.query }.collectLatest { search.hits = session.search(it, search.center).hits }
     }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.safeDrawingPadding()) {

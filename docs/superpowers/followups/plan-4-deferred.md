@@ -767,7 +767,7 @@ For 4.4b:
   misleads.
 - A toll toggle whose reroute fails goes back silently: no message says why.
 - French "Tournez fortement" is stiff ("franchement"?); exits past the 20th
-  read "21th" in English.
+  read "21th" in English. The "21th" is left as it is: no roundabout has 21 exits (Plan 4.4b, Task 9).
 - Test gaps, strings: the `noMiddleDot` test misses escaped dots (`\u00B7`,
   `&#183;`).
 - Test gaps, ffi: a roundabout with exit number 0, a ready switch

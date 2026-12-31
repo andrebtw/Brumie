@@ -2,13 +2,16 @@
 package org.brumie.app.nav
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.brumie.app.R
 import org.brumie.app.search.searchHit
 import org.brumie.ffi.GeoPoint
@@ -19,6 +22,8 @@ import org.brumie.ffi.MapLabel
 import org.brumie.ffi.NavException
 import org.brumie.ffi.NavigatorInterface
 import org.brumie.ffi.NoHandle
+import org.brumie.ffi.PlaceIcon
+import org.brumie.ffi.PlanState
 import org.brumie.ffi.PlannedRoute
 import org.brumie.ffi.RoutePlan
 import org.brumie.ffi.SearchAnswer
@@ -38,6 +43,9 @@ private class FakeNavigator : NavigatorInterface {
     var position = false
     var near: GeoPoint? = null
     var plan: () -> PlannedRoute = { PlannedRoute(NoHandle) }
+    var routes: () -> RoutePlan = { throw NavException.NotAvailable() }
+    var searchable = true
+    var tripOptions = TripOptions(tollsAllowed = true, highwaysAllowed = true)
 
     /** The handle was freed: UniFFI's objects throw this on every call. */
     var freed = false
@@ -56,20 +64,28 @@ private class FakeNavigator : NavigatorInterface {
     override fun hasRouting() = call { true }
     override fun onFix(fix: GpsFix) = call { events += "onFix"; Unit }
     override fun planFastest(from: GeoPoint?, to: GeoPoint) = call { plan() }
-    override fun hasSearch() = call { true }
+    override fun hasSearch() = call { searchable }
     override fun search(query: String, near: GeoPoint, max: UInt): SearchAnswer = call {
         this.near = near
         assertEquals(20u, max)
         SearchAnswer(listOf(searchHit(HitKind.PLACE, query, place = near)), null)
     }
-    override fun placesInCategory(category: UShort, near: GeoPoint, max: UInt): List<SearchHit> =
-        call { emptyList() }
-    override fun describe(label: MapLabel, near: GeoPoint) =
-        call { searchHit(HitKind.PLACE, label.text, place = label.place) }
-    override fun point(at: GeoPoint, near: GeoPoint) = call { searchHit(HitKind.POINT, place = at) }
-    override fun options() = call { TripOptions(tollsAllowed = true, highwaysAllowed = true) }
-    override fun setOptions(o: TripOptions) = call { }
-    override fun planRoutes(from: GeoPoint?, to: GeoPoint): RoutePlan = call { throw NavException.NotAvailable() }
+    override fun placesInCategory(category: UShort, near: GeoPoint, max: UInt): List<SearchHit> = call {
+        this.near = near
+        assertEquals(100u, max)
+        listOf(searchHit(HitKind.PLACE, "$category", place = near))
+    }
+    override fun describe(label: MapLabel, near: GeoPoint) = call {
+        this.near = near
+        searchHit(HitKind.PLACE, label.text, place = label.place)
+    }
+    override fun point(at: GeoPoint, near: GeoPoint) = call {
+        this.near = near
+        searchHit(HitKind.POINT, place = at)
+    }
+    override fun options() = call { tripOptions }
+    override fun setOptions(o: TripOptions) = call { tripOptions = o }
+    override fun planRoutes(from: GeoPoint?, to: GeoPoint): RoutePlan = call { routes() }
     override fun shutdown() = call { events += "shutdown"; Unit }
     override fun simCycleGps(): SimGps = call { throw NavException.NotAvailable() }
     override fun simSetTimeSpeed(speed: UInt) = call { throw NavException.NotAvailable() }
@@ -78,6 +94,38 @@ private class FakeNavigator : NavigatorInterface {
     override fun startTrip(route: PlannedRoute, simulated: Boolean) =
         call { events += "startTrip $simulated"; Unit }
     override fun toggleTolls() = call { events += "toggleTolls"; true }
+}
+
+private fun state(version: Int, done: Boolean) = PlanState(version.toUInt(), done, emptyList())
+
+/** A plan that answers [answers] in turn, then blocks until it is cancelled. */
+private class FakePlan(vararg answers: PlanState) : RoutePlan(NoHandle) {
+    private val answers = ArrayDeque(answers.toList())
+    val seen = mutableListOf<UInt>()
+    val waiting = CountDownLatch(1)
+    private val ended = CountDownLatch(1)
+    var cancels = 0
+    var closes = 0
+    var failure: Exception? = null
+    var card: PlannedRoute? = PlannedRoute(NoHandle)
+
+    override fun waitChange(seen: UInt): PlanState {
+        this.seen += seen
+        answers.removeFirstOrNull()?.let { return it }
+        failure?.let { throw it }
+        waiting.countDown()
+        check(ended.await(10, TimeUnit.SECONDS)) { "never cancelled" }
+        throw NavException.Superseded()
+    }
+
+    override fun cancel() {
+        cancels++
+        ended.countDown()
+    }
+
+    override fun close() { closes++ }
+
+    override fun route(card: UInt): PlannedRoute? = this.card
 }
 
 class NavSessionTest {
@@ -103,15 +151,22 @@ class NavSessionTest {
         session.simWrongTurn()
         assertNull(session.snapshot())
         assertFalse(session.hasPosition())
-        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(emptyList<SearchHit>(), session.search("a", center).hits)
         assertEquals(R.string.nav_err_closed, session.go(center, center, true))
+        assertEquals(R.string.nav_err_closed, session.plan(center, center) { _, _ -> })
+        assertEquals(R.string.nav_err_closed, session.start(FakePlan(), 0u, true))
+        assertEquals(emptyList<SearchHit>(), session.category(8u, center))
+        assertNull(session.point(center, center))
+        assertFalse(session.hasSearch)
+        session.setOptions(TripOptions(false, false))
+        assertEquals(TripOptions(true, true), session.options())
         assertEquals(listOf("stopGps", "detachMap", "shutdown", "free"), nav.events)
     }
 
     /** Freed on the main thread while a call is on its way in the background. */
     @Test fun freedBetweenTheCheckAndTheCall() = runBlocking {
         nav.freed = true
-        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(emptyList<SearchHit>(), session.search("a", center).hits)
         assertEquals(R.string.nav_err_closed, session.go(null, center, false))
         assertNull(session.snapshot())
     }
@@ -125,7 +180,7 @@ class NavSessionTest {
         session.simCycleGps()
         session.simWrongTurn()
         assertFalse(session.hasPosition())
-        assertEquals(emptyList<SearchHit>(), session.search("a", center))
+        assertEquals(emptyList<SearchHit>(), session.search("a", center).hits)
         assertEquals(emptyList<String>(), nav.events)
         close()
         assertEquals(listOf("stopGps", "detachMap", "free"), nav.events)
@@ -176,7 +231,7 @@ class NavSessionTest {
     }
 
     @Test fun blankQueryFindsNothing() = runBlocking {
-        assertEquals(emptyList<SearchHit>(), session.search("  ", center))
+        assertEquals(emptyList<SearchHit>(), session.search("  ", center).hits)
         assertNull(nav.near)
     }
 
@@ -235,5 +290,158 @@ class NavSessionTest {
         close()
         answer.countDown()
         assertEquals(R.string.nav_err_closed, go.await())
+    }
+
+    private val label = MapLabel(false, false, PlaceIcon.OTHER, "Poste", GeoPoint(5.0, 6.0), null)
+
+    @Test fun browsingCallsUseTheSameReference() = runBlocking {
+        assertEquals("8", session.category(8u, center).single().name)
+        assertEquals(center, nav.near)
+        assertEquals("Poste", session.describe(label, center)?.name)
+        assertEquals(HitKind.POINT, session.point(label.place, center)?.kind)
+        session.onFix(fix)
+        nav.position = true
+        for (call in listOf<suspend () -> Unit>(
+            { session.category(8u, center) },
+            { session.describe(label, center) },
+            { session.point(label.place, center) },
+        )) {
+            nav.near = null
+            call()
+            assertEquals(GeoPoint(3.0, 4.0), nav.near)
+        }
+    }
+
+    @Test fun optionsGoToTheNavigator() {
+        session.setOptions(TripOptions(tollsAllowed = false, highwaysAllowed = true))
+        assertEquals(TripOptions(tollsAllowed = false, highwaysAllowed = true), session.options())
+    }
+
+    @Test fun noSearchShowsWhy() {
+        assertTrue(session.hasSearch)
+        assertNull(session.searchMessage)
+        nav.searchable = false
+        assertFalse(session.hasSearch)
+        assertEquals(R.string.search_no_index, session.searchMessage)
+    }
+
+    /** A done plan answers at once whatever was seen: the loop must stop there. */
+    @Test fun planStopsWhenDoneAndStaysUsable() = runBlocking {
+        val plan = FakePlan(state(1, done = false), state(2, done = true), state(2, done = true))
+        nav.routes = { plan }
+        val states = mutableListOf<PlanState>()
+        assertNull(session.plan(center, center) { s, p -> states += s; assertTrue(p === plan) })
+        assertEquals(listOf(state(1, false), state(2, true)), states)
+        assertEquals(listOf(0u, 1u), plan.seen)
+        assertEquals("kept for Start", 0, plan.cancels + plan.closes)
+        assertNull(session.start(plan, 0u, true))
+        assertEquals(listOf("startTrip true"), nav.events)
+        close()
+        close()
+        assertEquals(1, plan.cancels)
+        assertEquals(1, plan.closes)
+    }
+
+    @Test fun aNewPlanFreesTheLastOne() = runBlocking {
+        val first = FakePlan(state(1, done = true))
+        val second = FakePlan(state(1, done = true))
+        nav.routes = { first }
+        session.plan(center, center) { _, _ -> }
+        nav.routes = { second }
+        session.plan(center, center) { _, _ -> }
+        assertEquals(1, first.cancels)
+        assertEquals(1, first.closes)
+        assertEquals(0, second.cancels + second.closes)
+        close()
+        assertEquals(1, first.closes)
+        assertEquals(1, second.closes)
+    }
+
+    @Test fun planCancelsWhenItsJobIsCancelled() = runBlocking {
+        val plan = FakePlan(state(1, done = false))
+        nav.routes = { plan }
+        val states = mutableListOf<PlanState>()
+        val job = launch { session.plan(center, center) { s, _ -> states += s } }
+        withContext(Dispatchers.IO) { assertTrue(plan.waiting.await(10, TimeUnit.SECONDS)) }
+        job.cancel()
+        job.join()
+        close()
+        assertEquals(1, plan.cancels)
+        assertEquals(1, plan.closes)
+        assertEquals(listOf(state(1, false)), states)
+    }
+
+    /** One background thread: the wait for cards must not hold it. */
+    @Test fun aWaitingPlanBlocksNoOtherCall() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { one ->
+            val session = NavSession(nav, background = one, clock = { now }) {}
+            val plan = FakePlan()
+            nav.routes = { plan }
+            val job = launch { session.plan(center, center) { _, _ -> } }
+            withContext(Dispatchers.IO) { assertTrue(plan.waiting.await(10, TimeUnit.SECONDS)) }
+            assertEquals(1, withTimeout(5_000) { session.search("a", center) }.hits.size)
+            job.cancel()
+            job.join()
+            assertEquals(1, plan.closes)
+        }
+    }
+
+    @Test fun planSaysWhyItFailed() = runBlocking {
+        nav.routes = { throw NavException.NoRouting() }
+        assertEquals(R.string.nav_err_no_routing, session.plan(center, center) { _, _ -> })
+        for ((error, message) in listOf(
+            NavException.NoRoute() to R.string.nav_err_no_route,
+            InternalException("panic") to R.string.nav_err_failed,
+        )) {
+            val plan = FakePlan().apply { failure = error }
+            nav.routes = { plan }
+            assertEquals(message, session.plan(center, center) { _, _ -> })
+            assertEquals(1, plan.cancels)
+            assertEquals(1, plan.closes)
+        }
+    }
+
+    @Test fun planFromAnOldFixAsksForAPosition() = runBlocking {
+        session.onFix(fix)
+        now += 30_001
+        assertEquals(R.string.drive_waiting, session.plan(null, center) { _, _ -> })
+    }
+
+    @Test fun startWithoutSuchACardSaysSo() = runBlocking {
+        val plan = FakePlan().apply { card = null }
+        assertEquals(R.string.nav_err_no_route, session.start(plan, 3u, false))
+        assertEquals(emptyList<String>(), nav.events)
+    }
+
+    /** Cancelled before the plan reaches the caller: it is freed all the same. */
+    @Test fun leavingWhileAPlanIsMadeFreesIt() = runBlocking {
+        val making = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        val plan = FakePlan()
+        nav.routes = {
+            making.countDown()
+            answer.await(10, TimeUnit.SECONDS)
+            plan
+        }
+        val job = launch { session.plan(center, center) { _, _ -> } }
+        withContext(Dispatchers.IO) { assertTrue(making.await(10, TimeUnit.SECONDS)) }
+        job.cancel()
+        answer.countDown()
+        job.join()
+        close()
+        assertEquals(1, plan.cancels)
+        assertEquals(1, plan.closes)
+        assertTrue("never waited on", plan.seen.isEmpty())
+    }
+
+    @Test fun closingWhileAPlanWaitsFreesItOnce() = runBlocking {
+        val plan = FakePlan()
+        nav.routes = { plan }
+        val answer = async { session.plan(center, center) { _, _ -> } }
+        withContext(Dispatchers.IO) { assertTrue(plan.waiting.await(10, TimeUnit.SECONDS)) }
+        close()
+        assertEquals(R.string.nav_err_superseded, answer.await())
+        assertEquals(1, plan.cancels)
+        assertEquals(1, plan.closes)
     }
 }
