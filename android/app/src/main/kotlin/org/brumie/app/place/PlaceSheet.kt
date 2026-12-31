@@ -18,7 +18,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
@@ -117,7 +116,10 @@ internal fun PlaceSheet(
     }
 }
 
-/** A long word gets smaller rather than cut: the two buttons stay as wide as each other. */
+/**
+ * A button of [color] with [ink] for its text, both grey while it is not [enabled]. A long word
+ * gets smaller rather than cut: the two buttons stay as wide as each other.
+ */
 @Composable
 internal fun SheetButton(
     text: String,
@@ -127,11 +129,13 @@ internal fun SheetButton(
     onClick: () -> Unit,
     modifier: Modifier,
 ) {
-    Surface(onClick, modifier, enabled, RoundedCornerShape(18.dp), color, ink) {
-        Box(
-            Modifier.heightIn(min = 57.dp).padding(horizontal = 9.dp).alpha(if (enabled) 1f else 0.45f),
-            Alignment.Center,
-        ) {
+    val dark = isSystemInDarkTheme()
+    Surface(
+        onClick, modifier, enabled, RoundedCornerShape(18.dp),
+        color = if (enabled) color else driveColors(dark).badge,
+        contentColor = if (enabled) ink else mutedText(dark),
+    ) {
+        Box(Modifier.heightIn(min = 57.dp).padding(horizontal = 9.dp), Alignment.Center) {
             Text(
                 text,
                 style = driveText(19.5.sp, FontWeight.ExtraBold),

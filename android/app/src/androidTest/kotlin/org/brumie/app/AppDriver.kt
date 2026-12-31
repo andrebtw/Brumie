@@ -2,6 +2,7 @@
 package org.brumie.app
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -54,14 +55,24 @@ class AppDriver {
         waitFor("$tag to act on", 5_000) { find(tag)?.takeIf { it.performAction(action, args) } }
     }
 
-    fun find(tag: String): AccessibilityNodeInfo? =
-        automation.rootInActiveWindow?.let { find(it, tag) }
+    /**
+     * The element as it is now. UiAutomation keeps the elements it has read, and may miss that
+     * one changed or came.
+     */
+    fun find(tag: String): AccessibilityNodeInfo? {
+        if (CLEARS_CACHE) automation.clearCache()
+        return automation.rootInActiveWindow?.let(::fresh)?.let { find(it, tag) }
+    }
+
+    /** [node] read again; null when it is gone. */
+    private fun fresh(node: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        node.takeIf { CLEARS_CACHE || it.refresh() }
 
     /** The first element tagged [tag], from the top. */
     private fun find(node: AccessibilityNodeInfo, tag: String): AccessibilityNodeInfo? {
         if (node.viewIdResourceName == tag) return node
         for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { child -> find(child, tag) }?.let { return it }
+            node.getChild(i)?.let(::fresh)?.let { child -> find(child, tag) }?.let { return it }
         }
         return null
     }
@@ -69,7 +80,9 @@ class AppDriver {
     /** "160 m", "1,2 km": on [node] or in it. */
     fun showsDistance(node: AccessibilityNodeInfo): Boolean =
         node.text?.let { DISTANCE.matches(it) } == true ||
-            (0 until node.childCount).any { i -> node.getChild(i)?.let(::showsDistance) == true }
+            (0 until node.childCount).any { i ->
+                node.getChild(i)?.let(::fresh)?.let(::showsDistance) == true
+            }
 
     fun <T : Any> waitFor(what: String, timeoutMs: Long, probe: () -> T?): T {
         val end = SystemClock.uptimeMillis() + timeoutMs
@@ -81,6 +94,8 @@ class AppDriver {
     }
 
     private companion object {
+        /** Before Android 14 the cache can't be cleared: each element is read again instead. */
+        val CLEARS_CACHE = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         val DISTANCE = Regex("""\d+([.,]\d)? k?m""")
     }
 }
