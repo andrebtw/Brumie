@@ -18,6 +18,9 @@ use crate::nav::GeoPoint;
 
 /// Most hits one search returns (core caps it lower still).
 const MAX_SEARCH_HITS: u32 = 20;
+/// A label this far (m) from its entry keeps the entry's address, as the
+/// packer gives a place the street within its own `PLACE_STREET_NEAR_M`.
+const SAME_ADDRESS_M: f64 = 50.0;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
 /// What a hit is.
@@ -170,7 +173,10 @@ pub(crate) fn nearby(
         .collect()
 }
 
-/// The place `label` names: its entry in `index`, else what the label shows.
+/// The place `label` names, where the label is: what its entry in `index`
+/// says, else what the label shows. The packer merges places of one name
+/// that are near each other into one entry, at the first one: farther than
+/// [`SAME_ADDRESS_M`] from there, the entry's address is not the label's.
 pub(crate) fn of_label(
     index: Option<&SearchIndex<'_>>,
     label: MapLabel,
@@ -178,7 +184,16 @@ pub(crate) fn of_label(
 ) -> SearchHit {
     let entry = index.zip(label.feature_id).and_then(|(index, feature)| {
         let e = index.entry(index.entry_of_feature(feature)?)?;
-        Some(entry_hit(index, &e, near))
+        let mut hit = SearchHit {
+            place: label.place,
+            distance_m: great_circle_m(near.into(), label.place.into()),
+            ..entry_hit(index, &e, near)
+        };
+        if great_circle_m(e.pos, label.place.into()) > SAME_ADDRESS_M {
+            hit.house.clear();
+            hit.street.clear();
+        }
+        Some(hit)
     });
     entry.unwrap_or_else(|| SearchHit {
         kind: if label.town {
@@ -442,23 +457,92 @@ mod tests {
             .find(|l| l.text == "Clermont-Ferrand")
             .expect("the main station is on the map");
         assert!(station.feature_id.is_some());
+        let at = station.place;
         let hit = n.describe(
             // What the label shows is not needed to find the entry.
             MapLabel {
                 text: "other".into(),
                 icon: PlaceIcon::Fuel,
-                place: JAUDE,
                 ..station
             },
             JAUDE,
         );
         assert_eq!((hit.kind, hit.category), (HitKind::Place, STATION_CATEGORY));
         assert_eq!(hit.name, "Clermont-Ferrand");
-        assert!(!hit.street.is_empty());
-        // Name, category, street and the rest, as search gives them.
+        // Where the map shows it, and the rest as search gives it.
+        assert!(hit.place == at);
         let found = search(&n, "gare clermont-ferrand").hits;
-        assert!(found.contains(&hit), "the same as its search hit");
+        let same = found.iter().any(|f| {
+            !f.street.is_empty()
+                && *f
+                    == SearchHit {
+                        place: f.place,
+                        distance_m: f.distance_m,
+                        ..hit.clone()
+                    }
+        });
+        assert!(same, "the same as its search hit");
         n.close();
+    }
+
+    /// The packer gives objects of one name up to 300 m apart one entry, at
+    /// the first one: the others keep the place they have on the map.
+    #[test]
+    fn a_merged_label_stays_where_it_was_tapped() {
+        let mut b = IndexBuilder::new();
+        let mut add = |kind, commune, name: &str, street: &str, house, features| {
+            b.add(BuildEntry {
+                kind,
+                category: PARKING,
+                commune,
+                pos: JAUDE.into(),
+                name: name.into(),
+                detail: String::new(),
+                street: street.into(),
+                house,
+                features,
+                search_context: vec![],
+                numbers: vec![],
+            })
+        };
+        let town = add(EntryKind::Commune, None, "Chamalières", "", None, vec![]);
+        add(
+            EntryKind::Place,
+            Some(town),
+            "Parking Test",
+            "Rue Test",
+            Some((3, 0)),
+            vec![11, 12],
+        );
+        let bytes = b.finish();
+        let index = SearchIndex::open(&bytes).unwrap();
+        // North of the entry, in metres.
+        let tapped = |feature_id, north_m: f64| {
+            let place = GeoPoint {
+                lat: JAUDE.lat + north_m / 111_195.0,
+                ..JAUDE
+            };
+            let l = MapLabel {
+                place,
+                ..label(Some(feature_id))
+            };
+            let hit = of_label(Some(&index), l, JAUDE);
+            assert!(hit.place == place, "{north_m} m: another place");
+            assert!((hit.distance_m - north_m).abs() < 0.5, "{north_m} m");
+            assert_eq!(
+                (hit.kind, hit.category, hit.icon),
+                (HitKind::Place, PARKING, PlaceIcon::Parking)
+            );
+            assert_eq!(hit.name, "Parking Test");
+            assert_eq!(hit.town, "Chamalières");
+            (hit.house, hit.street)
+        };
+        let address = ("3".to_string(), "Rue Test".to_string());
+        assert_eq!(tapped(11, 0.0), address);
+        assert_eq!(tapped(12, 45.0), address);
+        // The address is the other object's.
+        assert_eq!(tapped(12, 55.0), Default::default());
+        assert_eq!(tapped(12, 290.0), Default::default());
     }
 
     fn label(feature_id: Option<u64>) -> MapLabel {
