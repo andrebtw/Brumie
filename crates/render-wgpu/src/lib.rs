@@ -54,7 +54,7 @@ pub struct RenderOutcome {
 }
 
 /// Size of a route tag's text, logical px.
-const TAG_TEXT_PX: f32 = 15.0;
+pub const TAG_TEXT_PX: f32 = 15.0;
 
 /// Longest time step a label fade advances by in one frame (s), so a frame
 /// after a long pause does not jump.

@@ -14,7 +14,7 @@ mod grid;
 mod layout;
 mod place;
 pub use extract::{extract, poi_class};
-pub use layout::{Shaped, Sprite, layout_line, layout_point, layout_tag, shape};
+pub use layout::{Shaped, Sprite, layout_line, layout_point, layout_tag, shape, tag_box};
 pub use place::{Keepout, LabelHit, PlaceInput, Placer, PriceTags};
 
 pub const MAX_LABEL_CHARS: usize = 64;

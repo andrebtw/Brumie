@@ -4,7 +4,7 @@
 use brumie_core::atlas::GlyphAtlas;
 use brumie_core::geo::{TileId, WorldPoint, project, tile_origin, tile_size};
 use brumie_core::labels::{
-    Detail, LabelKind, PoiClass, PriceTags, Sprite, layout_line, layout_point,
+    Detail, LabelKind, PoiClass, PriceTags, Sprite, layout_line, layout_point, layout_tag, tag_box,
 };
 use brumie_core::mvt::{
     Feature, GeomType, Geometry, Layer, Polygon, Tile, Value, encode, encode_geometry,
@@ -13,12 +13,13 @@ use brumie_core::pack::{Pack, PublicKey, SectionKind};
 use brumie_core::pmtiles::PmTiles;
 use brumie_core::routing::RouteType;
 use brumie_core::style::{
-    LabelPalette, NAV_VIOLET, NAV_VIOLET_NIGHT, OverlayColors, Rgba, Style, route_color, route_ink,
+    LabelPalette, NAV_VIOLET, NAV_VIOLET_NIGHT, OverlayColors, Rgba, Style, TextPaint, route_color,
+    route_ink,
 };
 use brumie_core::view::Camera;
 use brumie_render_wgpu::{
     Casing, HeadlessBackend, MapOverlay, OverlayLine, PlacePin, PositionDot, Puck, RouteTag,
-    TileSource, render_to_rgba, render_to_rgba_on, render_to_rgba_with_covered_labels,
+    TAG_TEXT_PX, TileSource, render_to_rgba, render_to_rgba_on, render_to_rgba_with_covered_labels,
     render_to_rgba_with_labels, render_to_rgba_with_overlay, render_to_rgba_with_sprites,
 };
 use std::path::{Path, PathBuf};
@@ -648,6 +649,38 @@ fn fixture_atlas() -> GlyphAtlas {
     let pack = Pack::open(&bytes, &[(0, PublicKey(key))]).expect("open pack");
     pack.verify_sections().expect("verify pack");
     GlyphAtlas::parse(pack.section(SectionKind::Atlas).expect("atlas section")).expect("atlas")
+}
+
+/// What the tags are kept apart by must cover what is drawn.
+#[test]
+fn tag_box_covers_the_drawn_tag() {
+    let atlas = fixture_atlas();
+    let paint = TextPaint {
+        size_px: TAG_TEXT_PX,
+        ..Style::day().labels.price_text
+    };
+    let texts = (0..60)
+        .map(|m| format!("{m} min"))
+        .chain((0..60).map(|m| format!("1 h {m:02}")))
+        .chain(["< 1 min".into(), "12 h 48".into()]);
+    for text in texts {
+        let color = paint.color;
+        let drawn = layout_tag(
+            &atlas,
+            &paint,
+            &text,
+            [100.0, 50.0],
+            2.0,
+            color,
+            color,
+            &mut Vec::new(),
+        );
+        let bound = tag_box(&text, TAG_TEXT_PX, [100.0, 50.0], 2.0);
+        assert!(bound[0] <= drawn[0] && bound[2] >= drawn[2], "{text}");
+        assert!(bound[1] <= drawn[1] && bound[3] >= drawn[3], "{text}");
+        let wider = (bound[2] - bound[0]) / (drawn[2] - drawn[0]);
+        assert!(wider < 1.25, "{text}: {wider}");
+    }
 }
 
 /// Every kind of sprite at pixel ratio 2 over the synthetic tile: a row of

@@ -297,6 +297,8 @@ struct Inner {
     motion: Motion,
     /// Where the eased camera move that runs as `motion` ends.
     easing: Option<CameraPose>,
+    /// The camera is on its way to the routes of the plan shown.
+    fitting: bool,
     /// The camera move to start once the camera has a size.
     next_move: Option<CameraMove>,
     dark: bool,
@@ -494,6 +496,7 @@ impl MapView {
                 camera,
                 motion: Motion::idle(),
                 easing: None,
+                fitting: false,
                 next_move: None,
                 dark,
                 atlas,
@@ -617,6 +620,7 @@ impl MapView {
             if input.touched || input.motion.is_some() {
                 // A gesture stops a camera move. One queued since is newer.
                 inner.next_move = None;
+                inner.fitting = false;
                 if inner.easing.take().is_some() {
                     inner.motion.stop();
                 }
@@ -922,6 +926,7 @@ impl Inner {
             let base = self.easing.unwrap_or(self.camera.pose());
             let at = position.as_ref().map(|p| p.pos);
             if let Some(to) = self.browse.target(m, &self.camera, base, at) {
+                self.fitting = matches!(m, CameraMove::FitPlan { .. });
                 if browse::is_far(&self.camera, &to) {
                     self.motion.stop();
                     self.easing = None;
@@ -930,6 +935,10 @@ impl Inner {
                     self.ease_to(to);
                 }
             }
+        }
+        if self.fitting && !self.motion.is_active() {
+            self.fitting = false;
+            self.browse.settle_tags();
         }
         let style = if self.dark { &self.night } else { &self.day };
         self.browse.step(
@@ -2495,6 +2504,73 @@ mod tests {
             for (pin, (icon, [r, g, b])) in pins.iter().zip(colors) {
                 assert_eq!(pin.color.0, [r, g, b, 0xFF], "{icon:?}");
             }
+        }
+
+        /// Tags come back one by one while the camera eases in, where there
+        /// is room by then. Once there, as where a map already there has them.
+        #[test]
+        fn tags_settle_when_the_camera_has_come_to_the_routes() {
+            let free = ScreenRect {
+                left: 0.0,
+                top: 400.0,
+                right: 1080.0,
+                bottom: 1500.0,
+            };
+            let n = nav();
+            // Another plan each time: the tags of one stay where they were.
+            let settled = |zoom: f64, step: bool| {
+                let (plan, state) = full_plan(&n);
+                let m = map_at(zoom);
+                m.lock().set_camera_size(1080, 2340);
+                if step {
+                    m.step_for_test(0);
+                    m.show_plan(Some(plan.clone()), 0, Vec::new());
+                    m.fit_plan(free);
+                    run(&m, 0, 1.0);
+                }
+                let tags = vec!["12 min".into(); state.cards.len()];
+                m.show_plan(Some(plan), 0, tags);
+                m.step_for_test(2_000_000_000);
+                m.fit_plan(free);
+                run(&m, 3_000_000_000, 1.0);
+                assert!(!m.lock().fitting);
+                let tags = made(&m).expect("an overlay").tags;
+                tags.iter().map(|t| t.pos).collect::<Vec<_>>()
+            };
+            let there = settled(14.0, true);
+            assert!(there.len() > 1, "nothing to keep apart");
+            for zoom in [8.0, 9.5, 11.0] {
+                assert_eq!(settled(zoom, false), there, "from zoom {zoom}");
+            }
+            n.close();
+        }
+
+        #[test]
+        fn tags_settle_at_the_routes_but_not_after_a_gesture() {
+            let n = nav();
+            let (plan, _) = full_plan(&n);
+            let m = map_at(11.0);
+            m.show_plan(Some(plan), 0, Vec::new());
+            m.fit_plan(FREE);
+            m.step_for_test(0);
+            assert!(m.lock().fitting);
+            // Arrived: the overlay is made once more, for tags to settle.
+            let t = run(&m, FRAME_NS, 1.0);
+            made(&m).expect("moved");
+            m.fit_plan(FREE);
+            let t = run(&m, t, 1.0);
+            assert!(made(&m).is_some(), "the camera stood still");
+            m.recenter();
+            run(&m, t, 1.0);
+            assert!(made(&m).is_none(), "no way to the routes");
+
+            m.fit_plan(FREE);
+            m.step_for_test(t);
+            assert!(m.lock().fitting);
+            m.pan(5.0, 0.0, 200.0, 150.0);
+            m.step_for_test(t + FRAME_NS);
+            assert!(!m.lock().fitting, "nothing settles");
+            n.close();
         }
 
         #[test]

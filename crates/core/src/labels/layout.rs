@@ -517,6 +517,25 @@ pub fn layout_tag(
     [x0, cy - d / 2.0, x0 + fill_len, cy + d / 2.0]
 }
 
+/// The box [`layout_tag`] gives `text` (a travel time) at `size_px`, without
+/// an atlas: never smaller, a little wider.
+pub fn tag_box(text: &str, size_px: f32, center: [f32; 2], scale: f32) -> [f32; 4] {
+    // Bold advances of the map font, rounded up.
+    let em: f32 = text
+        .chars()
+        .map(|c| match c {
+            ' ' | '\u{a0}' => 0.3,
+            '1' => 0.45,
+            'm' => 0.95,
+            _ => 0.68,
+        })
+        .sum();
+    let w = (em * size_px + 2.0 * TAG_PAD_PX).max(TAG_HEIGHT_PX) * scale / 2.0;
+    let h = TAG_HEIGHT_PX * scale / 2.0;
+    let [x, y] = center;
+    [x - w, y - h, x + w, y + h]
+}
+
 /// Point and tangent lookups along a polyline by distance, walking from the
 /// last position (forward or back), so a label costs O(points + glyphs).
 struct Walker<'a> {

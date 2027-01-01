@@ -211,6 +211,14 @@ impl Browse {
         }
     }
 
+    /// The camera has come to the routes: see [`PlanView::settle`].
+    pub(crate) fn settle_tags(&mut self) {
+        if let Some(p) = &self.plan {
+            p.view.settle();
+            self.changed = true;
+        }
+    }
+
     /// A trip hides the overlay; the next [`Self::step`] makes it again.
     pub(crate) fn hide(&mut self) {
         self.drawn = None;

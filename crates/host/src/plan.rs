@@ -5,12 +5,15 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use brumie_core::geo::{WorldPoint, project};
+use brumie_core::labels::tag_box;
 use brumie_core::routing::RouteCard;
 use brumie_core::style::{Rgba, route_color, route_ink};
 use brumie_core::view::Camera;
-use brumie_render_wgpu::{Casing, OverlayLine, RouteTag};
+use brumie_render_wgpu::{Casing, OverlayLine, RouteTag, TAG_TEXT_PX};
 
 use crate::drive::{CLIP_MARGIN, bounds, clip_runs};
 
@@ -22,16 +25,26 @@ const OTHER_WIDTH_PX: f32 = 7.0;
 const CASING_SHADE: f32 = 0.4;
 /// Points closer to the last kept one are left out, in screen px.
 const MIN_STEP_PX: f64 = 1.5;
+/// Room around a tag, in logical px: what it needs to stay where it is, and
+/// more to come to a place, so that it does not blink at the limit.
+const TAG_KEEP_PX: f32 = 2.0;
+const TAG_NEW_PX: f32 = 6.0;
+/// Sixteenths of a way, the middle first.
+const SPREAD: [usize; 15] = [8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15];
 
 /// Lines and tags of route cards, ready to draw at any zoom.
 pub struct PlanView {
     cards: Vec<PlanCard>,
+    /// Only the thread that draws takes it.
+    placed: Mutex<Placed>,
 }
 
 struct PlanCard {
     points: Vec<WorldPoint>,
-    /// `None` for a route without points.
-    tag: Option<WorldPoint>,
+    /// Where its tag can sit, best first; none for a route without points.
+    spots: Vec<WorldPoint>,
+    /// This many of `spots`, the first ones, are where no other route goes.
+    own: usize,
     color: Rgba,
     ink: Rgba,
 }
@@ -50,29 +63,38 @@ fn length(a: WorldPoint, b: WorldPoint) -> f64 {
     (b.x - a.x).hypot(b.y - a.y)
 }
 
-fn path_length(points: &[WorldPoint]) -> f64 {
-    points.windows(2).map(|s| length(s[0], s[1])).sum()
-}
-
-/// The point `left` along `points`, or the last one.
-fn point_at(points: &[WorldPoint], mut left: f64) -> Option<WorldPoint> {
-    for s in points.windows(2) {
-        let len = length(s[0], s[1]);
-        if left <= len && len > 0.0 {
-            let t = left / len;
-            return Some(WorldPoint {
-                x: s[0].x + (s[1].x - s[0].x) * t,
-                y: s[0].y + (s[1].y - s[0].y) * t,
+/// Appends points spread over the segments of `points` that `accept` takes:
+/// the middle of them all first, then ever finer parts, [`SPREAD`] in all.
+/// None without any length.
+fn spread(points: &[WorldPoint], accept: impl Fn(SegmentKey) -> bool, out: &mut Vec<WorldPoint>) {
+    let taken = || {
+        points
+            .windows(2)
+            .filter(|s| accept(key(s[0], s[1])))
+            .map(|s| (s[0], s[1], length(s[0], s[1])))
+            .filter(|s| s.2 > 0.0)
+    };
+    let step = taken().map(|s| s.2).sum::<f64>() / (SPREAD.len() + 1) as f64;
+    let mut along = [None; SPREAD.len()];
+    let mut before = 0.0;
+    let mut next = 0;
+    for (a, b, len) in taken() {
+        while next < along.len() && (next + 1) as f64 * step <= before + len {
+            let t = ((next + 1) as f64 * step - before) / len;
+            along[next] = Some(WorldPoint {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
             });
+            next += 1;
         }
-        left -= len;
+        before += len;
     }
-    points.last().copied()
+    out.extend(SPREAD.iter().filter_map(|&k| along[k - 1]));
 }
 
 /// The middle of the longest stretch of `points` whose segments `alone`
-/// accepts, else the middle of the whole line.
-fn tag_point(points: &[WorldPoint], alone: impl Fn(SegmentKey) -> bool) -> Option<WorldPoint> {
+/// accepts.
+fn longest_middle(points: &[WorldPoint], alone: impl Fn(SegmentKey) -> bool) -> Option<WorldPoint> {
     // (first point, length) of the longest stretch and of the current one.
     let mut best = (0, 0.0);
     let mut run = (0, 0.0);
@@ -86,11 +108,118 @@ fn tag_point(points: &[WorldPoint], alone: impl Fn(SegmentKey) -> bool) -> Optio
             run = (i + 1, 0.0);
         }
     }
-    if best.1 > 0.0 {
-        point_at(&points[best.0..], best.1 / 2.0)
-    } else {
-        point_at(points, path_length(points) / 2.0)
+    let mut left = best.1 / 2.0;
+    for s in points[best.0..].windows(2) {
+        let len = length(s[0], s[1]);
+        if left <= len && len > 0.0 {
+            let t = left / len;
+            return (best.1 > 0.0).then(|| WorldPoint {
+                x: s[0].x + (s[1].x - s[0].x) * t,
+                y: s[0].y + (s[1].y - s[0].y) * t,
+            });
+        }
+        left -= len;
     }
+    None
+}
+
+/// Where the tag of a route can sit, best first, and how many of these are
+/// where no other route goes: those come first.
+fn tag_spots(
+    points: &[WorldPoint],
+    alone: impl Fn(SegmentKey) -> bool + Copy,
+) -> (Vec<WorldPoint>, usize) {
+    let mut spots: Vec<WorldPoint> = longest_middle(points, alone).into_iter().collect();
+    spread(points, alone, &mut spots);
+    let own = spots.len();
+    spread(points, |_| true, &mut spots);
+    if spots.is_empty() {
+        // Without any length.
+        spots.extend(points.last());
+    }
+    (spots, own)
+}
+
+/// The tags of a [`PlanView`] as of the last overlay: they stay where they
+/// are as long as they can.
+#[derive(Default)]
+struct Placed {
+    selected: Option<usize>,
+    /// See [`PlanView::settle`].
+    settle: bool,
+    /// Per card the index of its tag's spot; `None`: no room for it.
+    spots: Vec<Option<usize>>,
+    /// Per card the box of its tag at the current camera.
+    boxes: Vec<Option<[f32; 4]>>,
+}
+
+impl Placed {
+    /// Moves, hides and brings back tags for `camera`. The selected card's
+    /// tag always shows, then the first cards' go before the later ones'.
+    ///
+    /// Work and memory are bounded by the cards (one per route type) and
+    /// their spots.
+    fn place(&mut self, cards: &[PlanCard], selected: usize, tags: &[String], camera: &Camera) {
+        let scale = camera.effective_pixel_ratio() as f32;
+        let box_at = |card: usize, spot: usize| {
+            let at = camera.world_to_screen(*cards[card].spots.get(spot)?)?;
+            Some(tag_box(tags.get(card)?, TAG_TEXT_PX, at, scale))
+        };
+        let (keep, new) = (TAG_KEEP_PX * scale, TAG_NEW_PX * scale);
+        let settle = std::mem::take(&mut self.settle);
+        let reselected = self.selected.replace(selected) != Some(selected);
+        self.spots.resize(cards.len(), None);
+        self.boxes.clear();
+        self.boxes
+            .extend((0..cards.len()).map(|i| box_at(i, self.spots[i]?)));
+
+        let order = (selected < cards.len())
+            .then_some(selected)
+            .into_iter()
+            .chain((0..cards.len()).filter(|&i| i != selected));
+        for i in order {
+            // Before `i` in this order.
+            let first = |j: usize| i != selected && (j == selected || j < i);
+            let boxes = &self.boxes;
+            let free = |b: [f32; 4], gap: f32, all: bool| {
+                (0..cards.len())
+                    .filter(|&j| j != i && (all || first(j)))
+                    .filter_map(|j| boxes[j])
+                    .all(|other| are_apart(b, other, gap))
+            };
+            let find = |spots: Range<usize>, all| {
+                spots
+                    .filter_map(|s| Some((s, box_at(i, s)?)))
+                    .find(|&(_, b)| free(b, new, all))
+            };
+            let card = &cards[i];
+            let (had, had_box) = (self.spots[i], boxes[i]);
+            let stays = had.filter(|_| had_box.is_none_or(|b| free(b, keep, false)));
+            let found = match stays {
+                Some(s) if s < card.own || !settle => Some((s, had_box)),
+                // To where the route is alone, if there is room now.
+                Some(s) => {
+                    Some(find(0..card.own, true).map_or((s, had_box), |(s, b)| (s, Some(b))))
+                }
+                None => find(0..card.spots.len(), true)
+                    // Only a tag that was there, or a new selection, takes
+                    // the place of a less important one: no tag goes because
+                    // another one comes back while the map moves.
+                    .or_else(|| {
+                        (had.is_some() || reselected)
+                            .then(|| find(0..card.spots.len(), false))
+                            .flatten()
+                    })
+                    .map(|(s, b)| (s, Some(b))),
+            };
+            self.spots[i] = found.map(|f| f.0);
+            self.boxes[i] = found.and_then(|f| f.1);
+        }
+    }
+}
+
+fn are_apart(a: [f32; 4], b: [f32; 4], gap: f32) -> bool {
+    a[0] >= b[2] + gap || b[0] >= a[2] + gap || a[1] >= b[3] + gap || b[1] >= a[3] + gap
 }
 
 /// `run` without the points closer than [`MIN_STEP_PX`] to the last kept
@@ -116,7 +245,7 @@ fn shaded(c: Rgba) -> Rgba {
 }
 
 impl PlanView {
-    /// Projects the routes of `cards` and places their tags.
+    /// Projects the routes of `cards` and finds where their tags can sit.
     #[must_use]
     pub fn new(cards: &[RouteCard]) -> PlanView {
         let shapes: Vec<Vec<WorldPoint>> = cards
@@ -136,15 +265,31 @@ impl PlanView {
             .zip(shapes)
             .map(|(card, points)| {
                 let t = card.types.first().copied().unwrap_or(card.route.route_type);
+                let (spots, own) = tag_spots(&points, |k| segments.get(&k).is_some_and(|s| !s.1));
                 PlanCard {
-                    tag: tag_point(&points, |k| segments.get(&k).is_some_and(|s| !s.1)),
+                    spots,
+                    own,
                     points,
                     color: route_color(t),
                     ink: route_ink(t),
                 }
             })
             .collect();
-        PlanView { cards }
+        PlanView {
+            cards,
+            placed: Mutex::default(),
+        }
+    }
+
+    /// The camera has come to where the app sent it. The next overlay takes
+    /// tags from roads routes share to where theirs is alone, if there is
+    /// room; no other camera move does that.
+    pub fn settle(&self) {
+        self.placed().settle = true;
+    }
+
+    fn placed(&self) -> MutexGuard<'_, Placed> {
+        self.placed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The box around every route (min, max); `None` without points.
@@ -169,6 +314,9 @@ impl PlanView {
     /// The lines where they come near the camera's view, thinned for its
     /// zoom, and the tags: `tags[i]` is the text of card `i`. The `selected`
     /// card comes last (on top), wider and with a casing.
+    ///
+    /// Tags never cover each other. One stays at its place from call to call
+    /// while it can; without room for all, the later cards' are left out.
     #[must_use]
     pub fn overlay(
         &self,
@@ -181,6 +329,8 @@ impl PlanView {
         let order = (0..self.cards.len())
             .filter(|&i| i != selected)
             .chain((selected < self.cards.len()).then_some(selected));
+        let mut placed = self.placed();
+        placed.place(&self.cards, selected, tags, camera);
         let mut lines = Vec::new();
         let mut out_tags = Vec::new();
         for i in order {
@@ -202,9 +352,10 @@ impl PlanView {
                     avoid_labels: true,
                 });
             }
-            if let (Some(pos), Some(text)) = (card.tag, tags.get(i)) {
+            let spot = placed.spots[i].and_then(|s| card.spots.get(s));
+            if let (Some(pos), Some(text)) = (spot, tags.get(i)) {
                 out_tags.push(RouteTag {
-                    pos,
+                    pos: *pos,
                     text: text.clone(),
                     fill: card.color,
                     ink: card.ink,
@@ -322,10 +473,11 @@ mod tests {
         let one = PlanView::new(&cards[1..]);
         let (_, tags) = one.overlay(0, &texts(1), &cam);
         assert!(near(tags[0].pos, at(1200.0, 0.0)));
-        // Two equal routes share everything: the middle too.
+        // Two equal routes share everything: the selected one's is there.
         let twice = [cards[1].clone(), cards[1].clone()];
         let (_, tags) = PlanView::new(&twice).overlay(0, &texts(2), &cam);
-        assert!(near(tags[0].pos, at(1200.0, 0.0)) && tags[0].pos == tags[1].pos);
+        assert!(near(tags[1].pos, at(1200.0, 0.0)));
+        assert_apart(&tags, &cam, "equal routes");
     }
 
     #[test]
@@ -397,6 +549,210 @@ mod tests {
         // Both ends stay.
         assert!((points[0].x - start.x).abs() < px / 100.0);
         assert_eq!(*points.last().unwrap(), end);
+    }
+
+    /// The tags' boxes at `cam`, in the order of `tags`.
+    fn boxes(tags: &[RouteTag], cam: &Camera) -> Vec<[f32; 4]> {
+        let scale = cam.effective_pixel_ratio() as f32;
+        tags.iter()
+            // Nothing is drawn behind the camera.
+            .filter_map(|t| {
+                let at = cam.world_to_screen(t.pos)?;
+                Some(tag_box(&t.text, TAG_TEXT_PX, at, scale))
+            })
+            .collect()
+    }
+
+    fn assert_apart(tags: &[RouteTag], cam: &Camera, what: &str) {
+        let b = boxes(tags, cam);
+        for i in 0..b.len() {
+            for j in 0..i {
+                let apart = b[i][0] >= b[j][2]
+                    || b[j][0] >= b[i][2]
+                    || b[i][1] >= b[j][3]
+                    || b[j][1] >= b[i][3];
+                assert!(apart, "{what}: {i} on {j} of {}", b.len());
+            }
+        }
+    }
+
+    fn positions(tags: &[RouteTag]) -> Vec<(String, WorldPoint)> {
+        let mut all: Vec<_> = tags.iter().map(|t| (t.text.clone(), t.pos)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    /// Cards over given lines (m east and north of a start).
+    fn line_cards(lines: &[&[(f64, f64)]]) -> Vec<RouteCard> {
+        let types = [
+            RouteType::Fastest,
+            RouteType::Eco,
+            RouteType::Shortest,
+            RouteType::Simplest,
+        ];
+        let route = jaude_route(&fixture());
+        lines
+            .iter()
+            .zip(types)
+            .map(|(line, t)| {
+                let mut route = route.clone();
+                route.shape = line.iter().map(|&(e, n)| at(e, n)).collect();
+                RouteCard {
+                    types: vec![t],
+                    route,
+                }
+            })
+            .collect()
+    }
+
+    /// As from Lempdes to Le Cendre: two routes along one road, which part
+    /// for a short way, and a third one apart.
+    fn mostly_shared() -> Vec<RouteCard> {
+        line_cards(&[
+            &[(0.0, 0.0), (-3000.0, -4000.0), (0.0, -8000.0)],
+            &[
+                (0.0, 0.0),
+                (0.0, -5000.0),
+                (150.0, -5300.0),
+                (0.0, -5600.0),
+                (0.0, -8000.0),
+            ],
+            &[
+                (0.0, 0.0),
+                (0.0, -5000.0),
+                (-150.0, -5300.0),
+                (0.0, -5600.0),
+                (0.0, -8000.0),
+            ],
+        ])
+    }
+
+    #[test]
+    fn tags_of_routes_sharing_a_road_do_not_overlap() {
+        let cards = mostly_shared();
+        let cam = camera(project(at(0.0, -4000.0)), 12.0);
+        for selected in 0..3 {
+            let (_, tags) = PlanView::new(&cards).overlay(selected, &texts(3), &cam);
+            assert_eq!(tags.len(), 3, "there is room for all");
+            assert_apart(&tags, &cam, "fitted");
+            assert_eq!(tags[2].text, format!("{selected} min"), "selected on top");
+        }
+    }
+
+    #[test]
+    fn without_room_the_less_important_tag_goes() {
+        let cards = mostly_shared();
+        // All of the routes within a few px.
+        let cam = camera(project(at(0.0, -4000.0)), 5.0);
+        for selected in 0..3 {
+            let (lines, tags) = PlanView::new(&cards).overlay(selected, &texts(3), &cam);
+            assert_eq!(lines.len(), 3);
+            assert_eq!(positions(&tags).len(), 1);
+            assert_eq!(tags[0].text, format!("{selected} min"));
+        }
+        // Room for three.
+        let same: &[(f64, f64)] = &[(0.0, 0.0), (1500.0, 0.0)];
+        let cards = line_cards(&[same, same, same, same]);
+        let view = PlanView::new(&cards);
+        let cam = camera(project(at(750.0, 0.0)), 13.6);
+        let shown =
+            |tags: &[RouteTag]| -> Vec<String> { tags.iter().map(|t| t.text.clone()).collect() };
+        let (_, tags) = view.overlay(2, &texts(4), &cam);
+        assert_eq!(shown(&tags), ["0 min", "1 min", "2 min"]);
+        assert_apart(&tags, &cam, "three");
+        // The tag of a card just selected shows, whatever was there.
+        let (_, tags) = view.overlay(3, &texts(4), &cam);
+        assert_eq!(shown(&tags), ["0 min", "1 min", "3 min"]);
+        assert_apart(&tags, &cam, "another selected");
+    }
+
+    #[test]
+    fn tags_never_overlap_at_any_camera() {
+        for cards in [mostly_shared(), bypass_cards()] {
+            let n = cards.len();
+            let view = PlanView::new(&cards);
+            let middle = {
+                let (min, max) = view.bounds().unwrap();
+                WorldPoint {
+                    x: (min.x + max.x) / 2.0,
+                    y: (min.y + max.y) / 2.0,
+                }
+            };
+            // One view all along: tags are where the last camera left them.
+            for step in 0..400_usize {
+                let t = step as f64 / 400.0;
+                let mut cam = camera(middle, 12.0 + 4.0 * (t * 25.0).sin());
+                cam.pixel_ratio = 2.75;
+                cam.bearing_deg = 360.0 * t;
+                cam.pitch_deg = 50.0 * t;
+                let selected = step / 50 % n;
+                let (_, tags) = view.overlay(selected, &texts(n), &cam);
+                assert_apart(&tags, &cam, &format!("step {step}"));
+                assert_eq!(tags.last().unwrap().text, format!("{selected} min"));
+            }
+        }
+    }
+
+    #[test]
+    fn tags_stay_put_while_panning_and_zooming_in() {
+        let view = PlanView::new(&mostly_shared());
+        let center = project(at(0.0, -4000.0));
+        let see = |center, zoom| {
+            let (_, tags) = view.overlay(0, &texts(3), &camera(center, zoom));
+            positions(&tags)
+        };
+        let first = see(center, 12.0);
+        for i in 0..100 {
+            let mut c = center;
+            c.x += f64::from(i) * 1e-5;
+            c.y -= f64::from(i) * 1e-5;
+            assert_eq!(see(c, 12.0), first, "panned");
+        }
+        for i in 0..100 {
+            let now = see(center, 12.0 + f64::from(i) / 25.0);
+            assert_eq!(now, first, "zoomed in");
+        }
+    }
+
+    /// A zoom that trembles about the point where a tag loses its place
+    /// neither moves nor blinks tags.
+    #[test]
+    fn a_trembling_zoom_changes_tags_once() {
+        for cards in [mostly_shared(), bypass_cards()] {
+            let n = cards.len();
+            let view = PlanView::new(&cards);
+            let center = view.bounds().unwrap().0;
+            for base in 0..160 {
+                let base = 15.0 - f64::from(base) / 16.0;
+                let mut changes = 0;
+                let mut last = None;
+                for i in 0..20 {
+                    let zoom = base + if i % 2 == 0 { 0.0 } else { 0.05 };
+                    let (_, tags) = view.overlay(0, &texts(n), &camera(center, zoom));
+                    let now = positions(&tags);
+                    changes += u32::from(last.as_ref().is_some_and(|l| *l != now));
+                    last = Some(now);
+                }
+                assert!(changes <= 1, "{changes} changes at zoom {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn settled_tags_sit_where_their_route_is_alone() {
+        let view = PlanView::new(&mostly_shared());
+        let center = project(at(0.0, -5300.0));
+        for zoom in [5.0, 9.0, 12.0, 14.0, 16.0] {
+            let _ = view.overlay(0, &texts(3), &camera(center, zoom));
+        }
+        view.settle();
+        let (_, tags) = view.overlay(0, &texts(3), &camera(center, 16.0));
+        let tags = positions(&tags);
+        assert_eq!(tags.len(), 3);
+        for (tag, side) in [(&tags[1], 1.0), (&tags[2], -1.0)] {
+            let east = (tag.1.x - center.x) * side;
+            assert!(east > 0.0, "{} is on a shared stretch", tag.0);
+        }
     }
 
     #[test]
