@@ -802,3 +802,23 @@ Other:
   failed simulated start ends the trip that was running.
 - Code size: `host/src/sim.rs` is about 1 200 lines, `ffi/src/nav.rs` about
   1 850.
+
+## Plan 4.4b (browsing and planning)
+
+Left for later by the final review:
+
+- The position dot looks fresh after the phone slept: the navigator's clock
+  (`Instant`) stops during sleep. `NavSession` already judges the age on
+  Android's clock for Go and search; Kotlin should tell the navigator too that
+  its fix is old.
+- A category row can have a grey disc without an icon. `SearchAnswer.category`
+  should come with the icon.
+- "train station", "post office", "fire station", "charging station" and "car
+  wash" name no category, so they give no category row.
+- The notice of a failed toll switch also shows when the car is off the road
+  network, where tolls are not the reason.
+- `BrumieApp.kt` and `BrowsingScreen.kt` are over 400 lines each: split them.
+- No Compose test covers disabled controls or the permission dialog.
+- The category colors at night are for the owner's color review.
+- A route tag that was hidden does not come back while a less important one
+  holds the room.
