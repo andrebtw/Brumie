@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -83,7 +84,8 @@ private const val WAIT_POLL_MS = 500L
 
 /**
  * The route selector over the map: the ends of the trip and what routes may use at the top, the
- * routes and Start in the sheet. On a screen wider than high all of it is in the sheet.
+ * routes and Start in the sheet. On a screen wider than high all of it is in the sheet, laid out
+ * lower so that a whole route card shows under the ends: see [EndField] and [TripControls].
  */
 @Composable
 internal fun RouteScreen(
@@ -106,10 +108,7 @@ internal fun RouteScreen(
     }
     val locationOff = waitForPosition(planner, gps)
 
-    val top: @Composable () -> Unit = {
-        TripEnds(planner, enabled = !go.busy, onField)
-        TripControls(planner, enabled = !go.busy, onOptions = { showsOptions = !showsOptions })
-    }
+    val onOptions = { showsOptions = !showsOptions }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > maxHeight
         /** The lower edge of what lies at the top of a high screen, px. */
@@ -118,8 +117,7 @@ internal fun RouteScreen(
             covered,
             attribution,
             coveredTop = { topEdge },
-            // At the first card, and again when all are there.
-            refit = planner.plan?.let { it to planner.computing },
+            refit = planner.fitKey(showsOptions),
             onFree = { free ->
                 if (free.bottom > free.top && planner.wantsFit(taps.touches)) {
                     map.fitPlan(free)
@@ -127,7 +125,7 @@ internal fun RouteScreen(
                 }
             },
         ) {
-            GrabHandle()
+            if (!wide) GrabHandle()
             if (showsOptions) {
                 RouteOptionsPanel(planner.options, planner::setOptions, onClose = { showsOptions = false })
             } else {
@@ -135,10 +133,20 @@ internal fun RouteScreen(
                     Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    if (wide) top()
+                    if (wide) {
+                        TripEnds(planner, enabled = !go.busy, compact = true, onField)
+                        StartNote(planner, go)
+                    }
                     Routes(planner, enabled = !go.busy, locationOff)
                 }
-                StartButton(planner, go)
+                if (wide) {
+                    TripControls(planner, enabled = !go.busy, compact = true, onOptions, Modifier.padding(top = 9.dp)) {
+                        StartButton(planner, go, Modifier.weight(1f))
+                    }
+                } else {
+                    StartNote(planner, go, Modifier.padding(top = 9.dp))
+                    StartButton(planner, go, Modifier.padding(top = 9.dp).fillMaxWidth())
+                }
             }
         }
         if (!wide) {
@@ -154,7 +162,10 @@ internal fun RouteScreen(
                 contentColor = driveColors(isSystemInDarkTheme()).text,
                 shadowElevation = 4.dp,
             ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) { top() }
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    TripEnds(planner, enabled = !go.busy, compact = false, onField)
+                    TripControls(planner, enabled = !go.busy, compact = false, onOptions)
+                }
             }
         }
     }
@@ -199,8 +210,9 @@ private fun Routes(planner: RoutePlanner, enabled: Boolean, locationOff: Boolean
     }
 }
 
+/** Why the trip cannot start or has not, if that is not said elsewhere. */
 @Composable
-private fun StartButton(planner: RoutePlanner, go: GoAction) {
+private fun StartNote(planner: RoutePlanner, go: GoAction, modifier: Modifier = Modifier) {
     val blocker = planner.startBlocker
     // What else can be missing is said in place of the routes, or by the empty field.
     val line = blocker?.takeIf { it == R.string.route_start_needs_location }
@@ -209,27 +221,31 @@ private fun StartButton(planner: RoutePlanner, go: GoAction) {
     if (line != null) {
         Text(
             stringResource(line),
-            Modifier.padding(top = 9.dp),
+            modifier,
             color = mutedText(isSystemInDarkTheme()),
             style = driveText(16.5.sp),
         )
     }
+}
+
+@Composable
+private fun StartButton(planner: RoutePlanner, go: GoAction, modifier: Modifier) {
     SheetButton(
         stringResource(R.string.route_start), NavViolet, Color.White,
-        enabled = blocker == null && !go.busy, onClick = go.run,
-        Modifier.padding(top = 9.dp).fillMaxWidth().testTag("route_start"),
+        enabled = planner.startBlocker == null && !go.busy, onClick = go.run,
+        modifier.testTag("route_start"),
     )
 }
 
 /** From and To, each a button that opens its search, and ⇅. */
 @Composable
-private fun TripEnds(planner: RoutePlanner, enabled: Boolean, onField: (Field) -> Unit) {
+private fun TripEnds(planner: RoutePlanner, enabled: Boolean, compact: Boolean, onField: (Field) -> Unit) {
     val colors = driveColors(isSystemInDarkTheme())
     val swap = stringResource(R.string.route_swap)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.5.dp)) {
-            EndField(Field.FROM, planner.from, R.string.route_from, R.string.route_choose_from, "route_from", enabled, onField)
-            EndField(Field.TO, planner.to, R.string.route_to, R.string.route_choose_to, "route_to", enabled, onField)
+            EndField(Field.FROM, planner.from, R.string.route_from, R.string.route_choose_from, "route_from", enabled, compact, onField)
+            EndField(Field.TO, planner.to, R.string.route_to, R.string.route_choose_to, "route_to", enabled, compact, onField)
         }
         Surface(
             planner::swap,
@@ -244,6 +260,7 @@ private fun TripEnds(planner: RoutePlanner, enabled: Boolean, onField: (Field) -
     }
 }
 
+/** What an end is set to, under its label; [compact]: beside it. */
 @Composable
 private fun EndField(
     field: Field,
@@ -252,6 +269,7 @@ private fun EndField(
     @StringRes hint: Int,
     tag: String,
     enabled: Boolean,
+    compact: Boolean,
     onField: (Field) -> Unit,
 ) {
     val dark = isSystemInDarkTheme()
@@ -271,19 +289,31 @@ private fun EndField(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         EndMark(field, if (field == Field.FROM) colors.accent else colors.text)
-        Column(Modifier.weight(1f)) {
-            Text(stringResource(label), color = muted, style = driveText(15.sp), maxLines = 1)
+        val name: @Composable (Modifier) -> Unit = { modifier ->
             Text(
                 when (end) {
                     null -> stringResource(hint)
                     RouteEnd.MyLocation -> stringResource(R.string.route_my_location)
                     is RouteEnd.Picked -> hitTitle(end.hit).resolve()
                 },
+                modifier,
                 color = if (end == null) muted else colors.text,
                 style = driveText(19.5.sp),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        val title: @Composable () -> Unit = {
+            Text(stringResource(label), color = muted, style = driveText(15.sp), maxLines = 1)
+        }
+        if (compact) {
+            title()
+            name(Modifier.weight(1f))
+        } else {
+            Column(Modifier.weight(1f)) {
+                title()
+                name(Modifier)
+            }
         }
     }
 }
@@ -309,14 +339,22 @@ private fun EndMark(field: Field, color: Color) {
     }
 }
 
-/** ⚙, the toll switch and the vehicle. */
+/** ⚙, the toll switch and the vehicle, then [end]. [compact]: the vehicle is only its icon. */
 @Composable
-private fun TripControls(planner: RoutePlanner, enabled: Boolean, onOptions: () -> Unit) {
+private fun TripControls(
+    planner: RoutePlanner,
+    enabled: Boolean,
+    compact: Boolean,
+    onOptions: () -> Unit,
+    modifier: Modifier = Modifier,
+    end: @Composable RowScope.() -> Unit = {},
+) {
     val colors = driveColors(isSystemInDarkTheme())
     val name = stringResource(R.string.route_options)
     val active = stringResource(R.string.route_avoid_highways)
+    val car = stringResource(R.string.route_car)
     val options = planner.options
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Surface(
             onOptions,
             Modifier.size(60.dp).testTag("route_options").semantics {
@@ -354,14 +392,17 @@ private fun TripControls(planner: RoutePlanner, enabled: Boolean, onOptions: () 
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Icon(painterResource(R.drawable.ic_car), null, Modifier.size(27.dp))
-            Text(
-                stringResource(R.string.route_car),
-                style = driveText(19.5.sp, FontWeight.SemiBold),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Icon(painterResource(R.drawable.ic_car), car.takeIf { compact }, Modifier.size(27.dp))
+            if (!compact) {
+                Text(
+                    car,
+                    style = driveText(19.5.sp, FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+        end()
     }
 }
 

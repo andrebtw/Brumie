@@ -23,6 +23,7 @@ import org.brumie.ffi.RoutePlan
 import org.brumie.ffi.TripOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -241,6 +242,22 @@ class RoutePlannerTest {
 
     @Test fun withoutAPlanNothingStarts() = runBlocking {
         assertEquals(R.string.nav_err_superseded, planned().start { _, _ -> throw AssertionError("no plan") })
+    }
+
+    @Test fun theRoutesAreFittedAgainWhenTheSheetChanges() {
+        val planner = planned()
+        assertNull("no card yet", planner.fitKey(showsOptions = false))
+        source.asked.single().show(RouteKind.FASTEST)
+        val first = planner.fitKey(showsOptions = false)
+        assertNotNull(first)
+        source.asked.single().show(RouteKind.FASTEST, RouteKind.ECO)
+        planner.select(1)
+        assertEquals("more cards, or another one: the map stays", first, planner.fitKey(showsOptions = false))
+        source.asked.single().show(RouteKind.FASTEST, RouteKind.ECO, done = true)
+        val all = planner.fitKey(showsOptions = false)
+        assertNotEquals("all there", first, all)
+        assertNotEquals("the options open", all, planner.fitKey(showsOptions = true))
+        assertEquals("and close", all, planner.fitKey(showsOptions = false))
     }
 
     /** Opening a field's search and going Back changes no end. */

@@ -151,6 +151,13 @@ internal class RoutePlanner(
         if (!starting) selected = card
     }
 
+    /**
+     * A new value: the sheet or the routes have changed so much that the camera should go to the
+     * routes again, if [wantsFit]. That is at the first card, once all are there, and when the
+     * options take the place of the cards or go. Null without routes.
+     */
+    fun fitKey(showsOptions: Boolean): Any? = plan?.let { Triple(it, computing, showsOptions) }
+
     /** The camera should go to the routes now. [touches]: see [RouteFit]. */
     fun wantsFit(touches: Int): Boolean = plan?.let { fit.wants(it, touches) } == true
 
