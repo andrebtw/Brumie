@@ -243,7 +243,10 @@ fn driven_m(r: &Route) -> Vec<f64> {
 /// Routes type by type in [`RouteType::ALL`] order, all with the toggles in
 /// `options`, each handed to `on` as it is found; stops when `on` returns
 /// false. `Err` only when an end has no road near it: a type that finds no
-/// route hands its error to `on`.
+/// route hands its error to `on`. After [`RouteError::NoRoute`] the other
+/// types are not searched: the options alone say which roads are allowed, so
+/// they would find none either, after a full search each.
+/// [`RouteError::SearchLimit`] depends on the type and stops nothing.
 pub fn route_choices_with(
     src: &dyn RoutingSource,
     origin: LonLat,
@@ -256,7 +259,8 @@ pub fn route_choices_with(
     let ends = snap_ends(&mut g, origin, destination)?;
     for t in RouteType::ALL {
         let found = route_snapped(&mut g, &ends, None, t, options, scratch);
-        if !on(t, found) {
+        let no_way = matches!(found, Err(RouteError::NoRoute));
+        if !on(t, found) || no_way {
             break;
         }
     }
@@ -1425,6 +1429,54 @@ mod tests {
         )
         .expect("both ends have a road");
         assert_eq!(seen, [RouteType::Fastest]);
+    }
+
+    /// The options are the same for every type: where one finds no way, none
+    /// does. The search limit is another matter.
+    #[test]
+    fn choices_stop_at_the_first_type_without_a_route() {
+        // Two roads that do not meet.
+        let mut t = TestGraph::new();
+        for north in [0.0, 2000.0] {
+            let (a, b) = (t.node_at(at(0.0, north)), t.node_at(at(400.0, north)));
+            t.way(a, b);
+        }
+        let bytes = t.build();
+        let (o, d) = (at(100.0, 0.0), at(100.0, 2000.0));
+        let seen = |bytes: &[u8], o, d, scratch: &mut SearchScratch| {
+            let sec = RoutingSection::open(bytes).unwrap();
+            let mut seen = Vec::new();
+            route_choices_with(&sec, o, d, ALL, scratch, &mut |t, r| {
+                seen.push((t, r.err()));
+                true
+            })
+            .expect("both ends have a road");
+            seen
+        };
+        assert_eq!(
+            seen(&bytes, o, d, &mut SearchScratch::new()),
+            [(RouteType::Fastest, Some(RouteError::NoRoute))]
+        );
+        assert_eq!(
+            route_choices(
+                &RoutingSection::open(&bytes).unwrap(),
+                o,
+                d,
+                ALL,
+                &mut SearchScratch::new()
+            ),
+            Err(RouteError::NoRoute)
+        );
+        let limited = seen(
+            &grid(),
+            at(0.0, 140.0),
+            at(800.0, 140.0),
+            &mut SearchScratch::with_cap(0),
+        );
+        assert_eq!(
+            limited,
+            RouteType::ALL.map(|t| (t, Some(RouteError::SearchLimit)))
+        );
     }
 
     #[test]
