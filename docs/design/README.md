@@ -57,6 +57,14 @@ The € coin is for Europe only. Outside Europe the icon must change (owner's
 decision, 2026-12-31), to be built with the first map outside Europe: only a map
 of France exists today.
 
+## Position and route lines
+
+- Position while browsing: a violet dot with a white border and its accuracy
+  circle, grey when the last fix is over 30 s old.
+- Planned routes: the selected one is drawn on top and wider. Each has a time
+  tag in its color; tags never cover each other, and the selected route always
+  keeps its own.
+
 ## Arrival
 
 A card: "You've arrived", the place, its address, trip time and distance,

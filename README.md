@@ -12,7 +12,7 @@ searches or position anywhere.
   <tr>
     <td align="center"><img src="docs/screenshots/browse.png" width="250" alt="Night map of the Clermont-Ferrand area with a search button"><br>Offline map</td>
     <td align="center"><img src="docs/screenshots/search.png" width="250" alt="Search results for Aulnat with distances"><br>Offline search</td>
-    <td align="center"><img src="docs/screenshots/place.png" width="250" alt="A pharmacy with its distance and a Go button"><br>Pick a place and go</td>
+    <td align="center"><img src="docs/screenshots/routes.png" width="250" alt="Three routes on the map with their times, and a card for each below"><br>Choose a route</td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/drive-night.png" width="250" alt="Night driving screen with lanes, speed and speed limit"><br>Navigation with lanes, at night</td>
@@ -35,6 +35,14 @@ release builds don't have.*
 **Search**
 - Places, streets and addresses, fully offline, from OpenStreetMap and the
   French national address database (BAN).
+- Categories ("pharmacy", "parking"): every one nearby, as pins on the map.
+- Tap a place on the map, or long-press any point, to go there.
+
+**Route planning**
+- Several routes to choose from: fastest, eco, shortest and simplest, with their
+  time, distance and estimated fuel saved.
+- Start and destination from search, your position or the map. Avoid tolls or
+  highways.
 
 **Navigation**
 - Car routing on the phone, with new routes computed in milliseconds when you
@@ -52,8 +60,8 @@ release builds don't have.*
 
 ## What comes next
 
-- **Now:** fixing small issues from the first phone tests, then the full
-  browsing and route planning screens.
+- **Now:** polishing the browsing and route planning screens, then stops on the
+  way.
 - **v0.1 (France):** anonymous hazard reports, fuel prices, and map packs for
   the whole country.
 - **v0.2:** shared pins with end-to-end encryption.

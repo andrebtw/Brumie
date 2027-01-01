@@ -822,3 +822,36 @@ Left for later by the final review:
 - The category colors at night are for the owner's color review.
 - A route tag that was hidden does not come back while a less important one
   holds the room.
+- A route time tag can cover the destination pin.
+- In landscape the note under the cards (why Start is disabled, why it failed)
+  can be below the visible part of the list.
+- About 5-6 % of trips of 6-10 m still drive over 300 m, mostly along one-way
+  roads (3600 spots in Clermont; single cases not inspected).
+- NoRoute from one route type stops the others; a damaged tile gives the same
+  error. An error of its own would be clearer.
+- The packer does not count how many places got a street (`SearchStats`).
+
+### Phone check (S23, 2026-12-31 and 2027-01-02)
+
+Pack rebuilt with search format 2: 111.5 MB, search section 10.5 MB (was
+9.0 MB), 36 093 localities, 19 923 places, 61 497 streets.
+
+Final code (0454493), except where noted:
+
+- The pack of 4.4a opens (checked on 8b2d240) and keeps its map.
+- Flow tests on d789758: route 6 of 6, drive 2 of 2, browse 1 of 1. The
+  failures seen before came from stale accessibility nodes in the test driver.
+- By hand: search and the selector in French, place sheet, taps on a place and
+  on an empty spot, double tap, long press, swap, options, landscape, Start,
+  wrong turn, End.
+- By hand on 1843c8f only: category pins, "Nothing found", choose on the map,
+  tolls both ways, day, 200 % text, the location prompt.
+- A wrong turn gave a new route in 51 ms.
+- Panning with three routes of 12 to 14 min shown: 478 frames, p50 and p95
+  8.3 ms, p99 25 ms, 7 frames over 12.5 ms.
+- Logs of the process (1843c8f): no query, place or coordinate found.
+
+Not measured, adb dropped: panning with 100 pins, time to the first and last
+card (town trip and longest route), frames while idle, memory (342 MB with a
+plan open on 1843c8f, against 261 MB in 4.4a), the "100+" count, BrowseFlowTest
+on the final code, a fling stopped by a touch, TalkBack.
