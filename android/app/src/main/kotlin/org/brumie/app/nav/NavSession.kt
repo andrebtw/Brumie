@@ -27,7 +27,7 @@ import org.brumie.ffi.TripSnapshot
 private const val MAX_HITS = 20u
 
 /** Most places a category shows: the map pins no more (`MAX_PINS`). */
-private const val MAX_CATEGORY_HITS = 100u
+internal const val MAX_CATEGORY_HITS = 100u
 
 /**
  * An older fix is no position. As the navigator's own limit (`STALE_FIX_S`), whose clock stops
@@ -207,7 +207,8 @@ class NavSession(
      */
     suspend fun go(from: GeoPoint?, to: GeoPoint, simulated: Boolean): Int? {
         if (from == null && fixIsOld()) return R.string.drive_waiting
-        return drive(simulated) { navigator.planFastest(from, to) }
+        val options = options()
+        return drive(simulated) { navigator.planFastest(from, to) }?.let { withOptions(it, options) }
     }
 
     /**

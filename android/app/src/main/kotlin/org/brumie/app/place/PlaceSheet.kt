@@ -171,7 +171,7 @@ internal fun CategoryBar(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                category.hits.size.toString(),
+                pinsCount(category.hits.size),
                 Modifier.testTag("pins_count"),
                 color = mutedText(dark),
                 style = driveText(19.5.sp),

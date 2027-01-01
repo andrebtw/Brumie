@@ -281,6 +281,9 @@ pub struct TripSnapshot {
     pub tolls_allowed: bool,
     /// +1 when a toll switch found no route and went back.
     pub toll_failures: u32,
+    /// The choice of the last switch that failed; `tolls_allowed` may have
+    /// been switched again since. Means nothing while `toll_failures` is 0.
+    pub failed_tolls_allowed: bool,
     /// +1 on every route switch.
     pub generation: u32,
     /// How long the last reroute took; `Some(0)` for a ready (pre-computed)
@@ -404,6 +407,8 @@ struct Running {
     drawn_generation: Option<u32>,
     /// Toll switches that found no route.
     toll_failures: u32,
+    /// The toll choice of the last one.
+    failed_tolls_allowed: bool,
     /// `State::options` has its toll choice from this trip's switch, not
     /// from a later `set_options`: a failed switch takes it back.
     set_toll_option: bool,
@@ -848,6 +853,7 @@ impl Navigator {
                         if allowed != before {
                             // A toll switch found no route and went back.
                             t.toll_failures = t.toll_failures.saturating_add(1);
+                            t.failed_tolls_allowed = before;
                             // Unless the choice was set again meanwhile.
                             if t.set_toll_option {
                                 s.options.tolls_allowed = allowed;
@@ -1227,6 +1233,7 @@ impl Navigator {
             usable_fix_ms: None,
             drawn_generation: None,
             toll_failures: 0,
+            failed_tolls_allowed: false,
             set_toll_option: false,
             #[cfg(feature = "sim-drive")]
             sim,
@@ -1278,6 +1285,7 @@ impl Navigator {
             remaining_s: state.remaining_s,
             tolls_allowed: t.view.trip().options.tolls_allowed,
             toll_failures: t.toll_failures,
+            failed_tolls_allowed: t.failed_tolls_allowed,
             generation: state.generation,
             last_reroute_ms: t.view.last_reroute().map(|r| match r {
                 RerouteTiming::Ready => 0,
@@ -2123,7 +2131,11 @@ pub(crate) mod tests {
             spin_until(|| n.snapshot().expect("a trip").toll_failures == failures);
             let s = n.snapshot().expect("a trip");
             assert!(s.tolls_allowed && s.generation == 0, "went back");
+            assert!(!s.failed_tolls_allowed, "no route without tolls");
         }
+        // Switched again before the app read the failure: still the same one.
+        n.toggle_tolls();
+        assert!(!n.snapshot().expect("a trip").failed_tolls_allowed);
         // The next trip starts from zero.
         real_trip(&n);
         assert_eq!(n.snapshot().expect("a trip").toll_failures, 0);

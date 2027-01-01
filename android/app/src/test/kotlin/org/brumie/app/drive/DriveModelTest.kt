@@ -41,6 +41,7 @@ class DriveModelTest {
             remainingS = 1380.0,
             tollsAllowed = true,
             tollFailures = 0u,
+            failedTollsAllowed = false,
             generation = 0u,
             lastRerouteMs = null,
             sim = null,
@@ -115,7 +116,12 @@ class DriveModelTest {
 
     @Test fun tollFailureShowsOnce() {
         fun trip(failures: Int, allowed: Boolean) = snapshot(TripStatus.ON_ROUTE)
-            .copy(tollFailures = failures.toUInt(), tollsAllowed = allowed)
+            .copy(
+                tollFailures = failures.toUInt(),
+                tollsAllowed = allowed,
+                // The switch went back.
+                failedTollsAllowed = !allowed,
+            )
         // Avoiding them failed: they are allowed again.
         assertEquals(R.string.toll_failed_without, tollFailure(trip(0, false), trip(1, true)))
         assertEquals(R.string.toll_failed_with, tollFailure(trip(1, true), trip(2, false)))
@@ -125,6 +131,16 @@ class DriveModelTest {
         assertNull(tollFailure(trip(1, true), trip(1, false)))
         assertNull(tollFailure(null, trip(1, true)))
         assertNull(tollFailure(trip(2, true), trip(0, true)))
+    }
+
+    /** Tapped again before the failure was read: the switch has moved on since. */
+    @Test fun tollFailureNamesTheChoiceThatFailed() {
+        for (again in listOf(true, false)) {
+            val before = snapshot(TripStatus.ON_ROUTE)
+            val now = before.copy(tollFailures = 1u, tollsAllowed = again)
+            assertEquals(R.string.toll_failed_without, tollFailure(before, now.copy(failedTollsAllowed = false)))
+            assertEquals(R.string.toll_failed_with, tollFailure(before, now.copy(failedTollsAllowed = true)))
+        }
     }
 
     @Test fun timeSpeedsCycle() {

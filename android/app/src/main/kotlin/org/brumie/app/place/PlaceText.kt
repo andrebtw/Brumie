@@ -3,6 +3,7 @@ package org.brumie.app.place
 
 import androidx.annotation.StringRes
 import org.brumie.app.R
+import org.brumie.app.nav.MAX_CATEGORY_HITS
 import org.brumie.app.nav.TextLine
 import org.brumie.ffi.HitKind
 import org.brumie.ffi.SearchHit
@@ -71,3 +72,7 @@ fun hitAddress(hit: SearchHit): String? = when (hit.kind) {
     HitKind.AREA -> hit.town
     HitKind.POINT -> ""
 }.ifEmpty { null }
+
+/** How many pins a category has on the map. At the most it shows, there may be more places. */
+internal fun pinsCount(places: Int): String =
+    if (places < MAX_CATEGORY_HITS.toInt()) "$places" else "$MAX_CATEGORY_HITS+"

@@ -136,4 +136,8 @@ class PlaceTextTest {
         assertEquals("All pharmacies nearby", Strings.en.get("category_all_8"))
         assertEquals("Toutes les pharmacies à proximité", Strings.fr.get("category_all_8"))
     }
+
+    @Test fun aFullCategoryMayHaveMorePlaces() {
+        assertEquals(listOf("0", "99", "100+"), listOf(0, 99, 100).map(::pinsCount))
+    }
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.brumie.app.R
 import org.brumie.app.nav.RouteSource
+import org.brumie.app.nav.withOptions
 import org.brumie.ffi.GeoPoint
 import org.brumie.ffi.RouteCardInfo
 import org.brumie.ffi.RoutePlan
@@ -241,11 +242,7 @@ internal class RoutePlanner(
     }
 
     @StringRes
-    private fun explain(@StringRes reason: Int): Int? = when (reason) {
-        // Not an error: something newer took over.
-        R.string.nav_err_superseded -> null
-        R.string.nav_err_no_route ->
-            if (options.tollsAllowed && options.highwaysAllowed) reason else R.string.route_none_with_options
-        else -> reason
-    }
+    private fun explain(@StringRes reason: Int): Int? =
+        // Superseded is not an error: something newer took over.
+        if (reason == R.string.nav_err_superseded) null else withOptions(reason, options)
 }

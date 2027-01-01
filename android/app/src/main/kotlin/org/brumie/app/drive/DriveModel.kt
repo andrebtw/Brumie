@@ -75,13 +75,13 @@ fun tollDescription(allowed: Boolean): Int =
 
 /**
  * What to say when a toll switch found no route between two reads of the trip, [before] and
- * [now]: the switch is back where it was, so the other choice failed.
+ * [now]. Not told from the switch itself: it may have been tapped again since.
  */
 @StringRes
 fun tollFailure(before: TripSnapshot?, now: TripSnapshot): Int? = when {
     before == null || now.tollFailures <= before.tollFailures -> null
-    now.tollsAllowed -> R.string.toll_failed_without
-    else -> R.string.toll_failed_with
+    now.failedTollsAllowed -> R.string.toll_failed_with
+    else -> R.string.toll_failed_without
 }
 
 private val TIME_SPEEDS = listOf(1u, 2u, 4u, 8u, 16u)

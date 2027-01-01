@@ -300,6 +300,17 @@ class NavSessionTest {
         assertEquals(emptyList<String>(), nav.events)
     }
 
+    /** Another choice of options may have a route: the sheet says so, as the route selector. */
+    @Test fun goBlamesTheOptionsForNoRoute() = runBlocking {
+        nav.plan = { throw NavException.NoRoute() }
+        for (options in listOf(TripOptions(false, true), TripOptions(true, false), TripOptions(false, false))) {
+            session.setOptions(options)
+            assertEquals(R.string.route_none_with_options, session.go(null, center, false))
+        }
+        nav.plan = { throw NavException.NoRoadNearDestination() }
+        assertEquals(R.string.nav_err_destination, session.go(null, center, false))
+    }
+
     /** Back while the route is computed: the finished plan starts nothing. */
     @Test fun leavingWhilePlanningStartsNoTrip() = runBlocking {
         val planning = CountDownLatch(1)

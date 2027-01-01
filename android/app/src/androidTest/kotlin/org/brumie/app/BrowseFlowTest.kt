@@ -22,7 +22,7 @@ class BrowseFlowTest {
         app.click("category_row")
         app.waitFor("the bar of the pins", 5_000) { app.find("pins_bar") }
         val count = app.waitFor("how many", 5_000) { app.find("pins_count")?.text }
-        assertTrue("some pins", count.toString().toInt() > 0)
+        assertTrue("some pins", count.toString().removeSuffix("+").toInt() > 0)
 
         back(scenario)
         app.click("search_row")

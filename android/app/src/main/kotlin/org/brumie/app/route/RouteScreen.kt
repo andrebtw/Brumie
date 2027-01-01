@@ -135,9 +135,10 @@ internal fun RouteScreen(
                 ) {
                     if (wide) {
                         TripEnds(planner, enabled = !go.busy, compact = true, onField)
-                        StartNote(planner, go)
                     }
                     Routes(planner, enabled = !go.busy, locationOff)
+                    // Below: it would push the first card out of sight.
+                    if (wide) StartNote(planner, go)
                 }
                 if (wide) {
                     TripControls(planner, enabled = !go.busy, compact = true, onOptions, Modifier.padding(top = 9.dp)) {
