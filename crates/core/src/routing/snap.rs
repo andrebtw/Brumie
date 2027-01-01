@@ -242,7 +242,9 @@ impl Nearby {
 
     /// Origin candidates for `costing`: the nearest edge it allows that leads
     /// out (see [`snap_origin`]), or the nearest it allows, with its opposing
-    /// edge.
+    /// edge. When the nearest it allows is passed over as a trap, it comes
+    /// too, last: a trip that ends in the trap need not drive around to get
+    /// there, and no other trip can use it.
     ///
     /// When `costing` forbids the nearest edge (the car is on a toll road
     /// with tolls off, say), only roads within [`DEST_WINDOW_M`] of it may
@@ -266,10 +268,16 @@ impl Nearby {
             .take_while(|b| b.dist <= limit)
             .filter(|b| costing.allowed(&b.rec))
             .collect();
-        let mut out = Vec::with_capacity(2);
-        match allowed.get(pick_origin(g, &allowed)) {
+        let mut out = Vec::with_capacity(4);
+        let picked = pick_origin(g, &allowed);
+        match allowed.get(picked) {
             Some(b) => push_with_opposing(g, b, Some(costing), 0.0, &mut out),
             None => push_with_opposing(g, nearest, None, 0.0, &mut out),
+        }
+        if picked > 0
+            && let Some(trap) = allowed.first()
+        {
+            push_with_opposing(g, trap, Some(costing), 0.0, &mut out);
         }
         out
     }

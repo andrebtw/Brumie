@@ -610,15 +610,15 @@ mod tests {
         assert!(r.length_m < 1.0, "a loop of {:.0} m", r.length_m);
     }
 
-    /// Any other trip still starts on a road that leads out, the lane's end
-    /// 15 m away included.
+    /// A trip that leaves the trap still starts on the road that leads out.
+    /// One to a place in it, 15 m on along the lane, stays on the lane.
     #[test]
     fn a_real_trip_still_starts_outside_the_trap() {
         let bytes = street_and_lane();
         let r = run(&bytes, at(0.0, 0.0), at(200.0, -65.0));
         assert!((r.length_m - 200.0).abs() < 1.0, "{:.0} m", r.length_m);
         let r = run(&bytes, at(0.0, 0.0), at(15.0, 0.0));
-        assert!((r.length_m - 680.0).abs() < 1.0, "{:.0} m", r.length_m);
+        assert!((r.length_m - 15.0).abs() < 1.0, "{:.0} m", r.length_m);
     }
 
     #[test]
