@@ -92,8 +92,18 @@ fun nextTimeSpeed(speed: UInt): UInt =
 
 enum class TurnShape { STRAIGHT, SLIGHT, NORMAL, SHARP, U_TURN, ROUNDABOUT, FORK, MERGE, PIN }
 
-/** A turn icon: [shape] drawn to the right, or [mirrored] to the left. */
-data class TurnGlyph(val shape: TurnShape, val mirrored: Boolean = false)
+/**
+ * A turn icon: [shape] drawn to the right, or [mirrored] to the left. A roundabout is drawn with
+ * its exit at [exitDeg] from straight on, positive to the right; without an exit when null.
+ */
+data class TurnGlyph(val shape: TurnShape, val mirrored: Boolean = false, val exitDeg: Int? = null)
+
+/** The icon of [turn]: a roundabout's exit points where the road goes. */
+fun glyph(turn: TurnInfo): TurnGlyph =
+    glyph(turn.kind).copy(exitDeg = turn.roundaboutTurnDeg?.toInt()?.coerceIn(-MAX_EXIT_DEG, MAX_EXIT_DEG))
+
+/** Further round, the exit would be drawn over the road the car comes from. */
+private const val MAX_EXIT_DEG = 145
 
 fun glyph(kind: TurnKind): TurnGlyph = when (kind) {
     TurnKind.DEPART, TurnKind.CONTINUE -> TurnGlyph(TurnShape.STRAIGHT)

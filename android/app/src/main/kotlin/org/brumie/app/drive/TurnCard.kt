@@ -69,7 +69,7 @@ private fun TurnContent(content: CardContent.Turn, locale: Locale, compact: Bool
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ManeuverIcon(
-            glyph(content.turn.kind),
+            glyph(content.turn),
             Modifier.size(39.dp),
             description = turnAction(content.turn).resolve(),
         )
@@ -148,7 +148,7 @@ internal fun ThenChip(turn: TurnInfo, distanceM: Double, locale: Locale, modifie
         ) {
             Text(stringResource(R.string.drive_then), style = driveText(16.5.sp), maxLines = 1)
             ManeuverIcon(
-                glyph(turn.kind),
+                glyph(turn),
                 Modifier.size(21.dp),
                 description = turnAction(turn).resolve(),
                 stroke = 2.dp,

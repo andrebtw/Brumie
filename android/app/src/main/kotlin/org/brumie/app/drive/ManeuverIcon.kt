@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -17,7 +18,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 /** The side of the square the shapes below are drawn in. */
 private const val BOX = 36f
@@ -41,7 +44,7 @@ internal fun DrawScope.drawGlyph(glyph: TurnGlyph, color: Color, strokePx: Float
     val unit = size.minDimension / BOX
     translate((size.width - BOX * unit) / 2, (size.height - BOX * unit) / 2) {
         scale(if (glyph.mirrored) -1f else 1f, 1f, pivot = Offset(BOX * unit / 2, 0f)) {
-            GlyphPen(this, unit, color, strokePx).draw(glyph.shape)
+            GlyphPen(this, unit, color, strokePx).draw(glyph)
         }
     }
 }
@@ -55,8 +58,8 @@ private class GlyphPen(
 ) {
     private val stroke = Stroke(strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-    fun draw(shape: TurnShape) {
-        when (shape) {
+    fun draw(glyph: TurnGlyph) {
+        when (glyph.shape) {
             TurnShape.STRAIGHT -> {
                 line { move(18f, 32f); to(18f, 5f) }
                 head(18f, 5f, 0f, -1f)
@@ -78,10 +81,18 @@ private class GlyphPen(
                 head(26f, 26f, 0f, 1f)
             }
             TurnShape.ROUNDABOUT -> {
-                ring(13f, 15f, 7.5f)
-                line { move(13f, 33f); to(13f, 22.5f) }
-                line { move(20.5f, 15f); to(33f, 15f) }
-                head(33f, 15f, 1f, 0f)
+                val (x, y, radius) = Triple(18f, 17.5f, 6.5f)
+                ring(x, y, radius, if (glyph.exitDeg == null) 1f else 0.5f)
+                line { move(x, 34f); to(x, y + radius) }
+                glyph.exitDeg?.let { deg ->
+                    // Driven anticlockwise, from the bottom of the ring to the exit.
+                    arc(x, y, radius, from = 90f, sweep = deg - 180f)
+                    val angle = Math.toRadians(deg.toDouble())
+                    val (dx, dy) = sin(angle).toFloat() to -cos(angle).toFloat()
+                    val tip = 15.5f
+                    line { move(x + dx * radius, y + dy * radius); to(x + dx * tip, y + dy * tip) }
+                    head(x + dx * tip, y + dy * tip, dx, dy)
+                }
             }
             TurnShape.FORK -> {
                 // The branch not taken, faint.
@@ -112,8 +123,16 @@ private class GlyphPen(
         scope.drawPath(path, color, alpha, stroke)
     }
 
-    private fun ring(x: Float, y: Float, radius: Float) =
-        scope.drawCircle(color, radius * unit, Offset(x * unit, y * unit), style = stroke)
+    private fun ring(x: Float, y: Float, radius: Float, alpha: Float = 1f) =
+        scope.drawCircle(color, radius * unit, Offset(x * unit, y * unit), alpha, stroke)
+
+    /** Part of a ring; angles in degrees, clockwise from the right. */
+    private fun arc(x: Float, y: Float, radius: Float, from: Float, sweep: Float) = scope.drawArc(
+        color, from, sweep, useCenter = false,
+        topLeft = Offset((x - radius) * unit, (y - radius) * unit),
+        size = Size(2 * radius * unit, 2 * radius * unit),
+        style = stroke,
+    )
 
     /** An arrow head with its tip at ([x], [y]), pointing along ([dx], [dy]). */
     private fun head(x: Float, y: Float, dx: Float, dy: Float) {
