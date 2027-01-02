@@ -1675,11 +1675,13 @@ pub(crate) mod tests {
             street: String::new(),
             road_ref: "D 941".into(),
             roundabout_exit: 0,
+            roundabout_turn_deg: Some(-90),
             lanes: Vec::new(),
             edge_index: 2,
             toward: String::new(),
         });
         assert_eq!((turn.kind, turn.roundabout_exit), (TurnKind::Roundabout, 0));
+        assert_eq!(turn.roundabout_turn_deg, Some(-90));
         assert_eq!(turn.road_ref, "D 941");
     }
 
