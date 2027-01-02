@@ -789,8 +789,9 @@ For 4.4c:
   (`fontWeightAdjustment` is not in `configChanges`).
 
 With the first map outside Europe:
-- The toll icon shows a € coin, which is for Europe only: it must change outside
-  Europe (owner's decision, 2026-12-31, in `docs/design/README.md`). Not built:
+- The toll icon shows a € coin, which is for Europe only: outside Europe it
+  must show the local currency sign, such as $ (owner's decision, in
+  `docs/design/README.md`). Not built:
   only a map of France exists today.
 
 When France-long routes are measured:

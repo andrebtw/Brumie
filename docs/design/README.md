@@ -53,8 +53,8 @@ A gate with a € coin, on the driving screen and the route selector: icon A of
 `plan-4-4/7-toll-icon.html`, chosen by the owner (2026-12-31). Violet when tolls
 are allowed, struck through when avoided.
 
-The € coin is for Europe only. Outside Europe the icon must change (owner's
-decision, 2026-12-31), to be built with the first map outside Europe: only a map
+The € coin is for Europe only. Outside Europe the coin shows the local currency
+sign, such as $ (owner's decisions, 2026-12-31 and 2027-01-02), to be built with the first map outside Europe: only a map
 of France exists today.
 
 ## Position and route lines
