@@ -851,7 +851,21 @@ Final code (0454493), except where noted:
   8.3 ms, p99 25 ms, 7 frames over 12.5 ms.
 - Logs of the process (1843c8f): no query, place or coordinate found.
 
-Not measured, adb dropped: panning with 100 pins, time to the first and last
-card (town trip and longest route), frames while idle, memory (342 MB with a
-plan open on 1843c8f, against 261 MB in 4.4a), the "100+" count, BrowseFlowTest
-on the final code, a fling stopped by a touch, TalkBack.
+Final code, 2027-01-02, battery saver on (it caps the screen at 60 Hz and slows
+the processor):
+
+- BrowseFlowTest: 1 of 1. The count shows "100+".
+- Panning with 100 pins: two runs, 457 and 434 frames at 60 Hz, p95 16.7 ms,
+  6 frames missed in the first. The render thread used about 6.7 ms of CPU per
+  frame on average.
+- Longest route (Ambert to Saint-Éloy-les-Mines, 137 km): after a swap, first
+  card in about 0.15 s, all done within 0.6 s. After a fresh start, all done
+  at most 1 s after the tap. Town trip (5 km), fresh start: three cards at most
+  0.7 s after the tap. Read from a screen recording.
+- No new frame in 3 s, with the pins shown and with the selector open.
+- Memory: 300 to 329 MB PSS (261 MB in 4.4a).
+- A touch stops a fling (3 runs).
+- Logs: no query, place or coordinate found; no crash.
+
+Not measured: panning with 100 pins at 120 Hz, a tap on one of two places with
+the same name (unit tests only), the notice of a failed toll switch, TalkBack.
